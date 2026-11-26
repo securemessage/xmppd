@@ -2750,6 +2750,10 @@ pub const Resolver = struct {
         const host = try self.alloc.dupe(u8, ent.host);
         errdefer self.alloc.free(host);
         const tlsa = try self.dupeTlsa(tlsa_recs);
+        errdefer {
+            for (tlsa) |r| self.alloc.free(r.association_data);
+            if (tlsa.len > 0) self.alloc.free(tlsa);
+        }
         try job.targets.append(self.alloc, .{ .addr = addr, .host = host, .tlsa = tlsa, .tlsa_status = status, .is_direct_tls = ent.is_direct_tls });
     }
 
@@ -2811,6 +2815,10 @@ pub const Resolver = struct {
             const host = try self.alloc.dupe(u8, job.name);
             errdefer self.alloc.free(host);
             const tlsa = try self.dupeTlsa(tlsa_recs);
+            errdefer {
+                for (tlsa) |r| self.alloc.free(r.association_data);
+                if (tlsa.len > 0) self.alloc.free(tlsa);
+            }
             try job.targets.append(self.alloc, .{
                 .addr = addr,
                 .host = host,
@@ -4814,6 +4822,51 @@ test "dns-async: a failed launch inside promoteWait answers .failed" {
     try std.testing.expectEqual(Status.failed, ctx.status.?);
     try std.testing.expectEqual(@as(usize, 0), r.jobs.items.len);
     try std.testing.expectEqual(@as(usize, 0), r.wait_queue.items.len);
+}
+
+test "dns-async: target append failure releases host and TLSA copies (T292)" {
+    var r = Resolver.init(std.testing.allocator);
+    defer r.deinit();
+    var failing = std.testing.FailingAllocator.init(std.testing.allocator, .{ .fail_index = 3 });
+    r.alloc = failing.allocator();
+
+    var job = Job{ .name = "target.test", .phase = .done };
+    const ent = SrvEnt{ .host = "mx.target.test", .port = 5222 };
+    const digest = [_]u8{1} ** 32;
+    var recs = [_]dns.TlsaRecord{.{ .usage = 3, .selector = 0, .matching_type = 1, .association_data = &digest }};
+    const addr = try std.net.Address.parseIp("127.0.0.1", 5222);
+    const result = r.emitTarget(&job, &ent, addr, recs[0..], .present);
+
+    for (job.targets.items) |t| {
+        r.alloc.free(t.host);
+        for (t.tlsa) |rec_item| r.alloc.free(rec_item.association_data);
+        if (t.tlsa.len > 0) r.alloc.free(t.tlsa);
+    }
+    job.targets.deinit(r.alloc);
+    try std.testing.expectError(error.OutOfMemory, result);
+    try std.testing.expectEqual(failing.allocated_bytes, failing.freed_bytes);
+}
+
+test "dns-async: fallback target append failure releases host and TLSA copies (T292)" {
+    var r = Resolver.init(std.testing.allocator);
+    defer r.deinit();
+    var failing = std.testing.FailingAllocator.init(std.testing.allocator, .{ .fail_index = 3 });
+    r.alloc = failing.allocator();
+
+    var job = Job{ .name = "fallback.test", .phase = .done };
+    job.cur_addr4 = try std.net.Address.parseIp("127.0.0.1", 5222);
+    const digest = [_]u8{2} ** 32;
+    var recs = [_]dns.TlsaRecord{.{ .usage = 3, .selector = 0, .matching_type = 1, .association_data = &digest }};
+    const result = r.emitFallbackTargets(&job, recs[0..], .present);
+
+    for (job.targets.items) |t| {
+        r.alloc.free(t.host);
+        for (t.tlsa) |rec_item| r.alloc.free(rec_item.association_data);
+        if (t.tlsa.len > 0) r.alloc.free(t.tlsa);
+    }
+    job.targets.deinit(r.alloc);
+    try std.testing.expectError(error.OutOfMemory, result);
+    try std.testing.expectEqual(failing.allocated_bytes, failing.freed_bytes);
 }
 
 test "dns-async: a silent server exhausts per-query retries into failed" {
