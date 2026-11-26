@@ -24,6 +24,7 @@
 //! routes OAUTHBEARER and PLAIN on the declared store capabilities.
 
 const std = @import("std");
+const builtin = @import("builtin");
 const Allocator = std.mem.Allocator;
 const posix = std.posix;
 const http = @import("http");
@@ -1260,6 +1261,10 @@ pub const IdpPool = struct {
     jobs_count: usize = 0,
     job_mutex: std.Thread.Mutex = .{},
     job_cond: std.Thread.Condition = .{},
+    /// Test seam: suppress the job wake so dispatch proves it does not
+    /// depend on the futex wake arriving.
+    test_suppress_job_signal: if (builtin.is_test) bool else void = if (builtin.is_test) false else {},
+    test_waits_entered: if (builtin.is_test) std.atomic.Value(u32) else void = if (builtin.is_test) std.atomic.Value(u32).init(0) else {},
 
     /// FIFO completion ring (workers produce, loop consumes; completion_mutex).
     completions: []IdpJob = &.{},
@@ -1291,6 +1296,10 @@ pub const IdpPool = struct {
     started: bool = false,
 
     pub const max_threads = 32;
+
+    /// The condition wake is a hint only. A bounded wait makes the mutex-
+    /// protected job count the source of truth even if a futex wake is lost.
+    const job_wait_timeout_ns = 100 * std.time.ns_per_ms;
 
     pub const Options = struct {
         threads: u8,
@@ -1408,7 +1417,8 @@ pub const IdpPool = struct {
         self.jobs_count += 1;
         self.outstanding_count += 1;
         self.next_job_id +%= 1;
-        self.job_cond.signal();
+        const suppress_signal = if (builtin.is_test) self.test_suppress_job_signal else false;
+        if (!suppress_signal) self.job_cond.signal();
         return id;
     }
 
@@ -1536,7 +1546,10 @@ pub const IdpPool = struct {
                 self.job_mutex.lock();
                 defer self.job_mutex.unlock();
                 while (self.jobs_count == 0 and !self.stopping) {
-                    self.job_cond.wait(&self.job_mutex);
+                    if (builtin.is_test) _ = self.test_waits_entered.fetchAdd(1, .monotonic);
+                    self.job_cond.timedWait(&self.job_mutex, job_wait_timeout_ns) catch |err| switch (err) {
+                        error.Timeout => {},
+                    };
                 }
                 if (self.jobs_count == 0) break :blk null;
                 const j = self.jobs[self.jobs_head];
@@ -2751,6 +2764,66 @@ fn hangingStore(allocator: Allocator, port: u16, url_buf: []u8) !OidcStore {
     var store = testStore(allocator, .{ .token_endpoint = url, .jwks_uri = url });
     try store.start();
     return store;
+}
+
+test "IdpPool: job dispatch recovers when the wake is lost" {
+    const allocator = std.testing.allocator;
+    const port = try refusedPort();
+    var url_buf: [128]u8 = undefined;
+    var store = try refusedStore(allocator, port, &url_buf);
+    defer store.deinit();
+
+    var pool = IdpPool{ .allocator = undefined, .store = undefined, .options = undefined };
+    try pool.start(allocator, &store, .{
+        .threads = 1,
+        .max_outstanding = 2,
+        .connect_timeout_ms = 1000,
+        .timeout_ms = 3000,
+    });
+    defer pool.stop();
+
+    const cred = Credential{ .password = .{ .username = "alice", .password = "pw" } };
+    _ = try pool.put(cred);
+    var warmed = false;
+    const warm_dl = std.time.milliTimestamp() + 3000;
+    while (!warmed and std.time.milliTimestamp() < warm_dl) {
+        if (pool.popCompletion()) |job_in| {
+            var job = job_in;
+            IdpPool.releaseJob(&job);
+            warmed = true;
+        } else {
+            std.Thread.sleep(5 * std.time.ns_per_ms);
+        }
+    }
+    try std.testing.expect(warmed);
+
+    // The warm-up proves the worker reached its dispatch loop. Wait for
+    // its next idle wait so the suppressed wake leaves no synchronous
+    // pickup path.
+    const waits0 = pool.test_waits_entered.load(.monotonic);
+    const wait_dl = std.time.milliTimestamp() + 3000;
+    while (pool.test_waits_entered.load(.monotonic) == waits0 and
+        std.time.milliTimestamp() < wait_dl)
+    {
+        std.Thread.sleep(std.time.ns_per_ms);
+    }
+    try std.testing.expect(pool.test_waits_entered.load(.monotonic) != waits0);
+    pool.test_suppress_job_signal = true;
+    _ = try pool.put(cred);
+
+    var done = false;
+    const dl = std.time.milliTimestamp() + 3000;
+    while (!done and std.time.milliTimestamp() < dl) {
+        if (pool.popCompletion()) |job_in| {
+            var job = job_in;
+            defer IdpPool.releaseJob(&job);
+            try std.testing.expectEqual(Verdict.unavailable, job.answer.verdict);
+            done = true;
+        } else {
+            std.Thread.sleep(5 * std.time.ns_per_ms);
+        }
+    }
+    try std.testing.expect(done);
 }
 
 test "IdpPool: releaseJob wipes the secret before free" {
