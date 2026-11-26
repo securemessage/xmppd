@@ -23,8 +23,8 @@
 //! ## Changelist (T-65F61479)
 //! kqueue registrations are STAGED into a buffer and applied by the ONE
 //! `kevent()` wait per loop iteration (project kqueue rule: never a kevent
-//! call without an eventlist). The wake pipe's one-time registration is the
-//! single deliberate exception (created lazily on first use).
+//! call without an eventlist). The wake pipe is created with the Engine and
+//! its first READ registration is staged before the loop starts.
 
 const std = @import("std");
 const ssl = @import("ssl");
@@ -362,11 +362,9 @@ pub const Engine = struct {
     // clearing it before the drain let a swap(true) win and write a byte
     // that was then drained while the flag stayed set, suppressing every
     // later wake (live-locked teardown, observed 2026-10-03).
+    /// Created once in init and never republished; foreign writers only
+    /// write one byte, so there is no lazy-create race or torn fd pair.
     wake_pipe: [2]posix.fd_t = .{ -1, -1 },
-    /// Serializes only the one-time lazy pipe creation (two foreign callers
-    /// racing the create would leak/clobber an fd pair); the steady-state
-    /// wake path takes no lock.
-    wake_create_lock: std.Thread.Mutex = .{},
     /// Kept only as observability (read by statsSnapshot().wake_pending):
     /// true while the loop has not yet drained the pipe this iteration.
     wake_pending: std.atomic.Value(bool) = .init(false),
@@ -521,11 +519,24 @@ pub const Engine = struct {
 
     pub fn init(allocator: std.mem.Allocator) !Engine {
         const kq = posix.kqueue() catch return error.KqueueInit;
+        errdefer posix.close(kq);
+        const wake_pipe = posix.pipe2(.{ .NONBLOCK = true, .CLOEXEC = true }) catch return error.WakePipeInit;
+        errdefer posix.close(wake_pipe[0]);
+        errdefer posix.close(wake_pipe[1]);
         var self = Engine{
             .kq = kq,
             .allocator = allocator,
             .trace = std.posix.getenv("XMPPC_EVTRACE") != null,
+            .wake_pipe = wake_pipe,
         };
+        // Stage the wake registration before any thread can run the loop.
+        // Foreign wakers then only write the pipe; no foreign thread calls
+        // kevent for registration or republishes the fd pair.
+        {
+            self.changes_lock.lock();
+            defer self.changes_lock.unlock();
+            try self.changes.append(allocator, kev(@intCast(wake_pipe[0]), std.c.EVFILT.READ, std.c.EV.ADD | std.c.EV.ENABLE, WAKE_UDATA));
+        }
         // The resolver reads resolv.conf at construction: create it
         // here, off the event loop, so a first session's launchSession
         // never does file I/O inline.
@@ -707,29 +718,6 @@ pub const Engine = struct {
     pub fn requestWake(self: *Engine) void {
         if (self.loop_tid.load(.acquire) == std.Thread.getCurrentId()) return;
         self.wake_pending.store(true, .release);
-        if (self.wake_pipe[1] < 0) {
-            // One-time lazy create. Creation races between two foreign
-            // callers finalize through wake_create_lock; AFTER creation the
-            // fds never change, so the steady-state write path is lock-free.
-            self.wake_create_lock.lock();
-            defer self.wake_create_lock.unlock();
-            if (self.wake_pipe[1] < 0) {
-                self.wake_pipe = posix.pipe() catch return;
-                // Both ends non-blocking: the read drain never stalls, and
-                // a full pipe turns into EAGAIN ("a wake is already
-                // pending") instead of blocking the caller (T236 deadlock).
-                const nb: c_int = @bitCast(std.c.O{ .NONBLOCK = true });
-                _ = std.c.fcntl(self.wake_pipe[0], std.c.F.SETFL, nb);
-                _ = std.c.fcntl(self.wake_pipe[1], std.c.F.SETFL, nb);
-                const ev = kev(@intCast(self.wake_pipe[0]), std.c.EVFILT.READ, std.c.EV.ADD, WAKE_UDATA);
-                _ = posix.kevent(self.kq, &.{ev}, &.{}, null) catch {
-                    posix.close(self.wake_pipe[0]);
-                    posix.close(self.wake_pipe[1]);
-                    self.wake_pipe = .{ -1, -1 };
-                    return;
-                };
-            }
-        }
         // Unconditional nonblocking byte: full? then a wake is pending by
         // definition (the level-triggered READ on a nonempty pipe always
         // re-fires the wait). The drain side empties the pipe fully.
@@ -1481,6 +1469,26 @@ test "engine: deinit with one live session never hangs (T252)" {
     std.posix.close(fds[1]);
 }
 
+test "engine: the wake pipe is created and staged at init (T286/T291)" {
+    const alloc = std.testing.allocator;
+    var eng = try Engine.init(alloc);
+    defer eng.deinit();
+
+    try std.testing.expect(eng.wake_pipe[0] >= 0);
+    try std.testing.expect(eng.wake_pipe[1] >= 0);
+    var staged_wake = false;
+    for (eng.changes.items) |ch| {
+        if (ch.ident == @as(usize, @intCast(eng.wake_pipe[0])) and
+            ch.filter == std.c.EVFILT.READ and
+            ch.flags & std.c.EV.ADD != 0 and
+            ch.udata == Engine.WAKE_UDATA) staged_wake = true;
+    }
+    try std.testing.expect(staged_wake);
+
+    var wbuf: [1]u8 = undefined;
+    try std.testing.expectError(error.WouldBlock, posix.read(eng.wake_pipe[0], &wbuf));
+}
+
 test "engine: wake pipe never blocks on un-read staged changes (T236)" {
     const alloc = std.testing.allocator;
     var eng = try Engine.init(alloc);
@@ -1526,11 +1534,14 @@ test "engine: schedule rejects a negative delay without arming anything" {
     var eng = try Engine.init(alloc);
     defer eng.deinit();
     var fired: usize = 0;
+    eng.changes_lock.lock();
+    const initial_changes = eng.changes.items.len;
+    eng.changes_lock.unlock();
     try std.testing.expectError(error.InvalidDelay, eng.schedule(-1, countingTimerCb, &fired));
     try std.testing.expectEqual(@as(usize, 0), eng.timersPending());
     eng.changes_lock.lock();
     defer eng.changes_lock.unlock();
-    try std.testing.expectEqual(@as(usize, 0), eng.changes.items.len);
+    try std.testing.expectEqual(initial_changes, eng.changes.items.len);
 }
 
 test "engine: timer EV_ERROR receipt drops the timer without firing it" {
