@@ -940,7 +940,7 @@ pub const Engine = struct {
                 },
                 .stop => |reason| {
                     if (self.sessionAt(cmd.handle)) |s|
-                        s.fail(self.allocator, reason)
+                        s.fail(reason)
                     else
                         self.noteStopDropped();
                 },
@@ -1028,7 +1028,7 @@ pub const Engine = struct {
         // Literal IP: skip DNS entirely (lab rigs, explicit endpoints).
         if (std.net.Address.parseIp(s.host, 0)) |_| {
             self.connectPrepared(s) catch {
-                s.fail(self.allocator, "connect-failed");
+                s.fail("connect-failed");
             };
             return;
         } else |_| {}
@@ -1039,7 +1039,7 @@ pub const Engine = struct {
         s.phase = .resolving;
         defer self.publishResolverCounters();
         self.resolver.?.resolve(s.host, .client, s.port, h.encode(), s.tls_policy == .dane_first) catch {
-            s.fail(self.allocator, "resolve-error");
+            s.fail("resolve-error");
             return;
         };
         self.armResolverWatch();
@@ -1223,7 +1223,7 @@ pub const Engine = struct {
                     var i: usize = 0;
                     while (i < self.hi.load(.monotonic)) : (i += 1) {
                         const slot = self.slotAt(@intCast(i)) orelse continue;
-                        if (slot.live) slot.session.fail(self.allocator, "kqueue-error");
+                        if (slot.live) slot.session.fail("kqueue-error");
                     }
                 }
                 self.reapDead();
@@ -1326,8 +1326,8 @@ pub const Engine = struct {
             const h = Handle.decode(ev.udata);
             const s = self.sessionAt(h) orelse continue;
             switch (ev.filter) {
-                std.c.EVFILT.READ => s.onRead(self) catch s.fail(self.allocator, "read-error"),
-                std.c.EVFILT.WRITE => s.onWritable(self) catch s.fail(self.allocator, "write-error"),
+                std.c.EVFILT.READ => s.onRead(self) catch s.fail("read-error"),
+                std.c.EVFILT.WRITE => s.onWritable(self) catch s.fail("write-error"),
                 else => {},
             }
             // EV_EOF lives in ev.flags (not fflags): the peer shut down the
@@ -1335,10 +1335,10 @@ pub const Engine = struct {
             // data is drained before the session is failed. sys/event.h
             // EV_EOF — not exposed as std.c.EV.EOF for FreeBSD in this zig
             // std; the value is stable ABI.
-            if (ev.flags & 0x8000 != 0) s.fail(self.allocator, "peer-closed");
+            if (ev.flags & 0x8000 != 0) s.fail("peer-closed");
             if (ev.flags & std.c.EV.ERROR != 0) {
                 if (self.trace) std.debug.print("[engine] EV_ERROR fd={d} filter={d} data={d}\n", .{ ev.ident, ev.filter, ev.data });
-                s.fail(self.allocator, "socket-error");
+                s.fail("socket-error");
             }
         }
         // Stall bookkeeping: everything EXCEPT the kevent wait counts —
@@ -1571,7 +1571,7 @@ test "engine: a connecting fd arms write before read (T297)" {
     try std.testing.expect(!s.read_registered);
     try std.testing.expect(s.write_registered);
 
-    s.fail(alloc, "test-done");
+    s.fail("test-done");
     eng.reapDead();
 }
 
@@ -1670,7 +1670,7 @@ test "engine: resolver counters reach the xmppc dump after a lookup" {
     });
     eng.launchSession(h);
     defer {
-        eng.sessionAt(h).?.fail(alloc, "test-done");
+        eng.sessionAt(h).?.fail("test-done");
         eng.reapDead();
     }
 
@@ -1714,7 +1714,7 @@ test "engine: the resolver watch registers its kqueue, not a tick" {
     try std.testing.expect(saw_kq);
     try std.testing.expect(!saw_timer);
 
-    eng.sessionAt(h).?.fail(alloc, "test-done");
+    eng.sessionAt(h).?.fail("test-done");
     eng.reapDead();
 }
 test "engine: a session that dies mid-resolve frees the resolver job" {
@@ -1738,7 +1738,7 @@ test "engine: a session that dies mid-resolve frees the resolver job" {
     try std.testing.expect(s.phase == .resolving);
     try std.testing.expectEqual(@as(usize, 1), eng.resolver.?.jobs.items.len);
 
-    s.fail(alloc, "test-stop");
+    s.fail("test-stop");
     try std.testing.expectEqual(@as(usize, 0), eng.resolver.?.jobs.items.len);
     eng.reapDead();
 }
@@ -1760,7 +1760,7 @@ test "engine: a DNS answer for a reaped session is freed, not leaked" {
         .port = 5222,
     });
     eng.launchSession(h);
-    eng.sessionAt(h).?.fail(alloc, "test-stop");
+    eng.sessionAt(h).?.fail("test-stop");
     eng.reapDead();
 
     // The slot is reaped and its generation advanced; a late answer
