@@ -46,8 +46,10 @@ const Jid = xmpp.Jid;
 const Reader = xml.Reader;
 const posix = std.posix;
 
-/// Buffers start small and grow on demand; shrink back when fully drained.
-/// (T-09BD8909: a session must not cost 128 KiB at rest.)
+/// Buffers start small and grow on demand. Capacity is kept at the high
+/// watermark after a drain: shrinking on every drain reallocates in a
+/// growth/shrink cycle, while an idle session that never sends large
+/// stanzas remains at the initial footprint (T-09BD8909).
 const BUF_INITIAL_SIZE = 1 << 12; // 4 KiB
 /// Hard cap on a single incoming element's buffered bytes; a larger element
 /// fails the session with policy-violation (an unlimited growth was a DoS
@@ -550,9 +552,8 @@ pub const Session = struct {
                 }
             }
             self.phase = .connecting;
-            engine.addRead(self.fd, self.handle);
             engine.addWrite(self.fd, self.handle);
-            self.read_registered = true;
+            self.read_registered = false;
             self.write_registered = true;
             return;
         }
@@ -866,6 +867,10 @@ pub const Session = struct {
             // changelist those surface as spurious EV_ERROR events).
             self.phase = .connected;
             self.mark(.tcp_up);
+            if (!self.read_registered) {
+                engine.addRead(self.fd, self.handle);
+                self.read_registered = true;
+            }
             engine.noteConnect();
             const action = self.fsm.openStream();
             self.handleAction(engine, action);
@@ -949,17 +954,18 @@ pub const Session = struct {
         if (self.write_start == self.write_len) {
             self.write_start = 0;
             self.write_len = 0;
-            // Back to the idle footprint when the pipe drained fully.
-            if (self.overflow.items.len == 0 and self.write_buf.len > BUF_INITIAL_SIZE) {
-                const t = self.engine.allocator.realloc(self.write_buf, BUF_INITIAL_SIZE);
-                if (t) |nb| self.write_buf = nb else |_| {}
-            }
         }
         if (self.overflow.items.len > 0) {
-            const pending = self.overflow.items;
-            // Capacity is retained, so `pending` stays valid for the copy.
-            self.overflow.clearRetainingCapacity();
-            try self.queue(pending);
+            // A pinned TLS retry keeps overflow in place until the pin clears.
+            // Re-queueing it before then would append the array's own backing
+            // store back through appendSlice. Once clear, queue() moves the
+            // bytes into write_buf rather than back into overflow.
+            const tls_pinned = self.tport != null and self.tport.?.hasPendingWrite();
+            if (!tls_pinned) {
+                const pending = self.overflow.items;
+                self.overflow.clearRetainingCapacity();
+                try self.queue(pending);
+            }
         }
     }
 
@@ -1392,6 +1398,50 @@ test "write path: write_buf never moves while a TLS write is pending" {
     try std.testing.expect(!s.tport.?.hasPendingWrite());
     try std.testing.expectEqual(@as(usize, 0), s.overflow.items.len);
     try std.testing.expectEqualStrings("0123456789ABCDEFxy", s.write_buf[0..s.write_len]);
+}
+
+test "write path: partial pinned progress keeps overflow in place (T295)" {
+    const a = std.testing.allocator;
+    var engine = try Engine.init(a);
+    defer engine.deinit();
+    var s = try Session.init(a);
+    s.engine = &engine;
+    defer s.destroy(a);
+
+    try s.queue("abcdef");
+    s.tport = Transport.initPlain(-1);
+    s.tport.?.tls_pending = s.write_len;
+    try s.queue("overflow");
+    try std.testing.expectEqualStrings("overflow", s.overflow.items);
+
+    try s.consumeWritten(2);
+    try std.testing.expect(s.tport.?.hasPendingWrite());
+    try std.testing.expectEqualStrings("overflow", s.overflow.items);
+    try std.testing.expectEqual(@as(usize, 2), s.write_start);
+
+    try s.consumeWritten(s.write_len - s.write_start);
+    try std.testing.expect(!s.tport.?.hasPendingWrite());
+    try std.testing.expectEqual(@as(usize, 0), s.overflow.items.len);
+    try std.testing.expectEqualStrings("overflow", s.write_buf[0..s.write_len]);
+}
+
+test "write path: drained capacity stays at the high watermark (T294)" {
+    const a = std.testing.allocator;
+    var engine = try Engine.init(a);
+    defer engine.deinit();
+    var s = try Session.init(a);
+    s.engine = &engine;
+    defer s.destroy(a);
+    s.tport = Transport.initPlain(-1);
+
+    const big = try a.alloc(u8, BUF_INITIAL_SIZE + 1);
+    defer a.free(big);
+    @memset(big, 'b');
+    try s.queue(big);
+    const grown = s.write_buf.len;
+    try std.testing.expect(grown > BUF_INITIAL_SIZE);
+    try s.consumeWritten(s.write_len);
+    try std.testing.expectEqual(grown, s.write_buf.len);
 }
 
 test "write path: appending in place during a pending TLS write keeps the buffer" {

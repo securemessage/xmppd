@@ -1059,6 +1059,19 @@ pub const Engine = struct {
         self.addWrite(fd, h);
     }
 
+    /// Wire a newly dialed fd. Only WRITE is registered until SO_ERROR
+    /// proves the connect, so a fast peer cannot re-fire a level-triggered
+    /// connecting-phase READ ahead of the connect completion.
+    fn wireConnectingFd(self: *Engine, h: Handle, fd: posix.fd_t) void {
+        const s = self.sessionAt(h).?;
+        s.fd = fd;
+        s.tport = Transport.initPlain(fd);
+        s.phase = .connecting;
+        s.write_registered = true;
+        s.read_registered = false;
+        self.addWrite(fd, h);
+    }
+
     /// Direct connect for a slotted session whose host is a literal IP (the
     /// launch path already parseIp'd it, build the sockaddr directly: no
     /// blocking getaddrinfo on the engine thread, and IPv6 literals work
@@ -1077,7 +1090,7 @@ pub const Engine = struct {
                 return error.ConnectFailed;
             }
         };
-        self.wireFd(s.handle, fd);
+        self.wireConnectingFd(s.handle, fd);
     }
 
     // ---- DNS completion ---------------------------------------------------
@@ -1291,7 +1304,7 @@ pub const Engine = struct {
         const t_wait_end = std.time.nanoTimestamp();
         if (self.trace) {
             std.debug.print("[engine] staged={d} returned={d}\n", .{ staged_count, n });
-            for (evbuf[0..n]) |ev| std.debug.print("  ev fd={d} filter={d} flags=0x{x} reg={} wan=\n", .{ ev.ident, ev.filter, ev.flags, ev.udata });
+            for (evbuf[0..n]) |ev| std.debug.print("  ev fd={d} filter={d} flags=0x{x} udata=0x{x}\n", .{ ev.ident, ev.filter, ev.flags, ev.udata });
         }
 
         for (evbuf[0..n]) |ev| {
@@ -1324,7 +1337,7 @@ pub const Engine = struct {
             // std; the value is stable ABI.
             if (ev.flags & 0x8000 != 0) s.fail(self.allocator, "peer-closed");
             if (ev.flags & std.c.EV.ERROR != 0) {
-                std.debug.print("[engine] EV_ERROR fd={d} filter={d} data={d}\n", .{ ev.ident, ev.filter, ev.data });
+                if (self.trace) std.debug.print("[engine] EV_ERROR fd={d} filter={d} data={d}\n", .{ ev.ident, ev.filter, ev.data });
                 s.fail(self.allocator, "socket-error");
             }
         }
@@ -1528,6 +1541,38 @@ fn countingTimerCb(ctx: ?*anyopaque, engine: *Engine) void {
     _ = engine;
     const n: *usize = @ptrCast(@alignCast(ctx.?));
     n.* += 1;
+}
+
+test "engine: a connecting fd arms write before read (T297)" {
+    const alloc = std.testing.allocator;
+    var eng = try Engine.init(alloc);
+    defer eng.deinit();
+
+    const fd = try posix.socket(posix.AF.INET, posix.SOCK.STREAM | posix.SOCK.NONBLOCK, 0);
+    const h = try eng.prepareSession(.{
+        .domain = "probe.test",
+        .user = "u",
+        .password = "p",
+        .host = "127.0.0.1",
+        .port = 5222,
+    });
+    eng.wireConnectingFd(h, fd);
+
+    var saw_read = false;
+    var saw_write = false;
+    for (eng.changes.items) |ch| {
+        if (ch.ident != @as(usize, @intCast(fd))) continue;
+        if (ch.filter == std.c.EVFILT.READ) saw_read = true;
+        if (ch.filter == std.c.EVFILT.WRITE) saw_write = true;
+    }
+    try std.testing.expect(!saw_read);
+    try std.testing.expect(saw_write);
+    const s = eng.sessionAt(h).?;
+    try std.testing.expect(!s.read_registered);
+    try std.testing.expect(s.write_registered);
+
+    s.fail(alloc, "test-done");
+    eng.reapDead();
 }
 
 test "engine: schedule rejects a negative delay without arming anything" {
