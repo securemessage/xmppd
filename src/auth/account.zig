@@ -59,6 +59,8 @@ pub fn handlePasswordChange(comptime Store: type, self: *handler_mod.AuthHandler
         } };
     };
 
+    self.cred_cache_mutex.lock();
+    defer self.cred_cache_mutex.unlock();
     self.store.changePassword(self.allocator, account_username, req.new_password) catch |err| {
         const reason: []const u8 = switch (err) {
             error.UserNotFound => "item-not-found",
@@ -72,7 +74,7 @@ pub fn handlePasswordChange(comptime Store: type, self: *handler_mod.AuthHandler
         } };
     };
 
-    self.cacheInvalidate(account_username);
+    self.cacheInvalidateLocked(account_username);
     log.info("password changed for '{s}'", .{account_username});
     return protocol.Message{ .password_change_result = .{
         .conn_id = req.conn_id,
@@ -112,6 +114,8 @@ pub fn handleAccountDelete(comptime Store: type, self: *handler_mod.AuthHandler(
     };
 
     // Remove from UserStore (ignore UserNotFound, may be external auth)
+    self.cred_cache_mutex.lock();
+    defer self.cred_cache_mutex.unlock();
     self.store.removeUser(self.allocator, account_username) catch |err| {
         switch (err) {
             error.UserNotFound => {},
@@ -131,7 +135,7 @@ pub fn handleAccountDelete(comptime Store: type, self: *handler_mod.AuthHandler(
     // delete callback for cleanup. For now, locks are cleaned via xmppctl unlock
     // or naturally don't apply once the account is gone.
 
-    self.cacheInvalidate(account_username);
+    self.cacheInvalidateLocked(account_username);
     log.info("account deleted (auth): '{s}'", .{account_username});
     return protocol.Message{ .account_delete_result = .{
         .conn_id = req.conn_id,

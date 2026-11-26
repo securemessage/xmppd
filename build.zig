@@ -1930,6 +1930,19 @@ pub fn build(b: *std.Build) void {
     auth_runner_mod.addImport("handler", auth_handler_mod);
     auth_runner_mod.addImport("auth_metrics", auth_metrics_mod);
 
+    const auth_lane_runner_mod = b.createModule(.{
+        .root_source_file = b.path("src/auth/lane_runner.zig"),
+        .target = target,
+        .optimize = optimize,
+    });
+    auth_lane_runner_mod.addImport("ipc_protocol", auth_ipc_protocol_mod);
+    auth_lane_runner_mod.addImport("ipc_server", auth_ipc_server_mod);
+    auth_lane_runner_mod.addImport("event_loop", auth_event_loop_mod);
+    auth_lane_runner_mod.addImport("handler", auth_handler_mod);
+    auth_lane_runner_mod.addImport("sasl", sasl_mod);
+    auth_lane_runner_mod.addImport("crypto_pool", crypto_pool_mod);
+    auth_lane_runner_mod.addImport("auth_metrics", auth_metrics_mod);
+
     const auth_mod = b.createModule(.{
         .root_source_file = b.path("src/auth/main.zig"),
         .target = target,
@@ -1951,6 +1964,7 @@ pub fn build(b: *std.Build) void {
     auth_mod.addImport("schema", schema_mod);
     auth_mod.addImport("backend", auth_backend_mod);
     auth_mod.addImport("runner", auth_runner_mod);
+    auth_mod.addImport("lane_runner", auth_lane_runner_mod);
     auth_mod.addImport("auth_metrics", auth_metrics_mod);
     auth_mod.addImport("xmppd_log", xmppd_log_mod);
     auth_mod.addImport("root_allocator", root_allocator_mod);

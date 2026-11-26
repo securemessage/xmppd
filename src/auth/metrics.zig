@@ -1,11 +1,10 @@
 //! Per-daemon instrumentation for the auth event loop, in the style of
 //! src/core/worker/metrics.zig.
 //!
-//! One global Counters block per process. The auth daemon's event loop is
-//! the only writer and, because SIGUSR1 arrives as EVFILT_SIGNAL on that
-//! same loop, also the only reader: bumps are plain monotonic load+store
-//! (no lock prefix). Crypto-pool workers never touch this block; a job's
-//! latency rides its Completion back to the loop and is counted there.
+//! One global Counters block per process. Auth lane loops are concurrent
+//! writers after A7, so every bump is an atomic RMW. Crypto-pool workers
+//! never touch this block; a job's latency rides its Completion back to a
+//! lane loop and is counted there. SIGUSR1 dumps read atomics from lane 0.
 //!
 //! This module is a leaf on purpose: handler.zig is compiled into the
 //! xmppd-auth and xmppd-auth-oidc module graphs separately, and the shared
@@ -73,11 +72,10 @@ pub const Counters = struct {
 
 pub var counters: Counters = .{};
 
-/// Single-writer bump: a monotonic load plus store compiles to
-/// mov/add/mov with no lock prefix, and the loop thread is the only
-/// writer so nothing can tear (M1 pattern).
+/// Multi-lane bump. Monotonic ordering is enough for independent counters;
+/// the values are observability, not synchronization tokens.
 inline fn bump(c: *Counter, n: u64) void {
-    c.store(c.load(.monotonic) + n, .monotonic);
+    _ = c.fetchAdd(n, .monotonic);
 }
 
 /// One auth_request arrived; mech is @intFromEnum(MechanismId).
@@ -127,9 +125,7 @@ pub inline fn checkLockout() void {
 /// Queue depth seen by put() after the job lands; raises the high-water
 /// mark on an increase. Called on the loop thread under job_mutex.
 pub inline fn poolQueued(depth: usize) void {
-    const d: u64 = @intCast(depth);
-    const hw = counters.pool_queue_high_water.load(.monotonic);
-    if (d > hw) counters.pool_queue_high_water.store(d, .monotonic);
+    _ = counters.pool_queue_high_water.fetchMax(@intCast(depth), .monotonic);
 }
 
 /// One finished pool job and its queue-to-done latency in microseconds.
@@ -142,10 +138,8 @@ pub inline fn poolJobDone(latency_us: u64) void {
 
 /// A SCRAM session slot went active.
 pub inline fn replayInserted() void {
-    const n = counters.replay_occupied.load(.monotonic) + 1;
-    counters.replay_occupied.store(n, .monotonic);
-    const hw = counters.replay_high_water.load(.monotonic);
-    if (n > hw) counters.replay_high_water.store(n, .monotonic);
+    const n = counters.replay_occupied.fetchAdd(1, .monotonic) + 1;
+    _ = counters.replay_high_water.fetchMax(n, .monotonic);
 }
 
 /// An insert hit a probe window of all-live tags; the verify is refused
@@ -163,9 +157,8 @@ pub inline fn scramStale() void {
 /// A replay slot went inactive; a remove without a matching insert is a
 /// programmer error.
 pub inline fn replayRemoved() void {
-    const n = counters.replay_occupied.load(.monotonic);
-    std.debug.assert(n > 0);
-    counters.replay_occupied.store(n - 1, .monotonic);
+    std.debug.assert(counters.replay_occupied.load(.monotonic) > 0);
+    _ = counters.replay_occupied.fetchSub(1, .monotonic);
 }
 
 /// A lane's intake paused on the outbound backlog watermark.

@@ -1,11 +1,12 @@
 //! # Rate Limiter v2: bounded per-account and per-IP admission
 //!
-//! Fixed-size open-addressed tables (one per account, one per IP). Each
-//! entry stores the key bytes (not just a hash), a tumbling window counter
-//! and a consecutive-failure lockout. Expired entries become tombstones on
-//! the probe path and are reused; when a table is full of live entries the
-//! oldest unlocked entry is evicted, and a table where every entry is
-//! locked still rejects new keys (fail closed).
+//! Fixed-size open-addressed tables (one per account, one per IP), split
+//! into independently locked contiguous partitions. Each entry stores the
+//! key bytes (not just a hash), a tumbling window counter and a
+//! consecutive-failure lockout. Expired entries become tombstones on the
+//! partition-local probe path and are reused; when a partition is full of
+//! live entries the oldest unlocked entry is evicted, and a partition where
+//! every entry is locked still rejects new keys (fail closed).
 //!
 //! Attempts are counted at admission, so work already in flight is bounded.
 //! The outcome updates only the failure counter and lockout. Windows are
@@ -21,6 +22,21 @@ const log = std.log.scoped(.rate_limiter);
 
 /// Number of entries per table (power of two).
 pub const table_size = 1024;
+
+/// Key-partitioned locking stripes per table. The table is split into
+/// contiguous independent partitions, not merely locked by key: a probe
+/// sequence must never cross into a partition its mutex does not own.
+pub const shard_count = 4;
+
+const shard_bits = std.math.log2_int(usize, shard_count);
+
+/// Entries in one independently locked partition.
+pub const shard_entries = table_size / shard_count;
+
+comptime {
+    std.debug.assert(table_size % shard_count == 0);
+    std.debug.assert(std.math.isPowerOfTwo(shard_entries));
+}
 
 /// Longest tracked key. Account names and IP strings above this bound are
 /// rejected by admission (fail closed) rather than folded into a hash.
@@ -94,8 +110,12 @@ pub const RateLimiter = struct {
     policy: RatePolicy,
     allocator: std.mem.Allocator,
     /// Last second the full-table warning was logged; keeps a flood of
-    /// untrackable keys from flooding the log.
+    /// untrackable keys from flooding the log. Writes are serialized by
+    /// unavailable_log_mutex; tests may read it after their operations end.
     last_unavailable_log: u32 = 0,
+    account_shards: [shard_count]std.Thread.Mutex = [_]std.Thread.Mutex{.{}} ** shard_count,
+    ip_shards: [shard_count]std.Thread.Mutex = [_]std.Thread.Mutex{.{}} ** shard_count,
+    unavailable_log_mutex: std.Thread.Mutex = .{},
 
     pub fn init(allocator: std.mem.Allocator, policy: RatePolicy) !RateLimiter {
         var p = policy;
@@ -118,6 +138,16 @@ pub const RateLimiter = struct {
         self.allocator.free(self.ip_table);
     }
 
+    fn shardIndex(key: []const u8) usize {
+        return @intCast(hashKey(key) & (shard_count - 1));
+    }
+
+    fn lockShard(shards: *[shard_count]std.Thread.Mutex, key: []const u8) *std.Thread.Mutex {
+        const shard = &shards[shardIndex(key)];
+        shard.lock();
+        return shard;
+    }
+
     /// Count one attempt for both keys and check them.
     pub fn admit(self: *RateLimiter, username: []const u8, client_ip: []const u8) Decision {
         return self.admitAt(username, client_ip, currentEpoch());
@@ -126,7 +156,9 @@ pub const RateLimiter = struct {
     /// Count one attempt for both keys at an explicit time (tests).
     pub fn admitAt(self: *RateLimiter, username: []const u8, client_ip: []const u8, now: u32) Decision {
         if (username.len > 0) {
-            switch (self.admitKey(self.account_table, username, self.policy.max_per_account, now, .count)) {
+            const shard = lockShard(&self.account_shards, username);
+            defer shard.unlock();
+            switch (self.admitKeyLocked(self.account_table, username, self.policy.max_per_account, now, .count)) {
                 .allowed => {},
                 .locked => return .account_locked,
                 .rate_limited => return .account_rate_limited,
@@ -134,7 +166,9 @@ pub const RateLimiter = struct {
             }
         }
         if (client_ip.len > 0) {
-            switch (self.admitKey(self.ip_table, client_ip, self.policy.max_per_ip, now, .count)) {
+            const shard = lockShard(&self.ip_shards, client_ip);
+            defer shard.unlock();
+            switch (self.admitKeyLocked(self.ip_table, client_ip, self.policy.max_per_ip, now, .count)) {
                 .allowed => {},
                 .locked => return .ip_locked,
                 .rate_limited => return .ip_rate_limited,
@@ -152,7 +186,9 @@ pub const RateLimiter = struct {
 
     pub fn admitIpAt(self: *RateLimiter, client_ip: []const u8, now: u32) KeyDecision {
         if (client_ip.len == 0) return .allowed;
-        return self.admitKey(self.ip_table, client_ip, self.policy.max_per_ip, now, .count);
+        const shard = lockShard(&self.ip_shards, client_ip);
+        defer shard.unlock();
+        return self.admitKeyLocked(self.ip_table, client_ip, self.policy.max_per_ip, now, .count);
     }
 
     /// Count one account attempt only.
@@ -162,7 +198,9 @@ pub const RateLimiter = struct {
 
     pub fn admitAccountAt(self: *RateLimiter, username: []const u8, now: u32) KeyDecision {
         if (username.len == 0) return .allowed;
-        return self.admitKey(self.account_table, username, self.policy.max_per_account, now, .count);
+        const shard = lockShard(&self.account_shards, username);
+        defer shard.unlock();
+        return self.admitKeyLocked(self.account_table, username, self.policy.max_per_account, now, .count);
     }
 
     /// Count one account attempt and, when jobs are already in flight for
@@ -173,7 +211,9 @@ pub const RateLimiter = struct {
 
     pub fn admitAccountPendingAt(self: *RateLimiter, username: []const u8, pending: usize, now: u32) KeyDecision {
         if (username.len == 0) return .allowed;
-        const decision = self.admitAccountAt(username, now);
+        const shard = lockShard(&self.account_shards, username);
+        defer shard.unlock();
+        const decision = self.admitKeyLocked(self.account_table, username, self.policy.max_per_account, now, .count);
         if (decision != .allowed) return decision;
         if (pending == 0) return .allowed;
 
@@ -194,7 +234,9 @@ pub const RateLimiter = struct {
     /// Test-only explicit-time variant of check.
     pub fn checkAt(self: *RateLimiter, username: []const u8, client_ip: []const u8, now: u32) Decision {
         if (username.len > 0) {
-            switch (self.admitKey(self.account_table, username, self.policy.max_per_account, now, .check)) {
+            const shard = lockShard(&self.account_shards, username);
+            defer shard.unlock();
+            switch (self.admitKeyLocked(self.account_table, username, self.policy.max_per_account, now, .check)) {
                 .allowed => {},
                 .locked => return .account_locked,
                 .rate_limited => return .account_rate_limited,
@@ -202,7 +244,9 @@ pub const RateLimiter = struct {
             }
         }
         if (client_ip.len > 0) {
-            switch (self.admitKey(self.ip_table, client_ip, self.policy.max_per_ip, now, .check)) {
+            const shard = lockShard(&self.ip_shards, client_ip);
+            defer shard.unlock();
+            switch (self.admitKeyLocked(self.ip_table, client_ip, self.policy.max_per_ip, now, .check)) {
                 .allowed => {},
                 .locked => return .ip_locked,
                 .rate_limited => return .ip_rate_limited,
@@ -222,11 +266,15 @@ pub const RateLimiter = struct {
 
     pub fn checkLockAt(self: *RateLimiter, username: []const u8, client_ip: []const u8, now: u32) LockDecision {
         if (username.len > 0) {
+            const shard = lockShard(&self.account_shards, username);
+            defer shard.unlock();
             if (self.find(self.account_table, username)) |entry| {
                 if (entry.locked_until > now) return .account_locked;
             }
         }
         if (client_ip.len > 0) {
+            const shard = lockShard(&self.ip_shards, client_ip);
+            defer shard.unlock();
             if (self.find(self.ip_table, client_ip)) |entry| {
                 if (entry.locked_until > now) return .ip_locked;
             }
@@ -243,7 +291,9 @@ pub const RateLimiter = struct {
 
     pub fn recordOutcomeAt(self: *RateLimiter, username: []const u8, client_ip: []const u8, success: bool, now: u32) void {
         if (username.len > 0) {
-            self.recordKey(
+            const shard = lockShard(&self.account_shards, username);
+            defer shard.unlock();
+            self.recordKeyLocked(
                 self.account_table,
                 username,
                 success,
@@ -253,7 +303,9 @@ pub const RateLimiter = struct {
             );
         }
         if (client_ip.len > 0) {
-            self.recordKey(
+            const shard = lockShard(&self.ip_shards, client_ip);
+            defer shard.unlock();
+            self.recordKeyLocked(
                 self.ip_table,
                 client_ip,
                 success,
@@ -266,7 +318,8 @@ pub const RateLimiter = struct {
 
     const AdmitMode = enum { count, check };
 
-    fn admitKey(self: *RateLimiter, table: []RateEntry, key: []const u8, max: u32, now: u32, mode: AdmitMode) KeyDecision {
+    /// Caller holds the key's table shard lock.
+    fn admitKeyLocked(self: *RateLimiter, table: []RateEntry, key: []const u8, max: u32, now: u32, mode: AdmitMode) KeyDecision {
         if (key.len > max_key_len) return .unavailable;
         if (mode == .check) {
             const entry = self.find(table, key) orelse return .allowed;
@@ -288,7 +341,8 @@ pub const RateLimiter = struct {
         return .allowed;
     }
 
-    fn recordKey(
+    /// Caller holds the key's table shard lock.
+    fn recordKeyLocked(
         self: *RateLimiter,
         table: []RateEntry,
         key: []const u8,
@@ -328,10 +382,12 @@ pub const RateLimiter = struct {
     }
 
     fn noteFull(self: *RateLimiter, now: u32) void {
+        self.unavailable_log_mutex.lock();
+        defer self.unavailable_log_mutex.unlock();
         if (self.last_unavailable_log != 0 and now >= self.last_unavailable_log and
             now - self.last_unavailable_log < self.policy.window_seconds) return;
         self.last_unavailable_log = now;
-        log.warn("rate table full of live entries and every entry is locked; new key cannot be tracked", .{});
+        log.warn("rate table partition full of live entries and every entry is locked; new key cannot be tracked", .{});
     }
 
     fn evictAfter(self: *RateLimiter) u32 {
@@ -345,12 +401,29 @@ pub const RateLimiter = struct {
         return now - entry.last_seen >= self.evictAfter();
     }
 
+    fn shardHome(key: []const u8) usize {
+        const hash = hashKey(key);
+        const start = shardIndex(key) * shard_entries;
+        // The shard selector spends the low bits; use higher bits for the
+        // in-shard probe start so the two are not correlated.
+        return start + @as(usize, @intCast((hash >> shard_bits) & (shard_entries - 1)));
+    }
+
+    fn shardStart(key: []const u8) usize {
+        return shardIndex(key) * shard_entries;
+    }
+
+    fn nextInShard(start: usize, idx: usize) usize {
+        return start + ((idx - start + 1) & (shard_entries - 1));
+    }
+
     fn find(self: *RateLimiter, table: []RateEntry, key: []const u8) ?*RateEntry {
         _ = self;
         const hash = hashKey(key);
-        var idx = @as(usize, @intCast(hash & (table_size - 1)));
+        const start = shardStart(key);
+        var idx = shardHome(key);
         var probes: usize = 0;
-        while (probes < table_size) : (probes += 1) {
+        while (probes < shard_entries) : (probes += 1) {
             const entry = &table[idx];
             switch (entry.state) {
                 .empty => return null,
@@ -360,18 +433,19 @@ pub const RateLimiter = struct {
                 },
                 .tombstone => {},
             }
-            idx = (idx + 1) & (table_size - 1);
+            idx = nextInShard(start, idx);
         }
         return null;
     }
 
     fn findOrCreate(self: *RateLimiter, table: []RateEntry, key: []const u8, now: u32) ?*RateEntry {
         const hash = hashKey(key);
-        var idx = @as(usize, @intCast(hash & (table_size - 1)));
+        const start = shardStart(key);
+        var idx = shardHome(key);
         var first_tombstone: ?usize = null;
         var probes: usize = 0;
 
-        while (probes < table_size) : (probes += 1) {
+        while (probes < shard_entries) : (probes += 1) {
             const entry = &table[idx];
             switch (entry.state) {
                 .empty => return self.insertAt(table, first_tombstone orelse idx, key, hash, now),
@@ -387,21 +461,22 @@ pub const RateLimiter = struct {
                     }
                 },
             }
-            idx = (idx + 1) & (table_size - 1);
+            idx = nextInShard(start, idx);
         }
         if (first_tombstone) |slot| return self.insertAt(table, slot, key, hash, now);
 
-        // The table is full of live entries. Reclaim the oldest entry that is
-        // not locked; a lock must survive the flood that created it. If every
-        // entry is locked the key is untrackable and admission fails closed.
+        // The key's partition is full of live entries. Reclaim the oldest
+        // entry that is not locked; a lock must survive the flood that
+        // created it. If every partition entry is locked the key is
+        // untrackable and admission fails closed.
         var victim: ?usize = null;
         var oldest: u32 = std.math.maxInt(u32);
-        for (table, 0..) |*entry, i| {
+        for (table[start..][0..shard_entries], 0..) |*entry, shard_slot| {
             if (entry.state != .occupied) continue;
             if (entry.locked_until > now) continue;
             if (entry.last_seen <= oldest) {
                 oldest = entry.last_seen;
-                victim = i;
+                victim = start + shard_slot;
             }
         }
         if (victim) |slot| {
@@ -448,6 +523,55 @@ pub fn testCurrentEpoch() u32 {
 
 fn testLimiter(policy: RatePolicy) !RateLimiter {
     return RateLimiter.init(std.testing.allocator, policy);
+}
+
+const ShardFill = struct {
+    first: []const u8,
+    second: []const u8,
+};
+
+fn copyTestKey(dest: *[32]u8, key: []const u8) []const u8 {
+    @memcpy(dest[0..key.len], key);
+    return dest[0..key.len];
+}
+
+fn keyInShard(shard: usize, ordinal: usize, buf: *[32]u8) ![]const u8 {
+    var seen: usize = 0;
+    var candidate: usize = 0;
+    while (true) {
+        const key = try std.fmt.bufPrint(buf, "user-{d}", .{candidate});
+        candidate += 1;
+        if (RateLimiter.shardIndex(key) != shard) continue;
+        if (seen == ordinal) return key;
+        seen += 1;
+    }
+}
+
+/// Fill exactly one rate-table partition and return its first two keys.
+/// Partition-local fullness must be deterministic; filling the whole table
+/// with arbitrary keys only tests whichever shards happen to overflow.
+fn fillOneShard(
+    limiter: *RateLimiter,
+    shard: usize,
+    now: u32,
+    first_buf: *[32]u8,
+    second_buf: *[32]u8,
+) !ShardFill {
+    var first: ?[]const u8 = null;
+    var second: ?[]const u8 = null;
+    var inserted: usize = 0;
+    var candidate: usize = 0;
+    var buf: [32]u8 = undefined;
+    while (inserted < shard_entries) {
+        const key = try std.fmt.bufPrint(&buf, "user-{d}", .{candidate});
+        candidate += 1;
+        if (RateLimiter.shardIndex(key) != shard) continue;
+        if (inserted == 0) first = copyTestKey(first_buf, key);
+        if (inserted == 1) second = copyTestKey(second_buf, key);
+        try std.testing.expectEqual(Decision.allowed, limiter.admitAt(key, "", now));
+        inserted += 1;
+    }
+    return .{ .first = first.?, .second = second.? };
 }
 
 test "RateLimiter: allows initial attempts" {
@@ -694,7 +818,7 @@ test "RateLimiter: pending jobs count against the account lockout threshold" {
     try std.testing.expectEqual(KeyDecision.rate_limited, limiter.admitAccountPendingAt("alice", 1, 100));
 }
 
-test "RateLimiter: a full table evicts the oldest unlocked entry" {
+test "RateLimiter: a full partition evicts the oldest unlocked entry" {
     var limiter = try testLimiter(.{
         .max_per_account = 1000,
         .max_per_ip = 1000,
@@ -705,26 +829,24 @@ test "RateLimiter: a full table evicts the oldest unlocked entry" {
     });
     defer limiter.deinit();
 
-    var buf: [32]u8 = undefined;
-    var i: usize = 0;
-    while (i < table_size) : (i += 1) {
-        const key = try std.fmt.bufPrint(&buf, "user-{d}", .{i});
-        try std.testing.expectEqual(Decision.allowed, limiter.admitAt(key, "", 1000));
-    }
+    var first_buf: [32]u8 = undefined;
+    var second_buf: [32]u8 = undefined;
+    const shard = RateLimiter.shardIndex("new");
+    const fill = try fillOneShard(&limiter, shard, 1000, &first_buf, &second_buf);
 
-    // Keep every entry inside the eviction horizon, with user-0 oldest.
+    // Keep every entry inside the eviction horizon, with the first key oldest.
     for (limiter.account_table) |*entry| {
         if (entry.state == .occupied) entry.last_seen = 1100;
     }
-    limiter.find(limiter.account_table, "user-0").?.last_seen = 1000;
-    limiter.find(limiter.account_table, "user-1").?.last_seen = 1001;
+    limiter.find(limiter.account_table, fill.first).?.last_seen = 1000;
+    limiter.find(limiter.account_table, fill.second).?.last_seen = 1001;
 
     try std.testing.expectEqual(Decision.allowed, limiter.admitAt("new", "", 1100));
-    try std.testing.expect(limiter.find(limiter.account_table, "user-0") == null);
+    try std.testing.expect(limiter.find(limiter.account_table, fill.first) == null);
     try std.testing.expect(limiter.find(limiter.account_table, "new") != null);
 }
 
-test "RateLimiter: a full table where every entry is locked fails closed" {
+test "RateLimiter: a full partition where every entry is locked fails closed" {
     var limiter = try testLimiter(.{
         .max_per_account = 1000,
         .max_per_ip = 1000,
@@ -735,12 +857,10 @@ test "RateLimiter: a full table where every entry is locked fails closed" {
     });
     defer limiter.deinit();
 
-    var buf: [32]u8 = undefined;
-    var i: usize = 0;
-    while (i < table_size) : (i += 1) {
-        const key = try std.fmt.bufPrint(&buf, "user-{d}", .{i});
-        _ = limiter.admitAt(key, "", 1000);
-    }
+    var first_buf: [32]u8 = undefined;
+    var second_buf: [32]u8 = undefined;
+    const shard = RateLimiter.shardIndex("new");
+    _ = try fillOneShard(&limiter, shard, 1000, &first_buf, &second_buf);
     for (limiter.account_table) |*entry| {
         if (entry.state == .occupied) entry.locked_until = 1200;
     }
@@ -759,25 +879,23 @@ test "RateLimiter: a lock outlives plain counters during eviction" {
     });
     defer limiter.deinit();
 
-    var buf: [32]u8 = undefined;
-    var i: usize = 0;
-    while (i < table_size) : (i += 1) {
-        const key = try std.fmt.bufPrint(&buf, "user-{d}", .{i});
-        _ = limiter.admitAt(key, "", 1000);
-    }
+    var first_buf: [32]u8 = undefined;
+    var second_buf: [32]u8 = undefined;
+    const shard = RateLimiter.shardIndex("new");
+    const fill = try fillOneShard(&limiter, shard, 1000, &first_buf, &second_buf);
     for (limiter.account_table) |*entry| {
         if (entry.state == .occupied) entry.last_seen = 1100;
     }
-    // user-0 is the oldest, but it is locked. user-1 is the oldest entry
-    // that may be reclaimed.
-    const locked = limiter.find(limiter.account_table, "user-0").?;
+    // The first key is the oldest, but it is locked. The second key is the
+    // oldest entry that may be reclaimed.
+    const locked = limiter.find(limiter.account_table, fill.first).?;
     locked.last_seen = 1000;
     locked.locked_until = 1200;
-    limiter.find(limiter.account_table, "user-1").?.last_seen = 1001;
+    limiter.find(limiter.account_table, fill.second).?.last_seen = 1001;
 
     try std.testing.expectEqual(Decision.allowed, limiter.admitAt("new", "", 1100));
-    try std.testing.expect(limiter.find(limiter.account_table, "user-0") != null);
-    try std.testing.expect(limiter.find(limiter.account_table, "user-1") == null);
+    try std.testing.expect(limiter.find(limiter.account_table, fill.first) != null);
+    try std.testing.expect(limiter.find(limiter.account_table, fill.second) == null);
     try std.testing.expect(limiter.find(limiter.account_table, "new") != null);
 }
 
@@ -792,21 +910,23 @@ test "RateLimiter: the full-table warning is rate limited" {
     });
     defer limiter.deinit();
 
-    var buf: [32]u8 = undefined;
-    var i: usize = 0;
-    while (i < table_size) : (i += 1) {
-        const key = try std.fmt.bufPrint(&buf, "user-{d}", .{i});
-        _ = limiter.admitAt(key, "", 1000);
-    }
+    var first_buf: [32]u8 = undefined;
+    var second_buf: [32]u8 = undefined;
+    const shard = RateLimiter.shardIndex("new");
+    _ = try fillOneShard(&limiter, shard, 1000, &first_buf, &second_buf);
     for (limiter.account_table) |*entry| {
         if (entry.state == .occupied) entry.locked_until = 5000;
     }
 
-    limiter.recordOutcomeAt("x", "", true, 2000);
+    var key_buf: [32]u8 = undefined;
+    const x = try keyInShard(shard, shard_entries, &key_buf);
+    limiter.recordOutcomeAt(x, "", true, 2000);
     try std.testing.expectEqual(@as(u32, 2000), limiter.last_unavailable_log);
-    limiter.recordOutcomeAt("y", "", true, 2010);
+    const y = try keyInShard(shard, shard_entries + 1, &key_buf);
+    limiter.recordOutcomeAt(y, "", true, 2010);
     try std.testing.expectEqual(@as(u32, 2000), limiter.last_unavailable_log);
-    limiter.recordOutcomeAt("z", "", true, 2060);
+    const z = try keyInShard(shard, shard_entries + 2, &key_buf);
+    limiter.recordOutcomeAt(z, "", true, 2060);
     try std.testing.expectEqual(@as(u32, 2060), limiter.last_unavailable_log);
 }
 
@@ -815,7 +935,7 @@ test "RateLimiter: key bytes distinguish equal hashes" {
     defer limiter.deinit();
 
     // Force a collision-shaped entry: same hash as "bob", different bytes.
-    const idx = @as(usize, @intCast(hashKey("bob") & (table_size - 1)));
+    const idx = RateLimiter.shardHome("bob");
     var entry = &limiter.account_table[idx];
     entry.* = .{
         .state = .occupied,
@@ -830,4 +950,49 @@ test "RateLimiter: key bytes distinguish equal hashes" {
     try std.testing.expect(limiter.find(limiter.account_table, "bob") == null);
     const created = limiter.findOrCreate(limiter.account_table, "bob", 100) orelse return error.NoEntry;
     try std.testing.expectEqualStrings("bob", created.key[0..@as(usize, created.key_len)]);
+}
+
+test "RateLimiter: concurrent same-account admissions keep an exact count" {
+    var limiter = try testLimiter(.{
+        .max_per_account = 1000,
+        .max_per_ip = 1000,
+    });
+    defer limiter.deinit();
+
+    const N = 4;
+    const iterations = 100;
+    var go: std.atomic.Value(u32) = .init(0);
+    var failures: [N]bool = .{false} ** N;
+    var threads: [N]std.Thread = undefined;
+
+    const Worker = struct {
+        fn run(l: *RateLimiter, flag: *std.atomic.Value(u32), failed: *bool, iteration_count: usize) void {
+            var spins: u64 = 0;
+            while (flag.load(.acquire) == 0) {
+                spins += 1;
+                if (spins > 1_000_000_000) {
+                    failed.* = true;
+                    return;
+                }
+                std.atomic.spinLoopHint();
+            }
+            var i: usize = 0;
+            while (i < iteration_count) : (i += 1) {
+                if (l.admitAccountAt("alice", 1000) != .allowed) {
+                    failed.* = true;
+                    return;
+                }
+            }
+        }
+    };
+
+    for (0..N) |i| {
+        threads[i] = try std.Thread.spawn(.{}, Worker.run, .{ &limiter, &go, &failures[i], iterations });
+    }
+    go.store(1, .release);
+    for (&threads) |t| t.join();
+    for (failures) |failed| try std.testing.expect(!failed);
+
+    const entry = limiter.find(limiter.account_table, "alice") orelse return error.NoEntry;
+    try std.testing.expectEqual(@as(u32, N * iterations), entry.count);
 }

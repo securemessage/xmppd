@@ -30,6 +30,10 @@ const precis = @import("precis_username");
 /// authcid and therefore cannot share the same buffer.
 pub threadlocal var auth_precis_scratch: precis.Scratch = undefined;
 
+/// Auth lane executing the current handler call. Lane worker threads set
+/// this once; tests and the single-loop daemon stay on lane zero.
+pub threadlocal var current_lane_id: u16 = 0;
+
 const protocol = @import("ipc_protocol");
 const RateLimiter = @import("rate_limiter").RateLimiter;
 const policy_mod = @import("policy");
@@ -220,6 +224,15 @@ pub fn AuthHandler(comptime Store: type) type {
         crypto_pool: ?*crypto_pool_mod.CryptoPool = null,
         /// Deferred PLAIN auths awaiting pool completion, keyed by job id.
         pending_plain: std.AutoHashMapUnmanaged(u64, plain_mech.PendingPlain) = .{},
+        /// Serializes cache fills and invalidations. Held across the
+        /// cache-check/store-read/cache-fill sequence so a password change
+        /// cannot be overtaken by a stale fill.
+        cred_cache_mutex: std.Thread.Mutex = .{},
+        /// Serializes the deferred PLAIN table shared by lane loops.
+        pending_plain_mutex: std.Thread.Mutex = .{},
+        /// Keyed replay tags are partition locked by cache-index stripe so
+        /// lanes do not serialize every verify on one mutex.
+        replay_stripes: [64]std.Thread.Mutex = [_]std.Thread.Mutex{.{}} ** 64,
 
         const Self = @This();
 
@@ -280,6 +293,13 @@ pub fn AuthHandler(comptime Store: type) type {
         /// Look up credentials in cache by precomputed hash.
         /// Returns cached creds if entry matches and is within TTL, null otherwise.
         pub fn cacheLookup(self: *Self, hash: u64, now: i64) ?sasl.StoredCredentials {
+            self.cred_cache_mutex.lock();
+            defer self.cred_cache_mutex.unlock();
+            return self.cacheLookupLocked(hash, now);
+        }
+
+        /// Caller holds cred_cache_mutex.
+        pub fn cacheLookupLocked(self: *Self, hash: u64, now: i64) ?sasl.StoredCredentials {
             const entry = &self.cred_cache[hash & (CRED_CACHE_SIZE - 1)];
             if (!entry.occupied or entry.username_hash != hash) return null;
             if (now - entry.timestamp > CRED_CACHE_TTL_SECONDS) {
@@ -291,6 +311,13 @@ pub fn AuthHandler(comptime Store: type) type {
 
         /// Store credentials in cache by precomputed hash.
         pub fn cacheStore(self: *Self, hash: u64, now: i64, creds: sasl.StoredCredentials) void {
+            self.cred_cache_mutex.lock();
+            defer self.cred_cache_mutex.unlock();
+            self.cacheStoreLocked(hash, now, creds);
+        }
+
+        /// Caller holds cred_cache_mutex.
+        pub fn cacheStoreLocked(self: *Self, hash: u64, now: i64, creds: sasl.StoredCredentials) void {
             self.cred_cache[hash & (CRED_CACHE_SIZE - 1)] = .{
                 .username_hash = hash,
                 .creds = creds,
@@ -301,6 +328,13 @@ pub fn AuthHandler(comptime Store: type) type {
 
         /// Invalidate cache entry for a username (on password change).
         pub fn cacheInvalidate(self: *Self, username: []const u8) void {
+            self.cred_cache_mutex.lock();
+            defer self.cred_cache_mutex.unlock();
+            self.cacheInvalidateLocked(username);
+        }
+
+        /// Caller holds cred_cache_mutex.
+        pub fn cacheInvalidateLocked(self: *Self, username: []const u8) void {
             const hash = hashUsername(username);
             const entry = &self.cred_cache[hash & (CRED_CACHE_SIZE - 1)];
             if (entry.occupied and entry.username_hash == hash) {

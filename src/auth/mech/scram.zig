@@ -174,13 +174,54 @@ fn replayExpiry(nonce: []const u8, now: i64, window_seconds: i64) i64 {
     return issued +| window_seconds;
 }
 
-/// True when nonce is already consumed and unexpired; expired hits are
-/// reclaimed in place so lookup also refreshes occupancy.
-fn replaySeen(comptime Store: type, self: *handler_mod.AuthHandler(Store), nonce: []const u8, now: i64) bool {
-    const capacity = self.replay_entries.len;
-    if (capacity == 0) return false;
+const ReplayWindowGuard = struct {
+    stripes: [REPLAY_PROBE]usize = undefined,
+    count: usize = 0,
+};
+
+/// Lock every stripe touched by a probe window in ascending stripe order.
+/// Windows can overlap, so locking only the home stripe would still race.
+fn lockReplayWindow(comptime Store: type, self: *handler_mod.AuthHandler(Store), home: usize, capacity: usize) ReplayWindowGuard {
+    var guard = ReplayWindowGuard{};
+    var i: usize = 0;
+    window_loop: while (i < REPLAY_PROBE) : (i += 1) {
+        const stripe = ((home + i) % capacity) % self.replay_stripes.len;
+        var pos: usize = 0;
+        while (pos < guard.count) : (pos += 1) {
+            if (guard.stripes[pos] == stripe) continue :window_loop;
+            if (guard.stripes[pos] > stripe) break;
+        }
+        var shift = guard.count;
+        while (shift > pos) : (shift -= 1) {
+            guard.stripes[shift] = guard.stripes[shift - 1];
+        }
+        guard.stripes[pos] = stripe;
+        guard.count += 1;
+    }
+    var lock_i: usize = 0;
+    while (lock_i < guard.count) : (lock_i += 1) {
+        self.replay_stripes[guard.stripes[lock_i]].lock();
+    }
+    return guard;
+}
+
+fn unlockReplayWindow(comptime Store: type, self: *handler_mod.AuthHandler(Store), guard: *const ReplayWindowGuard) void {
+    var i = guard.count;
+    while (i > 0) {
+        i -= 1;
+        self.replay_stripes[guard.stripes[i]].unlock();
+    }
+}
+
+fn replayHomeAndTag(comptime Store: type, self: *handler_mod.AuthHandler(Store), nonce: []const u8) struct { tag: [16]u8, home: usize } {
     const tag = nonceTag(&self.scram_secret, nonce);
-    const home = replayHome(&tag, capacity);
+    return .{ .tag = tag, .home = replayHome(&tag, self.replay_entries.len) };
+}
+
+/// True when nonce is already consumed and unexpired. Caller holds the
+/// probe-window stripes.
+fn replaySeenLocked(comptime Store: type, self: *handler_mod.AuthHandler(Store), tag: *const [16]u8, home: usize, now: i64) bool {
+    const capacity = self.replay_entries.len;
     var i: usize = 0;
     while (i < REPLAY_PROBE) : (i += 1) {
         const e = &self.replay_entries[(home + i) % capacity];
@@ -189,27 +230,32 @@ fn replaySeen(comptime Store: type, self: *handler_mod.AuthHandler(Store), nonce
             replayFree(e);
             continue;
         }
-        if (std.mem.eql(u8, &e.tag, &tag)) return true;
+        if (std.mem.eql(u8, &e.tag, tag)) return true;
     }
     return false;
 }
 
-/// Consume nonce into the replay cache. First free-or-expired slot inside
-/// the probe window wins. A window of all-live entries is error.CacheFull:
-/// evicting a live tag would reopen it to replay, so the verify is refused
-/// with temporary-auth-failure instead and counted (review 770).
-fn replayInsert(comptime Store: type, self: *handler_mod.AuthHandler(Store), nonce: []const u8, now: i64) error{CacheFull}!void {
+/// Test-facing lookup retained for cache-eviction unit tests. Production
+/// verifies consume with replayConsume, which makes check+insert atomic.
+fn replaySeen(comptime Store: type, self: *handler_mod.AuthHandler(Store), nonce: []const u8, now: i64) bool {
     const capacity = self.replay_entries.len;
-    if (capacity == 0) return error.CacheFull;
-    const tag = nonceTag(&self.scram_secret, nonce);
-    const home = replayHome(&tag, capacity);
+    if (capacity == 0) return false;
+    const ht = replayHomeAndTag(Store, self, nonce);
+    const guard = lockReplayWindow(Store, self, ht.home, capacity);
+    defer unlockReplayWindow(Store, self, &guard);
+    return replaySeenLocked(Store, self, &ht.tag, ht.home, now);
+}
+
+/// Insert without a duplicate check. Caller holds the probe-window stripes.
+fn replayInsertLocked(comptime Store: type, self: *handler_mod.AuthHandler(Store), nonce: []const u8, tag: *const [16]u8, home: usize, now: i64) error{CacheFull}!void {
+    const capacity = self.replay_entries.len;
     var i: usize = 0;
     while (i < REPLAY_PROBE) : (i += 1) {
         const e = &self.replay_entries[(home + i) % capacity];
         if (!e.occupied or now > e.expires_at) {
             replayFree(e);
             e.* = .{
-                .tag = tag,
+                .tag = tag.*,
                 .expires_at = replayExpiry(nonce, now, self.replay_window_seconds),
                 .occupied = true,
             };
@@ -219,6 +265,31 @@ fn replayInsert(comptime Store: type, self: *handler_mod.AuthHandler(Store), non
     }
     metrics.replayRefused();
     return error.CacheFull;
+}
+
+/// Test-facing insert retained for cache-eviction unit tests. Production
+/// verifies consume with replayConsume, which makes check+insert atomic.
+fn replayInsert(comptime Store: type, self: *handler_mod.AuthHandler(Store), nonce: []const u8, now: i64) error{CacheFull}!void {
+    const capacity = self.replay_entries.len;
+    if (capacity == 0) return error.CacheFull;
+    const ht = replayHomeAndTag(Store, self, nonce);
+    const guard = lockReplayWindow(Store, self, ht.home, capacity);
+    defer unlockReplayWindow(Store, self, &guard);
+    return replayInsertLocked(Store, self, nonce, &ht.tag, ht.home, now);
+}
+
+/// Atomically reject a live duplicate or consume a fresh server nonce.
+/// First free-or-expired slot inside the probe window wins. A window of
+/// all-live entries is error.CacheFull: evicting a live tag would reopen it
+/// to replay, so the verify is refused with temporary-auth-failure instead.
+fn replayConsume(comptime Store: type, self: *handler_mod.AuthHandler(Store), nonce: []const u8, now: i64) error{CacheFull,Replayed}!void {
+    const capacity = self.replay_entries.len;
+    if (capacity == 0) return error.CacheFull;
+    const ht = replayHomeAndTag(Store, self, nonce);
+    const guard = lockReplayWindow(Store, self, ht.home, capacity);
+    defer unlockReplayWindow(Store, self, &guard);
+    if (replaySeenLocked(Store, self, &ht.tag, ht.home, now)) return error.Replayed;
+    try replayInsertLocked(Store, self, nonce, &ht.tag, ht.home, now);
 }
 
 /// Credentials for a username that does not exist, derived from the
@@ -252,10 +323,12 @@ fn accountName(req_name: []const u8, uname_buf: []u8) ?[]const u8 {
 /// store; null on a lookup miss, error.StoreFailed on a backend error.
 fn lookupCredentials(comptime Store: type, self: *handler_mod.AuthHandler(Store), account_username: []const u8, name_hash: u64) error{StoreFailed}!?sasl.scram.StoredCredentials {
     const now = std.time.timestamp();
-    if (self.cacheLookup(name_hash, now)) |c| return c;
+    self.cred_cache_mutex.lock();
+    defer self.cred_cache_mutex.unlock();
+    if (self.cacheLookupLocked(name_hash, now)) |c| return c;
     const maybe = if (self.store.lookup(self.allocator, account_username)) |m| m else |_| return error.StoreFailed;
     const c = maybe orelse return null;
-    self.cacheStore(name_hash, now, c);
+    self.cacheStoreLocked(name_hash, now, c);
     return c;
 }
 
@@ -386,19 +459,22 @@ pub fn handleScramVerify(comptime Store: type, self: *handler_mod.AuthHandler(St
         return authFailure(req.conn_id, .not_authorized);
     }
 
-    // The exchange is well-formed and fresh now: consume the server nonce
-    // before the proof runs, so a retry needs a fresh challenge either way.
-    if (replaySeen(Store, self, parsed.server_nonce, now)) {
-        log.info("SCRAM auth failed: replayed server nonce conn={d}", .{req.conn_id});
-        self.policy.recordOutcome(account_username, req.client_ip, .failure);
-        return authFailure(req.conn_id, .not_authorized);
-    }
-    replayInsert(Store, self, parsed.server_nonce, now) catch {
-        // A live-tag eviction would reopen that tag to replay; refuse the
-        // verify instead (counted by authFailure + metrics.replayRefused).
-        log.info("SCRAM auth failed: replay cache probe window full conn={d}", .{req.conn_id});
-        self.policy.recordOutcome(account_username, req.client_ip, .failure);
-        return authFailure(req.conn_id, .temporary_auth_failure);
+    // The exchange is well-formed and fresh now: atomically consume the
+    // server nonce before the proof runs, so concurrent lanes cannot both
+    // accept the same challenge and a retry needs a fresh challenge either way.
+    replayConsume(Store, self, parsed.server_nonce, now) catch |err| switch (err) {
+        error.Replayed => {
+            log.info("SCRAM auth failed: replayed server nonce conn={d}", .{req.conn_id});
+            self.policy.recordOutcome(account_username, req.client_ip, .failure);
+            return authFailure(req.conn_id, .not_authorized);
+        },
+        error.CacheFull => {
+            // A live-tag eviction would reopen that tag to replay; refuse the
+            // verify instead (counted by authFailure + metrics.replayRefused).
+            log.info("SCRAM auth failed: replay cache probe window full conn={d}", .{req.conn_id});
+            self.policy.recordOutcome(account_username, req.client_ip, .failure);
+            return authFailure(req.conn_id, .temporary_auth_failure);
+        },
     };
 
     const server_sig = sasl.scram.verifyProof(&creds, parsed.auth_message, &parsed.client_proof) catch {
@@ -852,6 +928,65 @@ test "SCRAM v2: replay cache expires entries lazily and stays bounded" {
     try std.testing.expect(occupied <= handler.replay_entries.len);
     try std.testing.expect(refusals > 0);
     try std.testing.expect(replaySeen(TestUserStore, &handler, "nonce-one", later));
+}
+
+test "SCRAM v2: concurrent lanes consume one server nonce once" {
+    const allocator = std.testing.allocator;
+    var db = try MemoryBackend.open("", .{});
+    defer db.close();
+    var store = TestUserStore.init(&db);
+    var handler = try TestHandler.init(allocator, &store, testkit.test_handler_opts);
+    defer handler.deinit();
+
+    const N = 8;
+    const nonce = "shared-nonce";
+    const now = std.time.timestamp();
+    var go: std.atomic.Value(u32) = .init(0);
+    var outcomes: [N]enum { pending, consumed, replayed, failed } = .{.pending} ** N;
+    var threads: [N]std.Thread = undefined;
+
+    const Worker = struct {
+        fn run(h: *TestHandler, flag: *std.atomic.Value(u32), out: *@TypeOf(outcomes[0]), nonce_arg: []const u8, now_arg: i64) void {
+            var spins: u64 = 0;
+            while (flag.load(.acquire) == 0) {
+                spins += 1;
+                if (spins > 1_000_000_000) {
+                    out.* = .failed;
+                    return;
+                }
+                std.atomic.spinLoopHint();
+            }
+            replayConsume(TestUserStore, h, nonce_arg, now_arg) catch |err| switch (err) {
+                error.Replayed => {
+                    out.* = .replayed;
+                    return;
+                },
+                error.CacheFull => {
+                    out.* = .failed;
+                    return;
+                },
+            };
+            out.* = .consumed;
+        }
+    };
+
+    for (0..N) |i| {
+        threads[i] = try std.Thread.spawn(.{}, Worker.run, .{ &handler, &go, &outcomes[i], nonce, now });
+    }
+    go.store(1, .release);
+    for (&threads) |t| t.join();
+
+    var consumed: usize = 0;
+    var replayed: usize = 0;
+    for (outcomes) |outcome| {
+        switch (outcome) {
+            .consumed => consumed += 1,
+            .replayed => replayed += 1,
+            else => {},
+        }
+    }
+    try std.testing.expectEqual(@as(usize, 1), consumed);
+    try std.testing.expectEqual(@as(usize, N - 1), replayed);
 }
 
 test "SCRAM v2: a server nonce older than the freshness window is refused" {

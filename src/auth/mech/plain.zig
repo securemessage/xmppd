@@ -37,6 +37,8 @@ pub fn pendingFor(comptime Store: type, self: *handler_mod.AuthHandler(Store), u
     var current_buf: [policy_mod.account_key_max]u8 = undefined;
     const current = policy_mod.accountKey(username, &current_buf);
     var count: usize = 0;
+    self.pending_plain_mutex.lock();
+    defer self.pending_plain_mutex.unlock();
     var it = self.pending_plain.iterator();
     while (it.next()) |kv| {
         var key_buf: [policy_mod.account_key_max]u8 = undefined;
@@ -50,6 +52,8 @@ pub fn pendingFor(comptime Store: type, self: *handler_mod.AuthHandler(Store), u
 /// job id is unknown (stale/abandoned). Rate-limit bookkeeping runs
 /// here on the loop thread, same as the inline path.
 pub fn takeCryptoReply(comptime Store: type, self: *handler_mod.AuthHandler(Store), completion: crypto_pool_mod.Completion) ?handler_mod.DeferredReply {
+    self.pending_plain_mutex.lock();
+    defer self.pending_plain_mutex.unlock();
     const kv = self.pending_plain.fetchRemove(completion.id) orelse return null;
     const pend = kv.value;
     defer self.allocator.free(pend.client_ip);
@@ -219,7 +223,7 @@ pub fn handlePlainAuth(comptime Store: type, self: *handler_mod.AuthHandler(Stor
         // deep-copies the password (payload's backing buffer dies
         // with this dispatch).
         if (self.crypto_pool) |pool| {
-            const job_id = pool.put(password, creds.salt, creds.iteration_count, creds.stored_key) catch {
+            const job_id = pool.putLane(handler_mod.current_lane_id, password, creds.salt, creds.iteration_count, creds.stored_key) catch {
                 return .{ .reply = authFailure(req.conn_id, .temporary_auth_failure) };
             };
             const username_owned = self.allocator.dupe(u8, account_username) catch {
@@ -231,13 +235,16 @@ pub fn handlePlainAuth(comptime Store: type, self: *handler_mod.AuthHandler(Stor
                 log.err("pending auth alloc failed; job {d} completes orphaned", .{job_id});
                 return .{ .reply = authFailure(req.conn_id, .temporary_auth_failure) };
             };
-            self.pending_plain.put(self.allocator, job_id, .{
+            self.pending_plain_mutex.lock();
+            const put_result = self.pending_plain.put(self.allocator, job_id, .{
                 .slot = slot,
                 .slot_gen = slot_gen,
                 .conn_id = req.conn_id,
                 .username = username_owned,
                 .client_ip = ip_owned,
-            }) catch {
+            });
+            self.pending_plain_mutex.unlock();
+            put_result catch {
                 self.allocator.free(username_owned);
                 self.allocator.free(ip_owned);
                 return .{ .reply = authFailure(req.conn_id, .temporary_auth_failure) };

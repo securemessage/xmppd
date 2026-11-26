@@ -30,6 +30,7 @@ const handler_mod = @import("handler");
 const AuthHandler = handler_mod.AuthHandler(UserStore);
 const protocol = @import("ipc_protocol");
 const runner_mod = @import("runner");
+const lane_runner_mod = @import("lane_runner");
 const RateLimiter = @import("rate_limiter").RateLimiter;
 const RatePolicy = @import("rate_limiter").RatePolicy;
 const crypto_pool_mod = @import("crypto_pool");
@@ -71,12 +72,46 @@ fn verifyUsersAtStartup(comptime Backend: type, backend: *Backend, max_keys: usi
     return user_store_mod.verifyPreparedUsers(Backend, backend, max_keys);
 }
 
+/// Block every signal the lane loop consumes before any helper thread
+/// exists, so crypto and lane threads inherit the mask and only lane 0's
+/// EVFILT_SIGNAL knote observes them.
+fn blockLoopSignals() void {
+    const posix = std.posix;
+    var mask = posix.sigemptyset();
+    posix.sigaddset(&mask, posix.SIG.TERM);
+    posix.sigaddset(&mask, posix.SIG.INT);
+    posix.sigaddset(&mask, posix.SIG.HUP);
+    posix.sigaddset(&mask, posix.SIG.USR1);
+    posix.sigprocmask(posix.SIG.BLOCK, &mask, null);
+}
+
+fn detectCpuCount() u16 {
+    var ncpu: c_int = 1;
+    var len: usize = @sizeOf(c_int);
+    const name = "hw.ncpu";
+    const ret = std.c.sysctlbyname(
+        @ptrCast(name.ptr),
+        @ptrCast(&ncpu),
+        &len,
+        null,
+        0,
+    );
+    if (ret == 0 and ncpu > 0) {
+        return @intCast(@min(ncpu, 64));
+    }
+    return 1;
+}
+
+fn resolveLaneCount(workers: anytype) usize {
+    const n: usize = switch (workers) {
+        .kw => detectCpuCount(),
+        .num => |configured| configured,
+    };
+    return @intCast(@min(@max(n, 1), lane_runner_mod.MAX_LANES));
+}
+
 pub fn main() !void {
-    // A1: block SIGUSR1 before any thread exists so every spawned thread
-    // inherits the mask. A process-directed USR1 can then never take its
-    // default terminate on an unblocked thread; the loop's EVFILT_SIGNAL
-    // knote still records it and dumps the counters.
-    metrics.blockUsr1();
+    blockLoopSignals();
 
     var root = root_allocator.Root.init();
     defer root.deinit();
@@ -258,18 +293,22 @@ pub fn main() !void {
     }
     defer if (pool_started) crypto_pool.stop();
 
-    // Run the shared auth daemon loop (src/auth/runner.zig): it owns the
-    // IPC listener, the kqueue, lane generations, intake backpressure,
-    // flush coalescing, the crypto-pool drain and signals.
+    // Run the multi-lane auth loop. Lane 0 keeps accept, signals and the
+    // crypto-completion router on this thread; workers 1..N-1 run the same
+    // lane code on spawned threads. Lane count follows core.workers so the
+    // daemons scale to the same machine shape.
+    const lane_count = resolveLaneCount(v.core.workers);
+    log.info("auth lane threads: {d}", .{lane_count});
     var hooks = AuthHooks{ .crypto_pool = if (pool_started) &crypto_pool else null };
-    var auth_runner: runner_mod.Runner(UserStore, AuthHooks) = undefined;
+    var auth_runner: lane_runner_mod.LaneRunner(UserStore, AuthHooks) = undefined;
     try auth_runner.init(
         allocator,
         &hooks,
         &handler,
         socket_path,
         &AUTH_MECHS,
-        if (pool_started) crypto_pool.pipe_rd else null,
+        if (pool_started) &crypto_pool else null,
+        lane_count,
     );
     defer auth_runner.deinit();
     auth_runner.run();

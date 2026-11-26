@@ -226,9 +226,10 @@ pub const IpcServer = struct {
         log.info("IPC server listening on {s}", .{path});
     }
 
-    /// Accept a new IPC client connection.
-    /// Returns the client index, or null if no connection pending or at capacity.
-    pub fn accept(self: *IpcServer) !?usize {
+    /// Accept and peer-check a new IPC connection without adopting it into
+    /// this server's client table. Lane runners hand the returned fd to the
+    /// owning lane, whose own IpcServer adopts it.
+    pub fn acceptRaw(self: *IpcServer) !?posix.fd_t {
         const client_fd = posix.accept(self.listen_fd, null, null, posix.SOCK.NONBLOCK) catch |err| {
             return switch (err) {
                 error.WouldBlock => null,
@@ -255,7 +256,13 @@ pub const IpcServer = struct {
             posix.close(client_fd);
             return null;
         }
+        return client_fd;
+    }
 
+    /// Adopt an already accepted and peer-checked fd into this server's
+    /// client table. Returns the client index, or null at capacity. The fd
+    /// is closed when it cannot be adopted.
+    pub fn adopt(self: *IpcServer, client_fd: posix.fd_t) !?usize {
         // Find a free slot
         for (&self.clients, 0..) |*slot, i| {
             if (!slot.active) {
@@ -278,6 +285,13 @@ pub const IpcServer = struct {
         posix.close(client_fd);
         log.warn("IPC connection rejected: all {d} slots full", .{MAX_IPC_CLIENTS});
         return null;
+    }
+
+    /// Accept a new IPC client connection.
+    /// Returns the client index, or null if no connection pending or at capacity.
+    pub fn accept(self: *IpcServer) !?usize {
+        const client_fd = (try self.acceptRaw()) orelse return null;
+        return self.adopt(client_fd);
     }
 
     /// Get a client connection by index.

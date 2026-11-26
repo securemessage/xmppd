@@ -59,6 +59,9 @@ comptime {
 /// pool, so no plaintext survives in pool memory.
 pub const Job = struct {
     id: u64,
+    /// Auth lane that owns the deferred reply; the loop routes completions
+    /// back to this lane when more than one auth lane loop is running.
+    lane: u16,
     password_len: u16,
     /// True when the submitted password exceeded PASSWORD_LEN_MAX: nothing
     /// was copied into `password` and the worker completes ok = false
@@ -77,6 +80,7 @@ pub const Job = struct {
 /// how long the job sat between put() and completion.
 pub const Completion = struct {
     id: u64,
+    lane: u16,
     ok: bool,
     latency_us: u64,
 };
@@ -142,6 +146,11 @@ pub const CryptoPool = struct {
     /// with password_len = 0 and nothing copied; the worker finishes it
     /// ok = false without deriving.
     pub fn put(self: *CryptoPool, password: []const u8, salt: [32]u8, iteration_count: u32, expected_stored_key: [32]u8) !u64 {
+        return self.putLane(0, password, salt, iteration_count, expected_stored_key);
+    }
+
+    /// put() with the owning auth lane recorded on the completion.
+    pub fn putLane(self: *CryptoPool, lane: u16, password: []const u8, salt: [32]u8, iteration_count: u32, expected_stored_key: [32]u8) !u64 {
         self.job_mutex.lock();
         defer self.job_mutex.unlock();
         try self.ensureRingsLocked();
@@ -159,6 +168,7 @@ pub const CryptoPool = struct {
         const over = password.len > PASSWORD_LEN_MAX;
         slot.* = .{
             .id = id,
+            .lane = lane,
             .password_len = if (over) 0 else @intCast(password.len),
             .over_bound = over,
             .queued_ns = monotonicNs(),
@@ -322,12 +332,12 @@ pub const CryptoPool = struct {
     /// jobs by the ring capacity, so the publish cannot fail. The wake
     /// byte goes out only on the wake_pending false->true edge; the flag
     /// is the source of truth and the byte a hint.
-    fn finish(self: *CryptoPool, id: u64, ok: bool, latency_us: u64) void {
+    fn finish(self: *CryptoPool, id: u64, lane: u16, ok: bool, latency_us: u64) void {
         {
             self.completion_mutex.lock();
             defer self.completion_mutex.unlock();
             std.debug.assert(self.completion_tail - self.completion_head < MAX_JOBS);
-            self.completions[self.completion_tail % MAX_JOBS] = .{ .id = id, .ok = ok, .latency_us = latency_us };
+            self.completions[self.completion_tail % MAX_JOBS] = .{ .id = id, .lane = lane, .ok = ok, .latency_us = latency_us };
             self.completion_tail += 1;
         }
 
@@ -360,6 +370,7 @@ pub const CryptoPool = struct {
                 if (self.stopping) return; // in-flight job finishes; queue dropped by stop()
                 const slot = &self.job_slots[self.job_head % MAX_JOBS];
                 job.id = slot.id;
+                job.lane = slot.lane;
                 job.password_len = slot.password_len;
                 job.over_bound = slot.over_bound;
                 job.queued_ns = slot.queued_ns;
@@ -383,19 +394,19 @@ pub const CryptoPool = struct {
             // An over-bound job holds no password bytes; it fails like a
             // wrong password without paying for a derive.
             if (job.over_bound) {
-                self.finish(job.id, false, (monotonicNs() -| job.queued_ns) / 1000);
+                self.finish(job.id, job.lane, false, (monotonicNs() -| job.queued_ns) / 1000);
                 continue;
             }
             // Prep failure means the presented password can never match a
             // prepped stored credential: report as a mismatch.
             const test_creds = sasl.StoredCredentials.derive(job.password[0..job.password_len], job.salt, job.iteration_count) catch {
-                self.finish(job.id, false, (monotonicNs() -| job.queued_ns) / 1000);
+                self.finish(job.id, job.lane, false, (monotonicNs() -| job.queued_ns) / 1000);
                 continue;
             };
             // T211 follow-up: constant-time compare for StoredKey (the
             // reference in scram.zig uses the same pattern).
             const ok = std.crypto.timing_safe.eql([32]u8, test_creds.stored_key, job.expected_stored_key);
-            self.finish(job.id, ok, (monotonicNs() -| job.queued_ns) / 1000);
+            self.finish(job.id, job.lane, ok, (monotonicNs() -| job.queued_ns) / 1000);
         }
     }
 };
@@ -429,6 +440,24 @@ fn reservedCount(pool: *CryptoPool) usize {
 /// cannot distinguish this pool's put from a backend put at the call site.
 fn putTestJob(pool: *CryptoPool, password: []const u8, salt: [32]u8, iteration_count: u32, expected_stored_key: [32]u8) !u64 {
     return pool.put(password, salt, iteration_count, expected_stored_key);
+}
+
+test "CryptoPool: completion preserves the submitting auth lane" {
+    var pool = CryptoPool{ .allocator = std.testing.allocator };
+    try pool.start(1);
+    defer pool.stop();
+
+    const creds = try sasl.StoredCredentials.derive("lane-test", @splat(7), 4096);
+    const id = try pool.putLane(3, "lane-test", @splat(7), 4096, creds.stored_key);
+
+    const deadline = std.time.milliTimestamp() + 5000;
+    while (completionCount(&pool) == 0 and std.time.milliTimestamp() < deadline) {
+        std.Thread.sleep(1 * std.time.ns_per_ms);
+    }
+    const completion = pool.popCompletion() orelse return error.NoCompletion;
+    try std.testing.expectEqual(id, completion.id);
+    try std.testing.expectEqual(@as(u16, 3), completion.lane);
+    try std.testing.expect(completion.ok);
 }
 
 test "CryptoPool: more than eight completions wait without a drain" {
