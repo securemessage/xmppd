@@ -1014,11 +1014,9 @@ pub const Engine = struct {
     /// the engine through the command mailbox's lock ordering.
     fn prepareSession(self: *Engine, config: SessionConfig) !Handle {
         var s = try Session.init(self.allocator);
+        errdefer s.destroy(self.allocator);
         s.engine = self;
-        s.setConfig(config) catch {
-            s.destroy(self.allocator);
-            return error.OutOfMemory;
-        };
+        s.setConfig(config) catch return error.OutOfMemory;
         s.port = config.port;
         s.tls_policy = self.default_tls_policy;
 
@@ -1570,6 +1568,23 @@ test "engine: the resolver is built at init, never on the loop" {
     var eng = try Engine.init(alloc);
     defer eng.deinit();
     try std.testing.expect(eng.resolver != null);
+}
+
+test "engine: a full slot map releases the prepared session (T283)" {
+    const alloc = std.testing.allocator;
+    var eng = try Engine.init(alloc);
+    defer eng.deinit();
+
+    eng.hi.store(Engine.CHUNK * Engine.MAX_CHUNKS, .monotonic);
+    defer eng.hi.store(0, .monotonic);
+    try std.testing.expectError(error.TooManySessions, eng.prepareSession(.{
+        .domain = "probe.test",
+        .user = "u",
+        .password = "p",
+        .host = "full.test",
+        .port = 5222,
+    }));
+    try std.testing.expectEqual(@as(usize, 0), eng.live_count.load(.monotonic));
 }
 
 test "engine: resolver counters reach the xmppc dump after a lookup" {

@@ -269,13 +269,17 @@ pub const Session = struct {
 
     pub fn init(allocator: std.mem.Allocator) !Session {
         const parser = try allocator.create(Parser);
+        errdefer allocator.destroy(parser);
         parser.* = Parser.init(allocator);
+        const read_buf = try allocator.alloc(u8, BUF_INITIAL_SIZE);
+        errdefer allocator.free(read_buf);
+        const write_buf = try allocator.alloc(u8, BUF_INITIAL_SIZE);
         return .{
             .engine = undefined, // set by Engine.startSession
             .reader = Reader.init(allocator),
             .parser = parser,
-            .read_buf = try allocator.alloc(u8, BUF_INITIAL_SIZE),
-            .write_buf = try allocator.alloc(u8, BUF_INITIAL_SIZE),
+            .read_buf = read_buf,
+            .write_buf = write_buf,
             .arena_state = std.heap.ArenaAllocator.init(allocator),
         };
     }
@@ -1351,6 +1355,14 @@ pub const Session = struct {
 // ============================================================================
 // Tests (unit; end-to-end lives in test/xmppc/smoke.zig + xmppd rig)
 // ============================================================================
+
+test "session init: every partial allocation failure is unwound (T284)" {
+    for (0..3) |fail_index| {
+        var failing = std.testing.FailingAllocator.init(std.testing.allocator, .{ .fail_index = fail_index });
+        try std.testing.expectError(error.OutOfMemory, Session.init(failing.allocator()));
+        try std.testing.expectEqual(failing.allocated_bytes, failing.freed_bytes);
+    }
+}
 
 test "write path: write_buf never moves while a TLS write is pending" {
     const a = std.testing.allocator;
