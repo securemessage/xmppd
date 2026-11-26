@@ -280,8 +280,9 @@ pub const Engine = struct {
         hash: sasl.scram.Hash,
     };
     const DeriveDone = struct { job: DeriveJob, salted: sasl.scram.SaltedPassword };
-    /// Fixed-capacity completion ring: the worker never allocates, so the
-    /// engine allocator is not required to be thread-safe.
+    /// Fixed-capacity completion ring: the worker never touches the
+    /// allocator. The engine allocator itself must be thread-safe because
+    /// foreign-thread entry points allocate through it.
     const DONE_CAP = 64;
 
     // --- generational session slots (T-80EFEC29), foreign-thread safe (T237) ---
