@@ -20,10 +20,11 @@ const Engine = xmppc.Engine;
 const Handle = xmppc.Handle;
 
 /// Ratchet ceiling for alloc calls measured during the steady-state window
-/// below (64 stanzas each way). Measured at the v0.9.1 baseline as 147-149
-/// (the SM outbound queue dupes every stanza, the reader arena re-inits);
-/// lower only. CI fails on any increase (quality lane).
-const ALLOC_CEILING: usize = 160;
+/// below (64 stanzas each way). The pre-T289 chain allocated once for the
+/// mailbox and again for the SM queue on every outbound stanza; adopting the
+/// mailbox allocation removes one allocation per stanza. Lower only. CI fails
+/// on any increase (quality lane).
+const ALLOC_CEILING: usize = 96;
 
 /// Counts every alloc call of an underlying allocator; free/resize pass
 /// through uncounted (the metric is allocation churn, not bytes).
@@ -139,11 +140,16 @@ test "alloc-bound: steady-state 1:1 stanza path stays under the ratchet ceiling 
     const stanza_count: usize = 64;
     for (0..stanza_count) |i| {
         var id_buf: [256]u8 = undefined;
-        const out = try std.fmt.bufPrint(&id_buf, "<message from='bob@localhost/x' to='alice@localhost' type='chat' id='m{d}'><body>ratchet</body></message>", .{i});
-        try engine.postStanza(handle, "<message to='bob@localhost' id='x'><body>ratchet</body></message>");
-        try sendFd(fds[1], out);
+        var out_buf: [256]u8 = undefined;
+        const inbound = try std.fmt.bufPrint(&id_buf, "<message from='bob@localhost/x' to='alice@localhost' type='chat' id='m{d}'><body>ratchet</body></message>", .{i});
+        const outbound = try std.fmt.bufPrint(&out_buf, "<message to='bob@localhost' id='x{d}'><body>ratchet</body></message>", .{i});
+        try engine.postStanza(handle, outbound);
+        try sendFd(fds[1], inbound);
     }
-    // Let the engine drain both directions.
+    // The SM copy is made before the stanza reaches the wire, so reading the
+    // final outbound stanza proves the engine completed the whole outbound
+    // copy chain before the allocation count is sampled.
+    read_len = try expectFd(fds[1], &buf, read_len, "id='x63'");
     {
         const deadline = std.time.milliTimestamp() + 5000;
         while (std.time.milliTimestamp() < deadline) {
