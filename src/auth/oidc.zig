@@ -1260,11 +1260,11 @@ pub const IdpPool = struct {
     jobs_head: usize = 0,
     jobs_count: usize = 0,
     job_mutex: std.Thread.Mutex = .{},
-    job_cond: std.Thread.Condition = .{},
-    /// Test seam: suppress the job wake so dispatch proves it does not
-    /// depend on the futex wake arriving.
-    test_suppress_job_signal: if (builtin.is_test) bool else void = if (builtin.is_test) false else {},
     test_waits_entered: if (builtin.is_test) std.atomic.Value(u32) else void = if (builtin.is_test) std.atomic.Value(u32).init(0) else {},
+    /// Test hook running after the empty-queue predicate and before the
+    /// worker blocks in kevent, so the check-to-wait race is deterministic.
+    test_before_wait: if (builtin.is_test) ?*const fn (?*anyopaque) void else void = if (builtin.is_test) null else {},
+    test_before_wait_ctx: if (builtin.is_test) ?*anyopaque else void = if (builtin.is_test) null else {},
 
     /// FIFO completion ring (workers produce, loop consumes; completion_mutex).
     completions: []IdpJob = &.{},
@@ -1283,9 +1283,14 @@ pub const IdpPool = struct {
     /// metrics. Written by workers, read by anyone.
     exchanges_run: std.atomic.Value(usize) = std.atomic.Value(usize).init(0),
 
-    /// Wake pipe: worker writes one byte per completion; the loop reads.
+    /// Completion wake pipe: worker writes one byte per completion; the loop reads.
     wake_rd: posix.fd_t = -1,
     wake_wr: posix.fd_t = -1,
+    /// Job dispatch pipe: put writes one byte per queued job and every
+    /// worker kqueue-watches the read end. start owns both ends; stop closes
+    /// the write end before joining workers so EOF is the shutdown broadcast.
+    job_wake_rd: posix.fd_t = -1,
+    job_wake_wr: posix.fd_t = -1,
     /// Cancel pipe: closing the write end broadcasts EOF into every
     /// in-flight request's wait.
     cancel_rd: posix.fd_t = -1,
@@ -1296,10 +1301,6 @@ pub const IdpPool = struct {
     started: bool = false,
 
     pub const max_threads = 32;
-
-    /// The condition wake is a hint only. A bounded wait makes the mutex-
-    /// protected job count the source of truth even if a futex wake is lost.
-    const job_wait_timeout_ns = 100 * std.time.ns_per_ms;
 
     pub const Options = struct {
         threads: u8,
@@ -1323,6 +1324,16 @@ pub const IdpPool = struct {
         self.store = store;
         self.options = options;
 
+        const job_wake = try posix.pipe2(.{ .NONBLOCK = true, .CLOEXEC = true });
+        errdefer {
+            if (self.job_wake_rd >= 0) posix.close(self.job_wake_rd);
+            if (self.job_wake_wr >= 0) posix.close(self.job_wake_wr);
+            self.job_wake_rd = -1;
+            self.job_wake_wr = -1;
+        }
+        self.job_wake_rd = job_wake[0];
+        self.job_wake_wr = job_wake[1];
+
         const wake = try posix.pipe2(.{ .NONBLOCK = true, .CLOEXEC = true });
         errdefer posix.close(wake[0]);
         errdefer posix.close(wake[1]);
@@ -1342,12 +1353,17 @@ pub const IdpPool = struct {
 
         const n = @min(options.threads, max_threads);
         errdefer {
-            // Undo spawned threads on a partial-start failure.
+            // Undo spawned threads on a partial-start failure. Closing the
+            // job pipe write end is the shutdown broadcast they wait on.
             self.job_mutex.lock();
             self.stopping = true;
-            self.job_cond.broadcast();
             self.job_mutex.unlock();
+            if (self.job_wake_wr >= 0) {
+                posix.close(self.job_wake_wr);
+                self.job_wake_wr = -1;
+            }
             for (self.threads_buf[0..self.thread_count]) |t| t.join();
+            self.thread_count = 0;
         }
         for (0..n) |i| {
             self.threads_buf[i] = std.Thread.spawn(.{}, workerMain, .{self}) catch |err| {
@@ -1417,8 +1433,16 @@ pub const IdpPool = struct {
         self.jobs_count += 1;
         self.outstanding_count += 1;
         self.next_job_id +%= 1;
-        const suppress_signal = if (builtin.is_test) self.test_suppress_job_signal else false;
-        if (!suppress_signal) self.job_cond.signal();
+        // The byte is written after the mutex-protected queue entry exists.
+        // A worker that has not yet armed kevent still sees persistent pipe
+        // readiness; WouldBlock means older bytes already keep the pipe readable.
+        if (self.job_wake_wr >= 0) {
+            _ = posix.write(self.job_wake_wr, "\x00") catch |err| {
+                if (err != error.WouldBlock) {
+                    log.err("IdP job wake write failed for job {d}: {s}", .{ id, @errorName(err) });
+                }
+            };
+        }
         return id;
     }
 
@@ -1470,8 +1494,14 @@ pub const IdpPool = struct {
         {
             self.job_mutex.lock();
             self.stopping = true;
-            self.job_cond.broadcast();
             self.job_mutex.unlock();
+        }
+        // Closing the job pipe write end is the dispatch shutdown
+        // broadcast: every idle worker's kqueue sees EOF, even workers that
+        // have not armed their wait yet.
+        if (self.job_wake_wr >= 0) {
+            posix.close(self.job_wake_wr);
+            self.job_wake_wr = -1;
         }
         // Closing the write end wakes every worker waiting on the read end
         // inside an in-flight HTTP exchange.
@@ -1501,9 +1531,11 @@ pub const IdpPool = struct {
 
         if (self.wake_rd >= 0) posix.close(self.wake_rd);
         if (self.wake_wr >= 0) posix.close(self.wake_wr);
+        if (self.job_wake_rd >= 0) posix.close(self.job_wake_rd);
         if (self.cancel_rd >= 0) posix.close(self.cancel_rd);
         self.wake_rd = -1;
         self.wake_wr = -1;
+        self.job_wake_rd = -1;
         self.cancel_rd = -1;
     }
 
@@ -1537,27 +1569,94 @@ pub const IdpPool = struct {
         };
     }
 
+    const QueueEntry = struct {
+        job: IdpJob,
+        stopping: bool,
+    };
+
+    fn popQueuedJob(self: *IdpPool) ?QueueEntry {
+        self.job_mutex.lock();
+        defer self.job_mutex.unlock();
+        if (self.jobs_count == 0) return null;
+        const j = self.jobs[self.jobs_head];
+        self.jobs_head = (self.jobs_head + 1) % self.jobs.len;
+        self.jobs_count -= 1;
+        return .{ .job = j, .stopping = self.stopping };
+    }
+
+    fn stoppingNow(self: *IdpPool) bool {
+        self.job_mutex.lock();
+        defer self.job_mutex.unlock();
+        return self.stopping;
+    }
+
+    /// Consume one dispatch ticket after a wake. Workers do not bulk-drain:
+    /// bytes are producer tickets for queued jobs, and draining a burst in
+    /// one worker could leave siblings asleep while jobs wait. A byte that
+    /// turns out stale costs one spurious iteration and is retired here.
+    fn consumeJobWakeTicket(self: *IdpPool) void {
+        var byte: [1]u8 = undefined;
+        _ = posix.read(self.job_wake_rd, &byte) catch |err| {
+            if (err != error.WouldBlock) {
+                log.err("IdP job wake pipe read failed: {s}", .{@errorName(err)});
+            }
+        };
+    }
+
+    fn waitJobWake(kq: posix.fd_t) bool {
+        var events: [1]posix.Kevent = undefined;
+        _ = posix.kevent(kq, &.{}, &events, null) catch |err| {
+            log.err("IdP job wake kevent failed: {s}", .{@errorName(err)});
+            return false;
+        };
+        return true;
+    }
+
+    /// Take queued work, or wait for pipe readiness. The queue predicate is
+    /// authoritative before every kevent: a post-check put writes a persistent
+    /// pipe byte, so the wait cannot miss it; stop closes the write end, so
+    /// shutdown cannot leave a worker asleep.
+    fn nextJob(self: *IdpPool, kq: posix.fd_t) ?QueueEntry {
+        while (true) {
+            if (self.popQueuedJob()) |entry| return entry;
+            if (self.stoppingNow()) return null;
+
+            if (builtin.is_test) {
+                if (self.test_before_wait) |hook| hook(self.test_before_wait_ctx);
+                _ = self.test_waits_entered.fetchAdd(1, .monotonic);
+            }
+            if (!waitJobWake(kq)) return null;
+            self.consumeJobWakeTicket();
+        }
+    }
+
     fn workerMain(self: *IdpPool) void {
         // The keep-alive pool is threadlocal to this worker; release its
         // parked fds so they do not outlive the thread.
         defer http.drainIdlePool();
-        while (true) {
-            const entry = blk: {
-                self.job_mutex.lock();
-                defer self.job_mutex.unlock();
-                while (self.jobs_count == 0 and !self.stopping) {
-                    if (builtin.is_test) _ = self.test_waits_entered.fetchAdd(1, .monotonic);
-                    self.job_cond.timedWait(&self.job_mutex, job_wait_timeout_ns) catch |err| switch (err) {
-                        error.Timeout => {},
-                    };
-                }
-                if (self.jobs_count == 0) break :blk null;
-                const j = self.jobs[self.jobs_head];
-                self.jobs_head = (self.jobs_head + 1) % self.jobs.len;
-                self.jobs_count -= 1;
-                break :blk .{ .job = j, .stopping = self.stopping };
-            } orelse return;
 
+        const kq = posix.kqueue() catch |err| {
+            log.err("IdP worker kqueue creation failed: {s}", .{@errorName(err)});
+            return;
+        };
+        defer posix.close(kq);
+
+        const changes = [1]posix.Kevent{.{
+            .ident = @intCast(self.job_wake_rd),
+            .filter = std.c.EVFILT.READ,
+            .flags = std.c.EV.ADD | std.c.EV.ENABLE,
+            .fflags = 0,
+            .data = 0,
+            .udata = 0,
+        }};
+        const zero: posix.timespec = .{ .sec = 0, .nsec = 0 };
+        var events: [1]posix.Kevent = undefined;
+        _ = posix.kevent(kq, &changes, &events, &zero) catch |err| {
+            log.err("IdP job wake registration failed: {s}", .{@errorName(err)});
+            return;
+        };
+
+        while (self.nextJob(kq)) |entry| {
             var owned_job = entry.job;
             if (entry.stopping) {
                 // Shutdown: queued exchanges are cancelled, never run
@@ -2766,7 +2865,14 @@ fn hangingStore(allocator: Allocator, port: u16, url_buf: []u8) !OidcStore {
     return store;
 }
 
-test "IdpPool: job dispatch recovers when the wake is lost" {
+fn enqueueDuringCheckToWait(ctx: ?*anyopaque) void {
+    const pool: *IdpPool = @ptrCast(@alignCast(ctx orelse return));
+    pool.test_before_wait = null;
+    const cred = Credential{ .password = .{ .username = "alice", .password = "pw" } };
+    _ = pool.put(cred) catch @panic("test job queue failed");
+}
+
+test "IdpPool: readiness wake covers the check-to-wait race and stop is clean" {
     const allocator = std.testing.allocator;
     const port = try refusedPort();
     var url_buf: [128]u8 = undefined;
@@ -2774,6 +2880,8 @@ test "IdpPool: job dispatch recovers when the wake is lost" {
     defer store.deinit();
 
     var pool = IdpPool{ .allocator = undefined, .store = undefined, .options = undefined };
+    pool.test_before_wait = enqueueDuringCheckToWait;
+    pool.test_before_wait_ctx = &pool;
     try pool.start(allocator, &store, .{
         .threads = 1,
         .max_outstanding = 2,
@@ -2782,35 +2890,9 @@ test "IdpPool: job dispatch recovers when the wake is lost" {
     });
     defer pool.stop();
 
-    const cred = Credential{ .password = .{ .username = "alice", .password = "pw" } };
-    _ = try pool.put(cred);
-    var warmed = false;
-    const warm_dl = std.time.milliTimestamp() + 3000;
-    while (!warmed and std.time.milliTimestamp() < warm_dl) {
-        if (pool.popCompletion()) |job_in| {
-            var job = job_in;
-            IdpPool.releaseJob(&job);
-            warmed = true;
-        } else {
-            std.Thread.sleep(5 * std.time.ns_per_ms);
-        }
-    }
-    try std.testing.expect(warmed);
-
-    // The warm-up proves the worker reached its dispatch loop. Wait for
-    // its next idle wait so the suppressed wake leaves no synchronous
-    // pickup path.
-    const waits0 = pool.test_waits_entered.load(.monotonic);
-    const wait_dl = std.time.milliTimestamp() + 3000;
-    while (pool.test_waits_entered.load(.monotonic) == waits0 and
-        std.time.milliTimestamp() < wait_dl)
-    {
-        std.Thread.sleep(std.time.ns_per_ms);
-    }
-    try std.testing.expect(pool.test_waits_entered.load(.monotonic) != waits0);
-    pool.test_suppress_job_signal = true;
-    _ = try pool.put(cred);
-
+    // The worker checks an empty queue, then the hook queues the job in the
+    // exact window before kevent. The pipe byte must remain readable and
+    // dispatch the job without any timeout or polling fallback.
     var done = false;
     const dl = std.time.milliTimestamp() + 3000;
     while (!done and std.time.milliTimestamp() < dl) {
@@ -2824,6 +2906,13 @@ test "IdpPool: job dispatch recovers when the wake is lost" {
         }
     }
     try std.testing.expect(done);
+    try std.testing.expect(pool.test_waits_entered.load(.monotonic) >= 1);
+
+    const t0 = http.monotonicNs();
+    pool.stop();
+    const elapsed_ms = (http.monotonicNs() - t0) / std.time.ns_per_ms;
+    try std.testing.expect(elapsed_ms < 1000);
+    try std.testing.expectEqual(@as(usize, 0), pool.outstanding());
 }
 
 test "IdpPool: releaseJob wipes the secret before free" {
