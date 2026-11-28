@@ -1548,7 +1548,11 @@ test "engine: a connecting fd arms write before read (T297)" {
     var eng = try Engine.init(alloc);
     defer eng.deinit();
 
-    const fd = try posix.socket(posix.AF.INET, posix.SOCK.STREAM | posix.SOCK.NONBLOCK, 0);
+    var fds: [2]posix.fd_t = undefined;
+    if (std.c.socketpair(std.c.AF.UNIX, std.c.SOCK.STREAM | std.c.SOCK.NONBLOCK, 0, &fds) != 0)
+        return error.Socketpair;
+    const fd = fds[0];
+    defer posix.close(fds[1]);
     const h = try eng.prepareSession(.{
         .domain = "probe.test",
         .user = "u",
@@ -1570,6 +1574,19 @@ test "engine: a connecting fd arms write before read (T297)" {
     const s = eng.sessionAt(h).?;
     try std.testing.expect(!s.read_registered);
     try std.testing.expect(s.write_registered);
+
+    try s.onWritable(&eng);
+    try std.testing.expect(s.read_registered);
+    try std.testing.expect(!s.write_registered);
+    var saw_read_add = false;
+    var saw_write_delete = false;
+    for (eng.changes.items) |ch| {
+        if (ch.ident != @as(usize, @intCast(fd))) continue;
+        if (ch.filter == std.c.EVFILT.READ and ch.flags & std.c.EV.ADD != 0) saw_read_add = true;
+        if (ch.filter == std.c.EVFILT.WRITE and ch.flags & std.c.EV.DELETE != 0) saw_write_delete = true;
+    }
+    try std.testing.expect(saw_read_add);
+    try std.testing.expect(saw_write_delete);
 
     s.fail("test-done");
     eng.reapDead();
@@ -1916,13 +1933,16 @@ const PolicyDns = struct {
         if (qtype == wire.TYPE_SRV and !std.mem.startsWith(u8, qname, "_xmpps")) {
             const rr = [_]u8{
                 0xC0, 0x0C, // name -> question
-                0,    wire.TYPE_SRV, 0, 1, // type, class IN
-                0,    0,    0,    60, // ttl
-                0,    14, // rdlength
-                0,    0, // priority
-                0,    0, // weight
+                0, wire.TYPE_SRV, 0, 1, // type, class IN
+                0, 0, 0, 60, // ttl
+                0, 14, // rdlength
+                0, 0, // priority
+                0, 0, // weight
                 0x14, 0x76, // port, overwritten below
-                1,    't',  4,    't', 'e', 's', 't', 0,
+                1,    't',
+                4,    't',
+                'e',  's',
+                't',  0,
             };
             @memcpy(out[pos..][0..rr.len], &rr);
             std.mem.writeInt(u16, out[pos + 16 ..][0..2], self.target_port.load(.monotonic), .big);
@@ -1930,9 +1950,9 @@ const PolicyDns = struct {
             ancount = 1;
         } else if (qtype == wire.TYPE_A) {
             const rr = [_]u8{
-                0xC0, 0x0C, 0,    1,    0,   1,
-                0,    0,    0,    60,   0,   4,
-                127,  0,    0,    1,
+                0xC0, 0x0C, 0, 1,  0, 1,
+                0,    0,    0, 60, 0, 4,
+                127,  0,    0, 1,
             };
             @memcpy(out[pos..][0..rr.len], &rr);
             pos += rr.len;
