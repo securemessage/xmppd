@@ -1983,6 +1983,12 @@ pub fn build(b: *std.Build) void {
     // it never exercises a stale executable from the previous build.
     run_auth_main_tests.step.dependOn(b.getInstallStep());
 
+    const auth_lane_runner_tests = b.addTest(.{
+        .name = "auth-lane-runner-tests",
+        .root_module = auth_lane_runner_mod,
+    });
+    const run_auth_lane_runner_tests = b.addRunArtifact(auth_lane_runner_tests);
+
     // xmppd-auth-oidc: the OIDC authentication daemon
     const oidc_ipc_protocol_mod = b.createModule(.{
         .root_source_file = b.path("src/ipc/protocol.zig"),
@@ -2416,12 +2422,14 @@ pub fn build(b: *std.Build) void {
     const test_core_step = b.step("test-core", "Run only the core daemon tests");
     const test_s2s_step = b.step("test-s2s", "Run only the s2s daemon tests");
     const test_auth_step = b.step("test-auth", "Run only the auth daemon startup tests");
+    const test_auth_lanes_step = b.step("test-auth-lanes", "Run only the auth lane runner tests");
     const test_auth_oidc_step = b.step("test-auth-oidc", "Run only the OIDC auth daemon tests");
     const test_schema_step = b.step("test-schema", "Run only the shared configuration schema tests");
     const test_gen_docs_step = b.step("test-gen-docs", "Run only the config doc-generation tests");
     test_core_step.dependOn(&run_core_tests.step);
     test_s2s_step.dependOn(&run_s2s_main_tests.step);
     test_auth_step.dependOn(&run_auth_main_tests.step);
+    test_auth_lanes_step.dependOn(&run_auth_lane_runner_tests.step);
     test_auth_oidc_step.dependOn(&run_oidc_store_tests.step);
     test_auth_oidc_step.dependOn(&run_oidc_main_tests.step);
     test_schema_step.dependOn(&run_schema_tests.step);
@@ -2583,6 +2591,7 @@ pub fn build(b: *std.Build) void {
     test_step.dependOn(&run_migrate_archive_tests.step);
     test_step.dependOn(&run_archive_store_real_tests.step);
     test_step.dependOn(&run_auth_main_tests.step);
+    test_step.dependOn(&run_auth_lane_runner_tests.step);
     test_step.dependOn(&precis_frame_check.step);
     test_step.dependOn(&precis_frame_self_test.step);
 }

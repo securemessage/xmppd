@@ -852,6 +852,13 @@ test "LaneRunner: an unrelated lane progresses while a store lookup is held" {
     var frame_buf: [1024]u8 = undefined;
     _ = try readFrameTimeout(first_fd, &frame_buf);
 
+    // Lane 0 is both the acceptor and a worker. Connect and adopt the second
+    // client before blocking lane 0; otherwise the accept itself is the
+    // serialized operation rather than the store work being tested.
+    const second_fd = try connectUnix(socket_path);
+    defer posix.close(second_fd);
+    _ = try readFrameTimeout(second_fd, &frame_buf);
+
     var written = try protocol.encode(.{ .scram_params_request = .{
         .conn_id = 1,
         .username = "blocked",
@@ -865,9 +872,6 @@ test "LaneRunner: an unrelated lane progresses while a store lookup is held" {
     }
     try std.testing.expect(store.entered_blocked.load(.acquire) > 0);
 
-    const second_fd = try connectUnix(socket_path);
-    defer posix.close(second_fd);
-    _ = try readFrameTimeout(second_fd, &frame_buf);
     written = try protocol.encode(.{ .scram_params_request = .{
         .conn_id = 2,
         .username = "alice",
