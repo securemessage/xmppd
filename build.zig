@@ -2423,6 +2423,7 @@ pub fn build(b: *std.Build) void {
     const test_s2s_step = b.step("test-s2s", "Run only the s2s daemon tests");
     const test_auth_step = b.step("test-auth", "Run only the auth daemon startup tests");
     const test_auth_lanes_step = b.step("test-auth-lanes", "Run only the auth lane runner tests");
+    const test_crypto_pool_step = b.step("test-crypto-pool", "Run only the auth crypto pool tests");
     const test_auth_oidc_step = b.step("test-auth-oidc", "Run only the OIDC auth daemon tests");
     const test_schema_step = b.step("test-schema", "Run only the shared configuration schema tests");
     const test_gen_docs_step = b.step("test-gen-docs", "Run only the config doc-generation tests");
@@ -2430,6 +2431,7 @@ pub fn build(b: *std.Build) void {
     test_s2s_step.dependOn(&run_s2s_main_tests.step);
     test_auth_step.dependOn(&run_auth_main_tests.step);
     test_auth_lanes_step.dependOn(&run_auth_lane_runner_tests.step);
+    test_crypto_pool_step.dependOn(&run_crypto_pool_tests.step);
     test_auth_oidc_step.dependOn(&run_oidc_store_tests.step);
     test_auth_oidc_step.dependOn(&run_oidc_main_tests.step);
     test_schema_step.dependOn(&run_schema_tests.step);
