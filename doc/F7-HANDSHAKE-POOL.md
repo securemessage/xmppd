@@ -106,31 +106,31 @@ The tests must fail when any of these regressions return:
 
 ## 7. Evidence snapshot
 
-Measurement rig: one ECDSA P-256 certificate, four core workers, 200 distinct accounts, `xmppc-load -scenario login -connect-rate 2000 -engines 4`, client userland TLS on loopback per FreeBSD PR 296498. Master `e048e8f` and the F7 head were both ReleaseSafe. The harness restarted each server for every run, used fresh copies of the same certificate and 200-account auth database, and interleaved cells as master, head, head, master, master, head. Every driver run exited zero with 200 of 200 sessions established. Raw artifacts are in `/tmp/f7meas-final2` on freebsd-dev1.
+Measurement rig: one ECDSA P-256 certificate, four core workers, 200 distinct accounts, `xmppc-load -scenario login -connect-rate 2000 -engines 4`, client userland TLS on loopback per FreeBSD PR 296498. Master `e048e8f` (the PR merge base) and F7 head `d9aeb96` were both ReleaseSafe. The harness restarted each server for every run, used fresh copies of the same certificate and 200-account auth database, and interleaved cells as master, head, head, master, master, head. Every driver run exited zero with 200 of 200 sessions established. Raw artifacts are in `/tmp/f7meas-final3` on freebsd-dev1. The earlier `/tmp/f7meas-final2` campaign had the same shape but predated the admission-accounting and bounds-validation commits, so final3 is the cited evidence.
 
 Server-loop stall is the primary measurement. It comes from the M1 SIGUSR1 per-worker loop histograms, summed over the four workers after each load. The histogram labels are log2 bucket floors in microseconds, so the `8192us` bucket covers [8192, 16384) and `16384us` covers [16384, 32768).
 
 | cell | run | ramp | login/s pipe | login/s wall | STARTTLS p50 | TLS p50 | loop >=4096us | loop >=16384us |
 | --- | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: |
-| master | 1 | 1.52s | 146 | 132 | 32757us | 17421us | 58 | 1 |
-| head | 1 | 1.35s | 158 | 149 | 20085us | 18133us | 25 | 0 |
-| head | 2 | 1.48s | 150 | 135 | 17933us | 15158us | 24 | 0 |
-| master | 2 | 1.52s | 136 | 131 | 30896us | 17756us | 42 | 2 |
-| master | 3 | 1.51s | 138 | 132 | 29855us | 16572us | 49 | 1 |
-| head | 3 | 1.46s | 155 | 137 | 33998us | 19354us | 26 | 0 |
+| master | 1 | 1.46s | 157 | 137 | 34050us | 22373us | 50 | 6 |
+| head | 1 | 1.41s | 149 | 142 | 38148us | 21790us | 26 | 0 |
+| head | 2 | 1.27s | 169 | 158 | 38789us | 18049us | 21 | 0 |
+| master | 2 | 1.26s | 184 | 159 | 32476us | 25507us | 51 | 7 |
+| master | 3 | 1.29s | 162 | 155 | 25323us | 28231us | 43 | 7 |
+| head | 3 | 1.25s | 177 | 160 | 26137us | 19061us | 23 | 0 |
 
 Medians over the three runs per cell:
 
 | cell | ramp | login/s pipe | login/s wall | STARTTLS p50 | TLS p50 | loop >=4096us | loop >=16384us |
 | --- | ---: | ---: | ---: | ---: | ---: | ---: | ---: |
-| master | 1.52s | 138 | 132 | 30896us | 17421us | 49 | 1 |
-| head | 1.46s | 155 | 137 | 20085us | 18133us | 25 | 0 |
+| master | 1.29s | 162 | 155 | 32476us | 25507us | 50 | 7 |
+| head | 1.27s | 169 | 158 | 38148us | 19061us | 23 | 0 |
 
-The driver-side stall metric remains noisy on this shared host and is not treated as primary evidence: head run 3 reported 128982us of driver stall while every server worker stayed below the 16384us loop bucket. The server histogram is the direct signal. Master repeatedly put dozens of loop iterations in the 8192us and 16384us buckets while executing handshakes on workers. Head roughly halved the >=4096us count and removed the 16384us bucket entirely in all three runs. Head login rate did not regress; median pipelined login rate rose from 138/s to 155/s, within the noise of this small rig.
+The driver-side stall metric remains noisy on this shared host and is not treated as primary evidence. The server histogram is the direct signal. Master repeatedly put 43 to 51 loop iterations in the >=4096us buckets and 6 to 7 in the >=16384us buckets while executing handshakes on workers. Head roughly halved the >=4096us count and removed the >=16384us bucket entirely in all three runs. Head login rate did not regress; median pipelined login rate was 169/s versus 162/s on master, within the noise of this small rig. STARTTLS p50 is a stream-round-trip measurement rather than a pure crypto measurement, so the latency table is context rather than the success criterion.
 
 The structural evidence is exact in every head run: one pool startup line, 200 `starting pooled TLS handshake` lines, 200 `TLS handshake complete` lines, and 200 cipher/kTLS lines. Successful handshakes logged TLSv1.3 `TLS_AES_256_GCM_SHA384` with server-side `ktls tx=true rx=true`.
 
-These runs do not evaluate ticket count or `SSL_MODE_RELEASE_BUFFERS`; those remain the separate measurement required by section 4. They also do not clear the pre-existing master quality-gate failure. Master quality CI was already red in run 3762 on `c2s.sm_drain_exec`, before this branch, and PR #108 does not clear that gate because `quality.yml` does not run `test-server` and PR #107 reports independent pinned frame failures.
+These runs do not evaluate ticket count or `SSL_MODE_RELEASE_BUFFERS`; those remain the separate measurement required by section 4. They also do not clear the pre-existing master quality-gate failure. Quality was red before this branch, and after PR #108 master run 3807 still fails `stack_frames` because `main.workerThread` is 362000 bytes against the 355680-byte pinned cap. PR #109 quality run 3825 reports that same worker frame plus `main.main` at 1303272 bytes against the 1301992-byte cap. The frame gate is under independent investigation and is documented here rather than treated as measurement evidence.
 
 ## 8. Deliberate non-goals
 
