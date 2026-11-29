@@ -546,9 +546,7 @@ test "Executor: a completion may settle before the writer reaches the wake" {
         fn afterPublish(ctx: ?*anyopaque) void {
             const gate: *@This() = @ptrCast(@alignCast(ctx.?));
             gate.published.set();
-            while (!gate.release_writer.isSet()) {
-                gate.release_writer.timedWait(10 * std.time.ns_per_ms) catch {};
-            }
+            gate.release_writer.wait();
         }
     };
     var gate: Gate = .{};
