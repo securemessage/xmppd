@@ -42,11 +42,16 @@
 #     registry.RoomRegistry.createRoom all measure under the 16 KiB
 #     threshold so their rows are removed (any return is flagged as new);
 #     every remaining row is re-pinned at the -Dcpu=baseline measurement.
+#   C11 merge e048e8f: worker-owned SM expiry wheel buckets (512 pointers)
+#     and the drain executor ring (256 pointers) live in Server state,
+#     growing main.workerThread from the pre-C11 baseline measurement of
+#     355648 to 362000. The +6352 is intentional worker-local state layout,
+#     so the cap moves to the measured value; further growth is still flagged.
 archive_queue.ArchiveWriteQueue.init	186000
 c2s.lifecycle.acceptConnections	17312
 listener.Listener.accept	25952
 main.main	1301992
-main.workerThread	355680
+main.workerThread	362000
 muc.fanout.longestEncodedRealJid	212224
 muc.handler.handleMucDiscoItems	179040
 muc.handler.handleMucGroupchat	17048

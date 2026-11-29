@@ -46,8 +46,10 @@ const Jid = xmpp.Jid;
 const Reader = xml.Reader;
 const posix = std.posix;
 
-/// Buffers start small and grow on demand; shrink back when fully drained.
-/// (T-09BD8909: a session must not cost 128 KiB at rest.)
+/// Buffers start small and grow on demand. Capacity is kept at the high
+/// watermark after a drain: shrinking on every drain reallocates in a
+/// growth/shrink cycle, while an idle session that never sends large
+/// stanzas remains at the initial footprint (T-09BD8909).
 const BUF_INITIAL_SIZE = 1 << 12; // 4 KiB
 /// Hard cap on a single incoming element's buffered bytes; a larger element
 /// fails the session with policy-violation (an unlimited growth was a DoS
@@ -269,13 +271,17 @@ pub const Session = struct {
 
     pub fn init(allocator: std.mem.Allocator) !Session {
         const parser = try allocator.create(Parser);
+        errdefer allocator.destroy(parser);
         parser.* = Parser.init(allocator);
+        const read_buf = try allocator.alloc(u8, BUF_INITIAL_SIZE);
+        errdefer allocator.free(read_buf);
+        const write_buf = try allocator.alloc(u8, BUF_INITIAL_SIZE);
         return .{
             .engine = undefined, // set by Engine.startSession
             .reader = Reader.init(allocator),
             .parser = parser,
-            .read_buf = try allocator.alloc(u8, BUF_INITIAL_SIZE),
-            .write_buf = try allocator.alloc(u8, BUF_INITIAL_SIZE),
+            .read_buf = read_buf,
+            .write_buf = write_buf,
             .arena_state = std.heap.ArenaAllocator.init(allocator),
         };
     }
@@ -301,7 +307,7 @@ pub const Session = struct {
         self.alive = false;
         self.reader.deinit();
         if (self.parser) |pr| {
-            pr.deinit(allocator);
+            pr.deinit();
             allocator.destroy(pr);
         }
         self.parser = null;
@@ -324,8 +330,7 @@ pub const Session = struct {
         self.arena_state.deinit();
     }
 
-    pub fn fail(self: *Session, allocator: std.mem.Allocator, reason: []const u8) void {
-        _ = allocator;
+    pub fn fail(self: *Session, reason: []const u8) void {
         if (self.failed) return;
         // A death mid-resolve releases the resolver job before the
         // phase flag flips; no DNS callback may land afterwards.
@@ -379,8 +384,8 @@ pub const Session = struct {
         // TLS handshake in flight: drive it, re-arm, and stop.
         if (self.tls_handshake) {
             const tc = blk: {
-                const tp = if (self.tport) |*t| t else return self.fail(engine.allocator, "tls-missing");
-                break :blk tp.tlsConn() orelse return self.fail(engine.allocator, "tls-missing");
+                const tp = if (self.tport) |*t| t else return self.fail("tls-missing");
+                break :blk tp.tlsConn() orelse return self.fail("tls-missing");
             };
             const res = tc.doHandshake() catch {
                 // A DANE handshake that fails did so because the TLSA record
@@ -389,10 +394,10 @@ pub const Session = struct {
                 if (self.pending_dane) {
                     self.pending_dane = false;
                     self.logDaneHandshakeFailure(tc);
-                    self.fail(engine.allocator, "tls-dane-mismatch");
+                    self.fail("tls-dane-mismatch");
                     return;
                 }
-                self.fail(engine.allocator, "tls-handshake-failed");
+                self.fail("tls-handshake-failed");
                 return;
             };
             switch (res) {
@@ -421,7 +426,7 @@ pub const Session = struct {
                     // verdict and fail closed.
                     if (self.pending_dane) {
                         self.pending_dane = false;
-                        self.finishDane(engine, tc) orelse return;
+                        self.finishDane(tc) orelse return;
                     }
                     // Reset the reader, then tell the FSM TLS is up; the FSM
                     // action re-sends <stream:stream> (RFC 6120 §4.6).
@@ -454,7 +459,7 @@ pub const Session = struct {
                 // A session sock the parser refuses to finish could otherwise
                 // grow without bound (craft a huge element): cap it.
                 if (self.read_buf.len >= MAX_READ_BUF_SIZE) {
-                    self.fail(engine.allocator, "policy-violation");
+                    self.fail("policy-violation");
                     return;
                 }
                 const nb = engine.allocator.realloc(self.read_buf, @min(self.read_buf.len * 2, MAX_READ_BUF_SIZE)) catch return error.OutOfMemory;
@@ -464,10 +469,10 @@ pub const Session = struct {
             const n = self.recv(self.read_buf[self.read_len..]) catch |err| {
                 if (err == error.WouldBlock) break;
                 if (err == error.ConnectionClosed) {
-                    self.fail(engine.allocator, "peer-closed");
+                    self.fail("peer-closed");
                     return;
                 }
-                self.fail(engine.allocator, "recv-error");
+                self.fail("recv-error");
                 return;
             };
             if (n == 0) break;
@@ -501,14 +506,14 @@ pub const Session = struct {
     pub fn onResolution(self: *Session, res: ?Resolution, status: resolver_mod.Status) void {
         switch (status) {
             .resolved => {
-                const r = res orelse return self.fail(self.engine.allocator, "resolve-failed");
-                if (r.targets.len == 0) return self.fail(self.engine.allocator, "resolve-failed");
+                const r = res orelse return self.fail("resolve-failed");
+                if (r.targets.len == 0) return self.fail("resolve-failed");
                 self.resolution = r;
                 self.target_index = 0;
                 self.tlsa_failed = false;
                 self.connectNextTarget(true);
             },
-            .nxdomain, .service_unavailable, .failed => self.fail(self.engine.allocator, "resolve-failed"),
+            .nxdomain, .service_unavailable, .failed => self.fail("resolve-failed"),
         }
     }
 
@@ -546,13 +551,12 @@ pub const Session = struct {
                 }
             }
             self.phase = .connecting;
-            engine.addRead(self.fd, self.handle);
             engine.addWrite(self.fd, self.handle);
-            self.read_registered = true;
+            self.read_registered = false;
             self.write_registered = true;
             return;
         }
-        self.fail(engine.allocator, if (self.tlsa_failed) "tlsa-lookup-failed" else "connect-failed");
+        self.fail(if (self.tlsa_failed) "tlsa-lookup-failed" else "connect-failed");
     }
 
     fn armWrite(self: *Session, engine: *Engine) void {
@@ -593,11 +597,10 @@ pub const Session = struct {
     /// Read the DANE verdict of a handshake that just completed under
     /// `SSL_VERIFY_PEER` (engine thread). Fails the session and returns null
     /// on anything but a verified peer; logs which DANE usage matched.
-    fn finishDane(self: *Session, engine: *Engine, tc: *ssl.SslConn) ?void {
-        const allocator = engine.allocator;
+    fn finishDane(self: *Session, tc: *ssl.SslConn) ?void {
         const state = if (self.dane_state) |*s| s else {
             log.warn("fd={d} tls: DANE armed without state for {s}", .{ self.fd, self.domain });
-            self.fail(allocator, "tls-dane-mismatch");
+            self.fail("tls-dane-mismatch");
             return null;
         };
         // The RRset survived the module's filtering but OpenSSL accepted none
@@ -606,7 +609,7 @@ pub const Session = struct {
         // than report a peer we proved nothing about.
         if (self.dane_prepared == .no_usable_records) {
             log.warn("fd={d} tls: TLSA for {s} held no usable record — refusing", .{ self.fd, self.domain });
-            self.fail(allocator, "tls-dane-mismatch");
+            self.fail("tls-dane-mismatch");
             return null;
         }
         const v = tc.daneVerdict(self.dane_prepared, state);
@@ -614,12 +617,12 @@ pub const Session = struct {
             .verified => log.info("fd={d} tls: DANE {s} match for {s}", .{ self.fd, @tagName(v.matched.?.usage), self.domain }),
             .no_usable_records => {
                 log.warn("fd={d} tls: TLSA for {s} held no usable record — refusing", .{ self.fd, self.domain });
-                self.fail(allocator, "tls-dane-mismatch");
+                self.fail("tls-dane-mismatch");
                 return null;
             },
             .failed => {
                 log.warn("fd={d} tls: DANE failed for {s}: {s}", .{ self.fd, self.domain, @tagName(v.failure orelse .backend_error) });
-                self.fail(allocator, "tls-dane-mismatch");
+                self.fail("tls-dane-mismatch");
                 return null;
             },
         }
@@ -743,19 +746,18 @@ pub const Session = struct {
     /// Feed the reader, map events to ServerEvents, drive the FSM, execute
     /// actions. Compacts the read buffer by the consumed boundary `pos`.
     fn parseAll(self: *Session, engine: *Engine) !void {
-        const allocator = engine.allocator;
         const parser = self.parser orelse return;
         var pos: usize = 0;
         var epoch = self.stream_epoch;
         while (true) {
             const ev_start = pos;
             const ev = self.reader.next(self.read_buf[0..self.read_len], &pos) catch {
-                self.fail(allocator, "xml-parse-error");
+                self.fail("xml-parse-error");
                 return;
             };
             if (ev == null) break;
             if (!parser.onReaderEvent(ev.?, self.read_buf[ev_start..pos])) {
-                self.fail(allocator, "protocol-error");
+                self.fail("protocol-error");
                 return;
             }
             if (parser.pending_stanza) |st| {
@@ -775,7 +777,7 @@ pub const Session = struct {
                 if (self.sm_enabled) {
                     // Answer the server's ack request with the running 'h'.
                     self.queuef("<a xmlns='urn:xmpp:sm:3' h='{d}'/>", .{parser.sm_stanza_count}) catch {
-                        self.fail(allocator, "queue-error");
+                        self.fail("queue-error");
                         return;
                     };
                     self.writeAfter(engine);
@@ -792,7 +794,7 @@ pub const Session = struct {
                 // spoke out of turn. Reject rather than let the upgrade path
                 // silently discard it.
                 if (sev == .starttls_proceed and pos < self.read_len) {
-                    self.fail(allocator, "protocol-error");
+                    self.fail("protocol-error");
                     return;
                 }
                 self.handleServerEvent(engine, sev);
@@ -820,7 +822,7 @@ pub const Session = struct {
         if (ev == .sasl_success) {
             if (self.sasl) |sc| {
                 sc.verifyServerFinal(ev.sasl_success) catch {
-                    self.fail(engine.allocator, "sasl-verify-failed");
+                    self.fail("sasl-verify-failed");
                     return;
                 };
             }
@@ -851,7 +853,7 @@ pub const Session = struct {
                     self.target_index += 1;
                     self.connectNextTarget(false);
                 } else {
-                    self.fail(engine.allocator, "connect-failed");
+                    self.fail("connect-failed");
                 }
                 return;
             }
@@ -862,6 +864,10 @@ pub const Session = struct {
             // changelist those surface as spurious EV_ERROR events).
             self.phase = .connected;
             self.mark(.tcp_up);
+            if (!self.read_registered) {
+                engine.addRead(self.fd, self.handle);
+                self.read_registered = true;
+            }
             engine.noteConnect();
             const action = self.fsm.openStream();
             self.handleAction(engine, action);
@@ -917,7 +923,7 @@ pub const Session = struct {
             // sendSome returns 0 only for would-block / TLS WANT_*; any error
             // is fatal (a swallowed TLS write error would stall the session).
             const n = self.sendSome() catch {
-                self.fail(self.engine.allocator, "write-error");
+                self.fail("write-error");
                 return;
             };
             if (n == 0) {
@@ -927,7 +933,7 @@ pub const Session = struct {
             }
             if (trace) std.debug.print("[flush wrote {d}, left {d}]\n", .{ n, self.write_len - self.write_start - n });
             self.consumeWritten(n) catch {
-                self.fail(self.engine.allocator, "queue-error");
+                self.fail("queue-error");
                 return;
             };
         }
@@ -945,17 +951,18 @@ pub const Session = struct {
         if (self.write_start == self.write_len) {
             self.write_start = 0;
             self.write_len = 0;
-            // Back to the idle footprint when the pipe drained fully.
-            if (self.overflow.items.len == 0 and self.write_buf.len > BUF_INITIAL_SIZE) {
-                const t = self.engine.allocator.realloc(self.write_buf, BUF_INITIAL_SIZE);
-                if (t) |nb| self.write_buf = nb else |_| {}
-            }
         }
         if (self.overflow.items.len > 0) {
-            const pending = self.overflow.items;
-            // Capacity is retained, so `pending` stays valid for the copy.
-            self.overflow.clearRetainingCapacity();
-            try self.queue(pending);
+            // A pinned TLS retry keeps overflow in place until the pin clears.
+            // Re-queueing it before then would append the array's own backing
+            // store back through appendSlice. Once clear, queue() moves the
+            // bytes into write_buf rather than back into overflow.
+            const tls_pinned = self.tport != null and self.tport.?.hasPendingWrite();
+            if (!tls_pinned) {
+                const pending = self.overflow.items;
+                self.overflow.clearRetainingCapacity();
+                try self.queue(pending);
+            }
         }
     }
 
@@ -1031,7 +1038,7 @@ pub const Session = struct {
                 self.sm_enabled = self.fsm.sm_enabled;
                 self.sm_resumed = self.fsm.sm_resumed;
                 self.sm_id = a.dupe(u8, self.fsm.sm_id) catch {
-                    self.fail(engine.allocator, "alloc-failed");
+                    self.fail("alloc-failed");
                     return;
                 };
                 self.bound_jid = if (self.fsm.bound_jid) |bj| blk: {
@@ -1041,7 +1048,7 @@ pub const Session = struct {
                         .resource = a.dupe(u8, bj.resource) catch break :blk null,
                     };
                     if (j.local.len == 0 or j.domain.len == 0 or j.resource.len == 0) {
-                        self.fail(engine.allocator, "alloc-failed");
+                        self.fail("alloc-failed");
                         return;
                     }
                     break :blk j;
@@ -1074,21 +1081,21 @@ pub const Session = struct {
                         if (engine.smReplayQueue(self.sm_id, self.fsm.sm_resumed_h)) |q| {
                             for (q.entries.items) |*e| {
                                 self.queue(e.bytes) catch {
-                                    self.fail(engine.allocator, "queue-error");
+                                    self.fail("queue-error");
                                     return;
                                 };
                                 e.seq = q.next_seq;
                                 q.next_seq +%= 1;
                             }
                             self.queue("<r xmlns='urn:xmpp:sm:3'/>") catch {
-                                self.fail(engine.allocator, "queue-error");
+                                self.fail("queue-error");
                                 return;
                             };
                             self.writeAfter(engine);
                         }
                     } else {
                         engine.smRegisterFresh(self.sm_id) catch {
-                            self.fail(engine.allocator, "alloc-failed");
+                            self.fail("alloc-failed");
                             return;
                         };
                     }
@@ -1103,12 +1110,12 @@ pub const Session = struct {
                 // (stream error condition, SASL failure) — failing with a
                 // bare "stream-closed" hides the actual error from callers.
                 if (self.fsm.failure_reason.len > 0)
-                    self.fail(engine.allocator, self.fsm.failure_reason)
+                    self.fail(self.fsm.failure_reason)
                 else
-                    self.fail(engine.allocator, "stream-closed");
+                    self.fail("stream-closed");
             },
             else => self.executeAction(engine, action) catch |err|
-                self.fail(engine.allocator, actionFailReason(err)),
+                self.fail(actionFailReason(err)),
         }
     }
 
@@ -1345,12 +1352,20 @@ pub const Session = struct {
         if (!self.sasl_deriving) return; // stale completion (re-derive raced)
         self.sasl_deriving = false;
         self.finishSaslDerive(engine, salted_password) catch |err|
-            self.fail(engine.allocator, actionFailReason(err));
+            self.fail(actionFailReason(err));
     }
 };
 // ============================================================================
 // Tests (unit; end-to-end lives in test/xmppc/smoke.zig + xmppd rig)
 // ============================================================================
+
+test "session init: every partial allocation failure is unwound (T284)" {
+    for (0..3) |fail_index| {
+        var failing = std.testing.FailingAllocator.init(std.testing.allocator, .{ .fail_index = fail_index });
+        try std.testing.expectError(error.OutOfMemory, Session.init(failing.allocator()));
+        try std.testing.expectEqual(failing.allocated_bytes, failing.freed_bytes);
+    }
+}
 
 test "write path: write_buf never moves while a TLS write is pending" {
     const a = std.testing.allocator;
@@ -1380,6 +1395,50 @@ test "write path: write_buf never moves while a TLS write is pending" {
     try std.testing.expect(!s.tport.?.hasPendingWrite());
     try std.testing.expectEqual(@as(usize, 0), s.overflow.items.len);
     try std.testing.expectEqualStrings("0123456789ABCDEFxy", s.write_buf[0..s.write_len]);
+}
+
+test "write path: partial pinned progress keeps overflow in place (T295)" {
+    const a = std.testing.allocator;
+    var engine = try Engine.init(a);
+    defer engine.deinit();
+    var s = try Session.init(a);
+    s.engine = &engine;
+    defer s.destroy(a);
+
+    try s.queue("abcdef");
+    s.tport = Transport.initPlain(-1);
+    s.tport.?.tls_pending = s.write_len;
+    try s.queue("overflow");
+    try std.testing.expectEqualStrings("overflow", s.overflow.items);
+
+    try s.consumeWritten(2);
+    try std.testing.expect(s.tport.?.hasPendingWrite());
+    try std.testing.expectEqualStrings("overflow", s.overflow.items);
+    try std.testing.expectEqual(@as(usize, 2), s.write_start);
+
+    try s.consumeWritten(s.write_len - s.write_start);
+    try std.testing.expect(!s.tport.?.hasPendingWrite());
+    try std.testing.expectEqual(@as(usize, 0), s.overflow.items.len);
+    try std.testing.expectEqualStrings("overflow", s.write_buf[0..s.write_len]);
+}
+
+test "write path: drained capacity stays at the high watermark (T294)" {
+    const a = std.testing.allocator;
+    var engine = try Engine.init(a);
+    defer engine.deinit();
+    var s = try Session.init(a);
+    s.engine = &engine;
+    defer s.destroy(a);
+    s.tport = Transport.initPlain(-1);
+
+    const big = try a.alloc(u8, BUF_INITIAL_SIZE + 1);
+    defer a.free(big);
+    @memset(big, 'b');
+    try s.queue(big);
+    const grown = s.write_buf.len;
+    try std.testing.expect(grown > BUF_INITIAL_SIZE);
+    try s.consumeWritten(s.write_len);
+    try std.testing.expectEqual(grown, s.write_buf.len);
 }
 
 test "write path: appending in place during a pending TLS write keeps the buffer" {

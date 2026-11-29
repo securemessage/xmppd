@@ -23,8 +23,8 @@
 //! ## Changelist (T-65F61479)
 //! kqueue registrations are STAGED into a buffer and applied by the ONE
 //! `kevent()` wait per loop iteration (project kqueue rule: never a kevent
-//! call without an eventlist). The wake pipe's one-time registration is the
-//! single deliberate exception (created lazily on first use).
+//! call without an eventlist). The wake pipe is created with the Engine and
+//! its first READ registration is staged before the loop starts.
 
 const std = @import("std");
 const ssl = @import("ssl");
@@ -280,8 +280,9 @@ pub const Engine = struct {
         hash: sasl.scram.Hash,
     };
     const DeriveDone = struct { job: DeriveJob, salted: sasl.scram.SaltedPassword };
-    /// Fixed-capacity completion ring: the worker never allocates, so the
-    /// engine allocator is not required to be thread-safe.
+    /// Fixed-capacity completion ring: the worker never touches the
+    /// allocator. The engine allocator itself must be thread-safe because
+    /// foreign-thread entry points allocate through it.
     const DONE_CAP = 64;
 
     // --- generational session slots (T-80EFEC29), foreign-thread safe (T237) ---
@@ -362,11 +363,9 @@ pub const Engine = struct {
     // clearing it before the drain let a swap(true) win and write a byte
     // that was then drained while the flag stayed set, suppressing every
     // later wake (live-locked teardown, observed 2026-10-03).
+    /// Created once in init and never republished; foreign writers only
+    /// write one byte, so there is no lazy-create race or torn fd pair.
     wake_pipe: [2]posix.fd_t = .{ -1, -1 },
-    /// Serializes only the one-time lazy pipe creation (two foreign callers
-    /// racing the create would leak/clobber an fd pair); the steady-state
-    /// wake path takes no lock.
-    wake_create_lock: std.Thread.Mutex = .{},
     /// Kept only as observability (read by statsSnapshot().wake_pending):
     /// true while the loop has not yet drained the pipe this iteration.
     wake_pending: std.atomic.Value(bool) = .init(false),
@@ -521,11 +520,24 @@ pub const Engine = struct {
 
     pub fn init(allocator: std.mem.Allocator) !Engine {
         const kq = posix.kqueue() catch return error.KqueueInit;
+        errdefer posix.close(kq);
+        const wake_pipe = posix.pipe2(.{ .NONBLOCK = true, .CLOEXEC = true }) catch return error.WakePipeInit;
+        errdefer posix.close(wake_pipe[0]);
+        errdefer posix.close(wake_pipe[1]);
         var self = Engine{
             .kq = kq,
             .allocator = allocator,
             .trace = std.posix.getenv("XMPPC_EVTRACE") != null,
+            .wake_pipe = wake_pipe,
         };
+        // Stage the wake registration before any thread can run the loop.
+        // Foreign wakers then only write the pipe; no foreign thread calls
+        // kevent for registration or republishes the fd pair.
+        {
+            self.changes_lock.lock();
+            defer self.changes_lock.unlock();
+            try self.changes.append(allocator, kev(@intCast(wake_pipe[0]), std.c.EVFILT.READ, std.c.EV.ADD | std.c.EV.ENABLE, WAKE_UDATA));
+        }
         // The resolver reads resolv.conf at construction: create it
         // here, off the event loop, so a first session's launchSession
         // never does file I/O inline.
@@ -707,29 +719,6 @@ pub const Engine = struct {
     pub fn requestWake(self: *Engine) void {
         if (self.loop_tid.load(.acquire) == std.Thread.getCurrentId()) return;
         self.wake_pending.store(true, .release);
-        if (self.wake_pipe[1] < 0) {
-            // One-time lazy create. Creation races between two foreign
-            // callers finalize through wake_create_lock; AFTER creation the
-            // fds never change, so the steady-state write path is lock-free.
-            self.wake_create_lock.lock();
-            defer self.wake_create_lock.unlock();
-            if (self.wake_pipe[1] < 0) {
-                self.wake_pipe = posix.pipe() catch return;
-                // Both ends non-blocking: the read drain never stalls, and
-                // a full pipe turns into EAGAIN ("a wake is already
-                // pending") instead of blocking the caller (T236 deadlock).
-                const nb: c_int = @bitCast(std.c.O{ .NONBLOCK = true });
-                _ = std.c.fcntl(self.wake_pipe[0], std.c.F.SETFL, nb);
-                _ = std.c.fcntl(self.wake_pipe[1], std.c.F.SETFL, nb);
-                const ev = kev(@intCast(self.wake_pipe[0]), std.c.EVFILT.READ, std.c.EV.ADD, WAKE_UDATA);
-                _ = posix.kevent(self.kq, &.{ev}, &.{}, null) catch {
-                    posix.close(self.wake_pipe[0]);
-                    posix.close(self.wake_pipe[1]);
-                    self.wake_pipe = .{ -1, -1 };
-                    return;
-                };
-            }
-        }
         // Unconditional nonblocking byte: full? then a wake is pending by
         // definition (the level-triggered READ on a nonempty pipe always
         // re-fires the wait). The drain side empties the pipe fully.
@@ -951,7 +940,7 @@ pub const Engine = struct {
                 },
                 .stop => |reason| {
                     if (self.sessionAt(cmd.handle)) |s|
-                        s.fail(self.allocator, reason)
+                        s.fail(reason)
                     else
                         self.noteStopDropped();
                 },
@@ -1014,11 +1003,9 @@ pub const Engine = struct {
     /// the engine through the command mailbox's lock ordering.
     fn prepareSession(self: *Engine, config: SessionConfig) !Handle {
         var s = try Session.init(self.allocator);
+        errdefer s.destroy(self.allocator);
         s.engine = self;
-        s.setConfig(config) catch {
-            s.destroy(self.allocator);
-            return error.OutOfMemory;
-        };
+        s.setConfig(config) catch return error.OutOfMemory;
         s.port = config.port;
         s.tls_policy = self.default_tls_policy;
 
@@ -1041,7 +1028,7 @@ pub const Engine = struct {
         // Literal IP: skip DNS entirely (lab rigs, explicit endpoints).
         if (std.net.Address.parseIp(s.host, 0)) |_| {
             self.connectPrepared(s) catch {
-                s.fail(self.allocator, "connect-failed");
+                s.fail("connect-failed");
             };
             return;
         } else |_| {}
@@ -1052,7 +1039,7 @@ pub const Engine = struct {
         s.phase = .resolving;
         defer self.publishResolverCounters();
         self.resolver.?.resolve(s.host, .client, s.port, h.encode(), s.tls_policy == .dane_first) catch {
-            s.fail(self.allocator, "resolve-error");
+            s.fail("resolve-error");
             return;
         };
         self.armResolverWatch();
@@ -1069,6 +1056,19 @@ pub const Engine = struct {
         s.write_registered = true;
         s.read_registered = true;
         self.addRead(fd, h);
+        self.addWrite(fd, h);
+    }
+
+    /// Wire a newly dialed fd. Only WRITE is registered until SO_ERROR
+    /// proves the connect, so a fast peer cannot re-fire a level-triggered
+    /// connecting-phase READ ahead of the connect completion.
+    fn wireConnectingFd(self: *Engine, h: Handle, fd: posix.fd_t) void {
+        const s = self.sessionAt(h).?;
+        s.fd = fd;
+        s.tport = Transport.initPlain(fd);
+        s.phase = .connecting;
+        s.write_registered = true;
+        s.read_registered = false;
         self.addWrite(fd, h);
     }
 
@@ -1090,7 +1090,7 @@ pub const Engine = struct {
                 return error.ConnectFailed;
             }
         };
-        self.wireFd(s.handle, fd);
+        self.wireConnectingFd(s.handle, fd);
     }
 
     // ---- DNS completion ---------------------------------------------------
@@ -1223,7 +1223,7 @@ pub const Engine = struct {
                     var i: usize = 0;
                     while (i < self.hi.load(.monotonic)) : (i += 1) {
                         const slot = self.slotAt(@intCast(i)) orelse continue;
-                        if (slot.live) slot.session.fail(self.allocator, "kqueue-error");
+                        if (slot.live) slot.session.fail("kqueue-error");
                     }
                 }
                 self.reapDead();
@@ -1304,7 +1304,7 @@ pub const Engine = struct {
         const t_wait_end = std.time.nanoTimestamp();
         if (self.trace) {
             std.debug.print("[engine] staged={d} returned={d}\n", .{ staged_count, n });
-            for (evbuf[0..n]) |ev| std.debug.print("  ev fd={d} filter={d} flags=0x{x} reg={} wan=\n", .{ ev.ident, ev.filter, ev.flags, ev.udata });
+            for (evbuf[0..n]) |ev| std.debug.print("  ev fd={d} filter={d} flags=0x{x} udata=0x{x}\n", .{ ev.ident, ev.filter, ev.flags, ev.udata });
         }
 
         for (evbuf[0..n]) |ev| {
@@ -1326,8 +1326,8 @@ pub const Engine = struct {
             const h = Handle.decode(ev.udata);
             const s = self.sessionAt(h) orelse continue;
             switch (ev.filter) {
-                std.c.EVFILT.READ => s.onRead(self) catch s.fail(self.allocator, "read-error"),
-                std.c.EVFILT.WRITE => s.onWritable(self) catch s.fail(self.allocator, "write-error"),
+                std.c.EVFILT.READ => s.onRead(self) catch s.fail("read-error"),
+                std.c.EVFILT.WRITE => s.onWritable(self) catch s.fail("write-error"),
                 else => {},
             }
             // EV_EOF lives in ev.flags (not fflags): the peer shut down the
@@ -1335,10 +1335,10 @@ pub const Engine = struct {
             // data is drained before the session is failed. sys/event.h
             // EV_EOF — not exposed as std.c.EV.EOF for FreeBSD in this zig
             // std; the value is stable ABI.
-            if (ev.flags & 0x8000 != 0) s.fail(self.allocator, "peer-closed");
+            if (ev.flags & 0x8000 != 0) s.fail("peer-closed");
             if (ev.flags & std.c.EV.ERROR != 0) {
-                std.debug.print("[engine] EV_ERROR fd={d} filter={d} data={d}\n", .{ ev.ident, ev.filter, ev.data });
-                s.fail(self.allocator, "socket-error");
+                if (self.trace) std.debug.print("[engine] EV_ERROR fd={d} filter={d} data={d}\n", .{ ev.ident, ev.filter, ev.data });
+                s.fail("socket-error");
             }
         }
         // Stall bookkeeping: everything EXCEPT the kevent wait counts —
@@ -1483,6 +1483,26 @@ test "engine: deinit with one live session never hangs (T252)" {
     std.posix.close(fds[1]);
 }
 
+test "engine: the wake pipe is created and staged at init (T286/T291)" {
+    const alloc = std.testing.allocator;
+    var eng = try Engine.init(alloc);
+    defer eng.deinit();
+
+    try std.testing.expect(eng.wake_pipe[0] >= 0);
+    try std.testing.expect(eng.wake_pipe[1] >= 0);
+    var staged_wake = false;
+    for (eng.changes.items) |ch| {
+        if (ch.ident == @as(usize, @intCast(eng.wake_pipe[0])) and
+            ch.filter == std.c.EVFILT.READ and
+            ch.flags & std.c.EV.ADD != 0 and
+            ch.udata == Engine.WAKE_UDATA) staged_wake = true;
+    }
+    try std.testing.expect(staged_wake);
+
+    var wbuf: [1]u8 = undefined;
+    try std.testing.expectError(error.WouldBlock, posix.read(eng.wake_pipe[0], &wbuf));
+}
+
 test "engine: wake pipe never blocks on un-read staged changes (T236)" {
     const alloc = std.testing.allocator;
     var eng = try Engine.init(alloc);
@@ -1523,16 +1543,68 @@ fn countingTimerCb(ctx: ?*anyopaque, engine: *Engine) void {
     n.* += 1;
 }
 
+test "engine: a connecting fd arms write before read (T297)" {
+    const alloc = std.testing.allocator;
+    var eng = try Engine.init(alloc);
+    defer eng.deinit();
+
+    var fds: [2]posix.fd_t = undefined;
+    if (std.c.socketpair(std.c.AF.UNIX, std.c.SOCK.STREAM | std.c.SOCK.NONBLOCK, 0, &fds) != 0)
+        return error.Socketpair;
+    const fd = fds[0];
+    defer posix.close(fds[1]);
+    const h = try eng.prepareSession(.{
+        .domain = "probe.test",
+        .user = "u",
+        .password = "p",
+        .host = "127.0.0.1",
+        .port = 5222,
+    });
+    eng.wireConnectingFd(h, fd);
+
+    var saw_read = false;
+    var saw_write = false;
+    for (eng.changes.items) |ch| {
+        if (ch.ident != @as(usize, @intCast(fd))) continue;
+        if (ch.filter == std.c.EVFILT.READ) saw_read = true;
+        if (ch.filter == std.c.EVFILT.WRITE) saw_write = true;
+    }
+    try std.testing.expect(!saw_read);
+    try std.testing.expect(saw_write);
+    const s = eng.sessionAt(h).?;
+    try std.testing.expect(!s.read_registered);
+    try std.testing.expect(s.write_registered);
+
+    try s.onWritable(&eng);
+    try std.testing.expect(s.read_registered);
+    try std.testing.expect(!s.write_registered);
+    var saw_read_add = false;
+    var saw_write_delete = false;
+    for (eng.changes.items) |ch| {
+        if (ch.ident != @as(usize, @intCast(fd))) continue;
+        if (ch.filter == std.c.EVFILT.READ and ch.flags & std.c.EV.ADD != 0) saw_read_add = true;
+        if (ch.filter == std.c.EVFILT.WRITE and ch.flags & std.c.EV.DELETE != 0) saw_write_delete = true;
+    }
+    try std.testing.expect(saw_read_add);
+    try std.testing.expect(saw_write_delete);
+
+    s.fail("test-done");
+    eng.reapDead();
+}
+
 test "engine: schedule rejects a negative delay without arming anything" {
     const alloc = std.testing.allocator;
     var eng = try Engine.init(alloc);
     defer eng.deinit();
     var fired: usize = 0;
+    eng.changes_lock.lock();
+    const initial_changes = eng.changes.items.len;
+    eng.changes_lock.unlock();
     try std.testing.expectError(error.InvalidDelay, eng.schedule(-1, countingTimerCb, &fired));
     try std.testing.expectEqual(@as(usize, 0), eng.timersPending());
     eng.changes_lock.lock();
     defer eng.changes_lock.unlock();
-    try std.testing.expectEqual(@as(usize, 0), eng.changes.items.len);
+    try std.testing.expectEqual(initial_changes, eng.changes.items.len);
 }
 
 test "engine: timer EV_ERROR receipt drops the timer without firing it" {
@@ -1572,6 +1644,23 @@ test "engine: the resolver is built at init, never on the loop" {
     try std.testing.expect(eng.resolver != null);
 }
 
+test "engine: a full slot map releases the prepared session (T283)" {
+    const alloc = std.testing.allocator;
+    var eng = try Engine.init(alloc);
+    defer eng.deinit();
+
+    eng.hi.store(Engine.CHUNK * Engine.MAX_CHUNKS, .monotonic);
+    defer eng.hi.store(0, .monotonic);
+    try std.testing.expectError(error.TooManySessions, eng.prepareSession(.{
+        .domain = "probe.test",
+        .user = "u",
+        .password = "p",
+        .host = "full.test",
+        .port = 5222,
+    }));
+    try std.testing.expectEqual(@as(usize, 0), eng.live_count.load(.monotonic));
+}
+
 test "engine: resolver counters reach the xmppc dump after a lookup" {
     // Goal: a hostname launch publishes every resolver counter for consumer
     // readers without exposing the engine-owned plain fields. Method: seed
@@ -1598,7 +1687,7 @@ test "engine: resolver counters reach the xmppc dump after a lookup" {
     });
     eng.launchSession(h);
     defer {
-        eng.sessionAt(h).?.fail(alloc, "test-done");
+        eng.sessionAt(h).?.fail("test-done");
         eng.reapDead();
     }
 
@@ -1642,7 +1731,7 @@ test "engine: the resolver watch registers its kqueue, not a tick" {
     try std.testing.expect(saw_kq);
     try std.testing.expect(!saw_timer);
 
-    eng.sessionAt(h).?.fail(alloc, "test-done");
+    eng.sessionAt(h).?.fail("test-done");
     eng.reapDead();
 }
 test "engine: a session that dies mid-resolve frees the resolver job" {
@@ -1666,7 +1755,7 @@ test "engine: a session that dies mid-resolve frees the resolver job" {
     try std.testing.expect(s.phase == .resolving);
     try std.testing.expectEqual(@as(usize, 1), eng.resolver.?.jobs.items.len);
 
-    s.fail(alloc, "test-stop");
+    s.fail("test-stop");
     try std.testing.expectEqual(@as(usize, 0), eng.resolver.?.jobs.items.len);
     eng.reapDead();
 }
@@ -1688,7 +1777,7 @@ test "engine: a DNS answer for a reaped session is freed, not leaked" {
         .port = 5222,
     });
     eng.launchSession(h);
-    eng.sessionAt(h).?.fail(alloc, "test-stop");
+    eng.sessionAt(h).?.fail("test-stop");
     eng.reapDead();
 
     // The slot is reaped and its generation advanced; a late answer
@@ -1844,13 +1933,16 @@ const PolicyDns = struct {
         if (qtype == wire.TYPE_SRV and !std.mem.startsWith(u8, qname, "_xmpps")) {
             const rr = [_]u8{
                 0xC0, 0x0C, // name -> question
-                0,    wire.TYPE_SRV, 0, 1, // type, class IN
-                0,    0,    0,    60, // ttl
-                0,    14, // rdlength
-                0,    0, // priority
-                0,    0, // weight
+                0, wire.TYPE_SRV, 0, 1, // type, class IN
+                0, 0, 0, 60, // ttl
+                0, 14, // rdlength
+                0, 0, // priority
+                0, 0, // weight
                 0x14, 0x76, // port, overwritten below
-                1,    't',  4,    't', 'e', 's', 't', 0,
+                1,    't',
+                4,    't',
+                'e',  's',
+                't',  0,
             };
             @memcpy(out[pos..][0..rr.len], &rr);
             std.mem.writeInt(u16, out[pos + 16 ..][0..2], self.target_port.load(.monotonic), .big);
@@ -1858,9 +1950,9 @@ const PolicyDns = struct {
             ancount = 1;
         } else if (qtype == wire.TYPE_A) {
             const rr = [_]u8{
-                0xC0, 0x0C, 0,    1,    0,   1,
-                0,    0,    0,    60,   0,   4,
-                127,  0,    0,    1,
+                0xC0, 0x0C, 0, 1,  0, 1,
+                0,    0,    0, 60, 0, 4,
+                127,  0,    0, 1,
             };
             @memcpy(out[pos..][0..rr.len], &rr);
             pos += rr.len;

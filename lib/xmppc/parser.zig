@@ -221,8 +221,8 @@ pub const Parser = struct {
         return self.sasl_success_buf[0..self.sasl_success_len];
     }
 
-    pub fn deinit(self: *Parser, allocator: std.mem.Allocator) void {
-        for (self.mech_names.items) |name| allocator.free(name);
+    pub fn deinit(self: *Parser) void {
+        for (self.mech_names.items) |name| self.allocator.free(name);
         self.mech_names.deinit(self.allocator);
         self.sasl_text.deinit(self.allocator);
         self.jid_text.deinit(self.allocator);
@@ -942,7 +942,7 @@ test "parser: pre-TLS features → starttls" {
     var reader = Reader.init(allocator);
     defer reader.deinit();
     var parser = Parser.init(allocator);
-    defer parser.deinit(allocator);
+    defer parser.deinit();
     var got_header = false;
     var got_feats: ?stream.Features = null;
     var pos: usize = 0;
@@ -976,7 +976,7 @@ test "parser: post-auth features (bind+session-optional+sm)" {
     var reader = Reader.init(allocator);
     defer reader.deinit();
     var parser = Parser.init(allocator);
-    defer parser.deinit(allocator);
+    defer parser.deinit();
     var got_feats: ?stream.Features = null;
     var pos: usize = 0;
     while (true) {
@@ -1007,7 +1007,7 @@ test "parser: mechanisms list accumulates" {
     var reader = Reader.init(allocator);
     defer reader.deinit();
     var parser = Parser.init(allocator);
-    defer parser.deinit(allocator);
+    defer parser.deinit();
     var got_feats: ?stream.Features = null;
     var pos: usize = 0;
     while (true) {
@@ -1036,7 +1036,7 @@ test "parser: bind result IQ → bound_jid" {
     var reader = Reader.init(allocator);
     defer reader.deinit();
     var parser = Parser.init(allocator);
-    defer parser.deinit(allocator);
+    defer parser.deinit();
     var got: ?stream.IqResult = null;
     var pos: usize = 0;
     while (true) {
@@ -1062,7 +1062,7 @@ test "parser: SM enabled" {
     var reader = Reader.init(allocator);
     defer reader.deinit();
     var parser = Parser.init(allocator);
-    defer parser.deinit(allocator);
+    defer parser.deinit();
     var got: ?stream.SmResult = null;
     var pos: usize = 0;
     while (true) {
@@ -1091,7 +1091,7 @@ test "parser: self-closing SASL success settles immediately" {
     var reader = Reader.init(allocator);
     defer reader.deinit();
     var parser = Parser.init(allocator);
-    defer parser.deinit(allocator);
+    defer parser.deinit();
     var got_success = false;
     var pos: usize = 0;
     while (true) {
@@ -1112,7 +1112,7 @@ test "parser: SM resumed" {
     var reader = Reader.init(allocator);
     defer reader.deinit();
     var parser = Parser.init(allocator);
-    defer parser.deinit(allocator);
+    defer parser.deinit();
     var got: ?stream.SmResult = null;
     var pos: usize = 0;
     while (true) {
@@ -1140,7 +1140,7 @@ test "parser: SM ack captured in pending_sm_a (T-9BC4D065)" {
     var reader = Reader.init(allocator);
     defer reader.deinit();
     var parser = Parser.init(allocator);
-    defer parser.deinit(allocator);
+    defer parser.deinit();
     var pos: usize = 0;
     while (true) {
         if (!drive(&parser, &reader, input, &pos)) break;
@@ -1160,7 +1160,7 @@ test "parser: message stanza captured with children" {
     var reader = Reader.init(allocator);
     defer reader.deinit();
     var parser = Parser.init(allocator);
-    defer parser.deinit(allocator);
+    defer parser.deinit();
     var stanzas: usize = 0;
     var got: ?Stanza = null;
     var pos: usize = 0;
@@ -1199,7 +1199,7 @@ test "parser: self-closing presence captured empty; protocol iq not surfaced as 
     var reader = Reader.init(allocator);
     defer reader.deinit();
     var parser = Parser.init(allocator);
-    defer parser.deinit(allocator);
+    defer parser.deinit();
     var stanzas: usize = 0;
     var got_kind: ?Stanza.Kind = null;
     var got_children: usize = 0;
@@ -1238,7 +1238,7 @@ test "parser: two stanzas in one buffer both captured" {
     var reader = Reader.init(allocator);
     defer reader.deinit();
     var parser = Parser.init(allocator);
-    defer parser.deinit(allocator);
+    defer parser.deinit();
     var kinds: [2]Stanza.Kind = undefined;
     var n: usize = 0;
     var pos: usize = 0;
@@ -1263,7 +1263,7 @@ test "parser: child attrs survive later siblings (reader attr-list reuse)" {
     var reader = Reader.init(allocator);
     defer reader.deinit();
     var parser = Parser.init(allocator);
-    defer parser.deinit(allocator);
+    defer parser.deinit();
     var got: ?Stanza = null;
     var pos: usize = 0;
     while (true) {
@@ -1289,7 +1289,7 @@ test "parser: child text survives rolling-buffer growth" {
     var reader = Reader.init(allocator);
     defer reader.deinit();
     var parser = Parser.init(allocator);
-    defer parser.deinit(allocator);
+    defer parser.deinit();
     var pos: usize = 0;
     while (true) {
         if (!drive(&parser, &reader, input, &pos)) break;
@@ -1314,7 +1314,7 @@ test "parser: application iq result surfaces; protocol iq stays with the FSM" {
     var reader = Reader.init(allocator);
     defer reader.deinit();
     var parser = Parser.init(allocator);
-    defer parser.deinit(allocator);
+    defer parser.deinit();
     var stanzas: usize = 0;
     var iq_results: usize = 0;
     // Snapshot during dispatch: payload slices die on the next stanza
@@ -1366,7 +1366,7 @@ test "parser: stanza raw wire bytes captured" {
     var reader = Reader.init(allocator);
     defer reader.deinit();
     var parser = Parser.init(allocator);
-    defer parser.deinit(allocator);
+    defer parser.deinit();
     var raws: usize = 0;
     var pos: usize = 0;
     while (true) {
@@ -1405,7 +1405,7 @@ test "parser: MAM result wrapper unwraps to the archived stanza" {
     var reader = Reader.init(allocator);
     defer reader.deinit();
     var parser = Parser.init(allocator);
-    defer parser.deinit(allocator);
+    defer parser.deinit();
     var stanzas_text: [3][]const u8 = .{ "", "", "" };
     var got: usize = 0;
     var arc_id: []const u8 = "";
@@ -1470,7 +1470,7 @@ test "parser: MAM wrappers and wire stanzas interleave without loss" {
     var reader = Reader.init(allocator);
     defer reader.deinit();
     var parser = Parser.init(allocator);
-    defer parser.deinit(allocator);
+    defer parser.deinit();
     var ids: [4][]u8 = undefined;
     var archived: [4]bool = undefined;
     var n: usize = 0;
@@ -1518,7 +1518,7 @@ test "parser: wrapper payload after the archived stanza never reaches stream-lev
     var reader = Reader.init(allocator);
     defer reader.deinit();
     var parser = Parser.init(allocator);
-    defer parser.deinit(allocator);
+    defer parser.deinit();
     var pos: usize = 0;
     var ids: [4][]u8 = undefined;
     var n: usize = 0;
@@ -1567,7 +1567,7 @@ test "parser: archive.by exposes the wrapper sender so forgeries can be rejected
     var reader = Reader.init(allocator);
     defer reader.deinit();
     var parser = Parser.init(allocator);
-    defer parser.deinit(allocator);
+    defer parser.deinit();
     var pos: usize = 0;
     var own_ok: [3]bool = undefined;
     var room_ok: [3]bool = undefined;
