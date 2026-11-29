@@ -1873,9 +1873,33 @@ test "engine: repeated stops coalesce and control survives a full data queue" {
     try std.testing.expectEqual(@as(u64, Engine.CMD_QUEUE_MAX + 1), engine.statsSnapshot().cmds_posted);
 
     engine.drainCommands();
+    try std.testing.expectEqual(@as(usize, 0), engine.cmd_data_len);
     i = 0;
     while (i < 128) : (i += 1) engine.stopSession(h, "done");
+    try std.testing.expectEqual(@as(usize, 1), engine.cmd_len);
+    engine.drainCommands();
     try std.testing.expectEqual(@as(usize, 0), engine.cmd_len);
+}
+
+test "engine: a pending stop follows the newest slot generation" {
+    const alloc = std.testing.allocator;
+    var engine = try Engine.init(alloc);
+    defer engine.deinit();
+
+    const h = try engine.allocSlot();
+    const reused = Handle{ .index = h.index, .generation = h.generation +% 1 };
+    engine.stopSession(h, "old");
+    engine.stopSession(reused, "new");
+    engine.stopSession(h, "stale");
+
+    try std.testing.expectEqual(@as(usize, 1), engine.cmd_len);
+    const slot = engine.slotAt(h.index).?;
+    const state = slot.control_state.load(.acquire);
+    try std.testing.expect(state & Engine.CMD_CONTROL_STOP_POSTED != 0);
+    try std.testing.expectEqual(@as(u64, reused.generation), state >> 32);
+
+    engine.drainCommands();
+    try std.testing.expectEqual(@as(u64, 0), slot.control_state.load(.acquire));
 }
 
 const StanzaPressureResult = struct {
@@ -1928,24 +1952,28 @@ test "engine: concurrent stanza pressure respects node cap and leaves control he
     try std.testing.expect(engine.cmd_control_nodes_total <= Engine.CMD_CONTROL_NODE_MAX);
 }
 
+fn parkedCryptoWorker(release: *std.atomic.Value(bool)) void {
+    while (!release.load(.acquire)) std.Thread.sleep(std.time.ns_per_ms);
+}
+
 test "engine: crypto derivation admission is capped with a visible refusal" {
     const alloc = std.testing.allocator;
     var engine = try Engine.init(alloc);
     defer engine.deinit();
 
+    // Park a dummy in the worker slot so the admission path is deterministic:
+    // jobs accumulate instead of racing a real PBKDF2 worker that drains them.
+    var release = std.atomic.Value(bool).init(false);
+    engine.crypto_thread = try std.Thread.spawn(.{}, parkedCryptoWorker, .{&release});
+    defer release.store(true, .release);
+
     const h = Handle{ .index = 0, .generation = 0 };
     var accepted: usize = 0;
-    var refusal: ?anyerror = null;
-    while (accepted <= Engine.CRYPTO_OUTSTANDING_MAX) {
-        engine.queueDerive(h, "pw", "salt", 1, .sha256) catch |err| {
-            refusal = err;
-            break;
-        };
-        accepted += 1;
+    while (accepted < Engine.CRYPTO_OUTSTANDING_MAX) : (accepted += 1) {
+        try engine.queueDerive(h, "pw", "salt", 1, .sha256);
     }
 
-    try std.testing.expectEqual(Engine.CRYPTO_OUTSTANDING_MAX, accepted);
-    try std.testing.expectEqual(error.CryptoQueueFull, refusal.?);
+    try std.testing.expectError(error.CryptoQueueFull, engine.queueDerive(h, "pw", "salt", 1, .sha256));
     try std.testing.expectEqual(Engine.CRYPTO_OUTSTANDING_MAX, engine.crypto_outstanding);
 }
 
