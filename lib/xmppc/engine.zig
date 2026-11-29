@@ -93,16 +93,24 @@ pub const Engine = struct {
     pub const TimerFn = *const fn (ctx: ?*anyopaque, engine: *Engine) void;
     const Timer = struct { cb: TimerFn, ctx: ?*anyopaque };
 
+    const CmdPool = enum { data, control };
+
     const QueuedCmd = struct {
         next: ?*QueuedCmd = null,
+        pool: CmdPool,
         handle: Handle,
         cmd: Command,
     };
 
     /// Drop bound for the command mailbox; a flooded consumer gets drops,
-    /// not unbounded memory.
+    /// not unbounded memory. Data nodes are capped at the data queue depth.
+    /// Control nodes have their own reserved cap: one start plus one stop per
+    /// slot generation, so a full data queue cannot consume teardown storage.
     const CMD_QUEUE_MAX = 4096;
     const CMD_NODE_CHUNK = 64;
+    const CMD_DATA_NODE_MAX = CMD_QUEUE_MAX;
+    const CMD_CONTROL_NODE_MAX = 2 * SLOT_COUNT;
+    const CMD_CONTROL_STOP_POSTED: u64 = 1;
     const CmdNodeChunk = struct {
         next: ?*CmdNodeChunk,
         nodes: [CMD_NODE_CHUNK]QueuedCmd,
@@ -112,6 +120,9 @@ pub const Engine = struct {
         session: Session,
         generation: u32,
         live: bool,
+        /// Generation-tagged control flags. The generation rides in the
+        /// upper bits so a stale stop cannot claim the reused slot's stop.
+        control_state: std.atomic.Value(u64) = .init(0),
     };
 
     const SCRAM_CACHE_MAX = 128;
@@ -298,6 +309,10 @@ pub const Engine = struct {
     /// because foreign-thread entry points allocate through it. Job nodes
     /// are reclaimed by the engine thread when their completion drains.
     const DONE_CAP = 64;
+    /// Hard bound for queued + active + completed-but-undrained derivations.
+    /// Refusing admission at this point is visible to the submitting session;
+    /// the worker and completion ring never allocate to absorb overload.
+    const CRYPTO_OUTSTANDING_MAX = DONE_CAP * 4;
 
     // --- generational session slots (T-80EFEC29), foreign-thread safe (T237) ---
     // Slots live in fixed CHUNK-entry chunks: a published chunk pointer never
@@ -364,14 +379,18 @@ pub const Engine = struct {
     timers_lock: std.Thread.Mutex = .{},
 
     /// Cross-thread command mailbox (postStanza / stopSession): the ONLY
-    /// way foreign threads touch a session. Nodes are allocated in small
-    /// chunks before taking cmd_lock and recycled through a free list, so
-    /// the locked sections are pointer surgery only. One intrusive FIFO
-    /// preserves the post order; the engine detaches it before draining.
+    /// way foreign threads touch a session. Nodes are reserved under cmd_lock,
+    /// allocated outside it, and recycled through per-pool free lists, so the
+    /// locked sections are pointer surgery only. One intrusive FIFO preserves
+    /// the post order; the engine detaches it before draining.
     cmd_head: ?*QueuedCmd = null,
     cmd_tail: ?*QueuedCmd = null,
     cmd_len: usize = 0,
-    cmd_free_nodes: ?*QueuedCmd = null,
+    cmd_data_len: usize = 0,
+    cmd_data_free_nodes: ?*QueuedCmd = null,
+    cmd_control_free_nodes: ?*QueuedCmd = null,
+    cmd_data_nodes_total: usize = 0,
+    cmd_control_nodes_total: usize = 0,
     cmd_node_chunks: ?*CmdNodeChunk = null,
     cmd_lock: std.Thread.Mutex = .{},
     // Self-pipe for cross-thread wake-up (N-worker shutdown / stopSession
@@ -432,6 +451,10 @@ pub const Engine = struct {
     crypto_done_head: usize = 0, // worker writes
     crypto_done_tail: usize = 0, // engine reads
     crypto_done_len: usize = 0,
+    /// Jobs admitted but not yet drained by the engine thread: queued,
+    /// active on the worker, or waiting in the done ring. Guarded by
+    /// crypto_mutex and decremented only by drainCryptoDone.
+    crypto_outstanding: usize = 0,
     crypto_thread: ?std.Thread = null,
     crypto_stop: bool = false,
 
@@ -664,10 +687,31 @@ pub const Engine = struct {
         return self.scram_cache.get(key);
     }
 
+    fn reserveCryptoJob(self: *Engine) !void {
+        self.crypto_mutex.lock();
+        if (self.crypto_outstanding >= CRYPTO_OUTSTANDING_MAX) {
+            self.crypto_mutex.unlock();
+            return error.CryptoQueueFull;
+        }
+        self.crypto_outstanding += 1;
+        self.crypto_mutex.unlock();
+    }
+
+    fn cancelCryptoJobReservation(self: *Engine) void {
+        self.crypto_mutex.lock();
+        std.debug.assert(self.crypto_outstanding > 0);
+        self.crypto_outstanding -= 1;
+        self.crypto_mutex.unlock();
+    }
+
     /// Queue a SaltedPassword derivation for the crypto worker; the session
     /// parks until onSaslDerived fires from the loopOnce drain. Engine
-    /// thread only.
+    /// thread only. Admission is reserved before allocating the copies or
+    /// node, so overload is refused before memory is committed.
     pub fn queueDerive(self: *Engine, h: Handle, password: []const u8, salt: []const u8, iterations: u32, hash: sasl.scram.Hash) !void {
+        try self.reserveCryptoJob();
+        errdefer self.cancelCryptoJobReservation();
+
         const pw_copy = try self.allocator.dupe(u8, password);
         errdefer self.allocator.free(pw_copy);
         const salt_copy = try self.allocator.dupe(u8, salt);
@@ -752,6 +796,8 @@ pub const Engine = struct {
             self.crypto_done[self.crypto_done_tail] = null;
             self.crypto_done_tail = (self.crypto_done_tail + 1) % DONE_CAP;
             self.crypto_done_len -= 1;
+            std.debug.assert(self.crypto_outstanding > 0);
+            self.crypto_outstanding -= 1;
             self.crypto_mutex.unlock();
             // Ring room freed: wake a worker blocked on DONE_CAP.
             self.crypto_cond.signal();
@@ -856,15 +902,74 @@ pub const Engine = struct {
         return &slot.session;
     }
 
+    fn controlStateBase(generation: u32) u64 {
+        return @as(u64, generation) << 32;
+    }
+
+    fn generationNewer(a: u32, b: u32) bool {
+        return a != b and (a -% b) < 0x8000_0000;
+    }
+
+    const StopMark = enum { marked, duplicate, stale };
+
+    /// Claim the slot's single stop node, or coalesce into it. While the
+    /// node is pending its state tracks the newest requested generation, so
+    /// a stale stop cannot overwrite a newer teardown and repeated stops do
+    /// not allocate more mailbox storage.
+    fn markStopPending(self: *Engine, h: Handle) StopMark {
+        const slot = self.slotAt(h.index) orelse return .stale;
+        const desired = controlStateBase(h.generation) | CMD_CONTROL_STOP_POSTED;
+        var cur = slot.control_state.load(.acquire);
+        while (true) {
+            const was_pending = cur & CMD_CONTROL_STOP_POSTED != 0;
+            if (was_pending) {
+                const cur_generation: u32 = @intCast(cur >> 32);
+                if (!generationNewer(h.generation, cur_generation)) return .duplicate;
+            }
+            if (slot.control_state.cmpxchgWeak(cur, desired, .acq_rel, .acquire)) |next| {
+                cur = next;
+                continue;
+            }
+            return if (was_pending) .duplicate else .marked;
+        }
+    }
+
+    fn clearStopPending(self: *Engine, h: Handle) void {
+        const slot = self.slotAt(h.index) orelse return;
+        slot.control_state.store(0, .release);
+    }
+
+    /// Consume the newest generation represented by a drained stop node.
+    /// A stop posted after this swap owns a new node; one posted before it
+    /// is represented by the node currently being processed.
+    fn takeStopPending(self: *Engine, index: u32) ?Handle {
+        const slot = self.slotAt(index) orelse return null;
+        const cur = slot.control_state.swap(0, .acq_rel);
+        if (cur & CMD_CONTROL_STOP_POSTED == 0) return null;
+        return .{ .index = index, .generation = @intCast(cur >> 32) };
+    }
+
     /// Stop a session. Safe from ANY thread: the stop is posted to the
-    /// command mailbox and executed on the engine thread. Stops are exempt
-    /// from the mailbox bound (a dropped stop would leak the teardown
-    /// signal); they are bounded by the number of live sessions.
+    /// command mailbox and executed on the engine thread. Each slot has at
+    /// most one outstanding stop node; repeats coalesce into it instead of
+    /// consuming unbounded mailbox storage.
     pub fn stopSession(self: *Engine, h: Handle, reason: []const u8) void {
-        const copy = self.allocator.dupe(u8, reason) catch return;
+        switch (self.markStopPending(h)) {
+            .marked => {},
+            .duplicate => return,
+            .stale => {
+                self.noteStopDropped();
+                return;
+            },
+        }
+        const copy = self.allocator.dupe(u8, reason) catch {
+            self.clearStopPending(h);
+            return;
+        };
         self.postCommand(h, .{ .stop = copy }) catch {
+            self.clearStopPending(h);
             self.allocator.free(copy);
-            log.err("out of memory posting stop command for a session", .{});
+            log.err("unable to post stop command for a session", .{});
         };
     }
 
@@ -938,70 +1043,121 @@ pub const Engine = struct {
         kv.value.cb(kv.value.ctx, self);
     }
 
-    /// Send one application stanza from ANY thread: the bytes are copied
-    /// and queued on the engine thread (foreign threads must not touch
-    /// Session state directly).
+    fn reserveDataCommand(self: *Engine) !void {
+        self.cmd_lock.lock();
+        if (self.cmd_data_len >= CMD_QUEUE_MAX) {
+            self.cmd_lock.unlock();
+            return error.CommandQueueFull;
+        }
+        self.cmd_data_len += 1;
+        self.cmd_lock.unlock();
+    }
+
+    fn releaseDataCommand(self: *Engine) void {
+        self.cmd_lock.lock();
+        std.debug.assert(self.cmd_data_len > 0);
+        self.cmd_data_len -= 1;
+        self.cmd_lock.unlock();
+    }
+
+    /// Send one application stanza from ANY thread. Admission is reserved
+    /// before payload or node allocation, so racing producers divide the
+    /// fixed data budget instead of over-allocating before the cap check.
     pub fn postStanza(self: *Engine, h: Handle, stanza: []const u8) !void {
-        const copy = try self.allocator.dupe(u8, stanza);
-        self.postCommand(h, .{ .stanza = copy }) catch |err| {
-            self.allocator.free(copy);
+        try self.reserveDataCommand();
+        const copy = self.allocator.dupe(u8, stanza) catch |err| {
+            self.releaseDataCommand();
             return err;
+        };
+        const node = self.acquireCmdNode(.data) catch |err| {
+            self.allocator.free(copy);
+            self.releaseDataCommand();
+            return if (err == error.CommandNodeLimit) error.CommandQueueFull else err;
+        };
+        node.* = .{ .pool = .data, .handle = h, .cmd = .{ .stanza = copy } };
+        self.enqueueCmdNode(node);
+    }
+
+    fn cmdFreeList(self: *Engine, pool: CmdPool) *?*QueuedCmd {
+        return switch (pool) {
+            .data => &self.cmd_data_free_nodes,
+            .control => &self.cmd_control_free_nodes,
         };
     }
 
-    fn acquireCmdNode(self: *Engine) !*QueuedCmd {
+    fn cmdNodeTotal(self: *Engine, pool: CmdPool) *usize {
+        return switch (pool) {
+            .data => &self.cmd_data_nodes_total,
+            .control => &self.cmd_control_nodes_total,
+        };
+    }
+
+    fn cmdNodeMax(pool: CmdPool) usize {
+        return switch (pool) {
+            .data => CMD_DATA_NODE_MAX,
+            .control => CMD_CONTROL_NODE_MAX,
+        };
+    }
+
+    fn acquireCmdNode(self: *Engine, pool: CmdPool) !*QueuedCmd {
         self.cmd_lock.lock();
-        if (self.cmd_free_nodes) |node| {
-            self.cmd_free_nodes = node.next;
+        const initial_free = self.cmdFreeList(pool);
+        if (initial_free.*) |node| {
+            initial_free.* = node.next;
             node.next = null;
+            node.pool = pool;
             self.cmd_lock.unlock();
             return node;
         }
+        const total = self.cmdNodeTotal(pool);
+        if (total.* + CMD_NODE_CHUNK > cmdNodeMax(pool)) {
+            self.cmd_lock.unlock();
+            return error.CommandNodeLimit;
+        }
+        // Reserve before releasing the mutex. Racing producers therefore
+        // divide the fixed budget instead of each linking a permanent chunk
+        // before discovering the queue cap.
+        total.* += CMD_NODE_CHUNK;
         self.cmd_lock.unlock();
 
-        // The free list is empty. Build and link a backing chunk outside
-        // the mutex; contenders may install their own chunk concurrently,
-        // which is harmless because chunks are reclaimed only at deinit.
-        const chunk = try self.allocator.create(CmdNodeChunk);
+        const chunk = self.allocator.create(CmdNodeChunk) catch |err| {
+            self.cmd_lock.lock();
+            self.cmdNodeTotal(pool).* -= CMD_NODE_CHUNK;
+            self.cmd_lock.unlock();
+            return err;
+        };
         chunk.next = null;
         for (&chunk.nodes, 0..) |*node, i| {
             node.next = if (i + 1 < CMD_NODE_CHUNK) &chunk.nodes[i + 1] else null;
+            node.pool = pool;
         }
 
         self.cmd_lock.lock();
         chunk.next = self.cmd_node_chunks;
         self.cmd_node_chunks = chunk;
+        const free_list = self.cmdFreeList(pool);
         const first = &chunk.nodes[0];
         const last = &chunk.nodes[CMD_NODE_CHUNK - 1];
-        last.next = self.cmd_free_nodes;
-        self.cmd_free_nodes = first;
-        const node = self.cmd_free_nodes.?;
-        self.cmd_free_nodes = node.next;
+        last.next = free_list.*;
+        free_list.* = first;
+        const node = first;
+        free_list.* = node.next;
         node.next = null;
+        node.pool = pool;
         self.cmd_lock.unlock();
         return node;
     }
 
     fn recycleCmdNode(self: *Engine, node: *QueuedCmd) void {
         self.cmd_lock.lock();
-        node.next = self.cmd_free_nodes;
-        self.cmd_free_nodes = node;
+        const free_list = self.cmdFreeList(node.pool);
+        node.next = free_list.*;
+        free_list.* = node;
         self.cmd_lock.unlock();
     }
 
-    fn postCommand(self: *Engine, h: Handle, cmd: Command) !void {
-        const node = try self.acquireCmdNode();
-        node.* = .{ .handle = h, .cmd = cmd };
-
+    fn enqueueCmdNode(self: *Engine, node: *QueuedCmd) void {
         self.cmd_lock.lock();
-        // .start/.stop are exempt from the mailbox bound: both are
-        // bounded by the session count itself, and dropping one would
-        // leak the reservation / the teardown signal respectively.
-        if (cmd == .stanza and self.cmd_len >= CMD_QUEUE_MAX) {
-            self.cmd_lock.unlock();
-            self.recycleCmdNode(node);
-            return error.CommandQueueFull;
-        }
         if (self.cmd_tail) |tail| {
             tail.next = node;
         } else {
@@ -1013,6 +1169,15 @@ pub const Engine = struct {
 
         _ = self.stats.cmds_posted.fetchAdd(1, .monotonic);
         self.requestWake();
+    }
+
+    /// Post session control work. Stanzas use postStanza so their admission
+    /// is reserved before payload or node allocation.
+    fn postCommand(self: *Engine, h: Handle, cmd: Command) !void {
+        std.debug.assert(cmd != .stanza);
+        const node = try self.acquireCmdNode(.control);
+        node.* = .{ .pool = .control, .handle = h, .cmd = cmd };
+        self.enqueueCmdNode(node);
     }
 
     /// Engine-thread: apply every posted command. Starts launch a slotted
@@ -1044,9 +1209,11 @@ pub const Engine = struct {
                         self.allocator.free(bytes);
                         log.debug("posted stanza dropped: dead session", .{});
                     }
+                    self.releaseDataCommand();
                 },
                 .stop => |reason| {
-                    if (self.sessionAt(queued.handle)) |s|
+                    const effective = self.takeStopPending(queued.handle.index) orelse queued.handle;
+                    if (self.sessionAt(effective)) |s|
                         s.fail(reason)
                     else
                         self.noteStopDropped();
@@ -1678,6 +1845,108 @@ test "engine: crypto job allocation does not hold crypto_mutex (T290)" {
     try std.testing.expect(hit);
     try std.testing.expect(can_lock);
     try std.testing.expect(result.err == null);
+}
+
+test "engine: repeated stops coalesce and control survives a full data queue" {
+    const alloc = std.testing.allocator;
+    var engine = try Engine.init(alloc);
+    defer engine.deinit();
+
+    const h = try engine.allocSlot();
+    var i: usize = 0;
+    while (i < Engine.CMD_QUEUE_MAX) : (i += 1) {
+        try engine.postStanza(h, "x");
+    }
+    var full_err: ?anyerror = null;
+    engine.postStanza(h, "x") catch |err| {
+        full_err = err;
+    };
+    try std.testing.expectEqual(error.CommandQueueFull, full_err.?);
+
+    i = 0;
+    while (i < 128) : (i += 1) engine.stopSession(h, "done");
+
+    try std.testing.expectEqual(Engine.CMD_QUEUE_MAX, engine.cmd_data_len);
+    try std.testing.expectEqual(Engine.CMD_QUEUE_MAX + 1, engine.cmd_len);
+    try std.testing.expectEqual(Engine.CMD_DATA_NODE_MAX, engine.cmd_data_nodes_total);
+    try std.testing.expectEqual(@as(usize, Engine.CMD_NODE_CHUNK), engine.cmd_control_nodes_total);
+    try std.testing.expectEqual(@as(u64, Engine.CMD_QUEUE_MAX + 1), engine.statsSnapshot().cmds_posted);
+
+    engine.drainCommands();
+    i = 0;
+    while (i < 128) : (i += 1) engine.stopSession(h, "done");
+    try std.testing.expectEqual(@as(usize, 0), engine.cmd_len);
+}
+
+const StanzaPressureResult = struct {
+    accepted: std.atomic.Value(usize) = .init(0),
+    rejected: std.atomic.Value(usize) = .init(0),
+};
+
+const StanzaPressureCtx = struct {
+    engine: *Engine,
+    handle: Handle,
+    attempts: usize,
+    result: *StanzaPressureResult,
+};
+
+fn postStanzaPressureThread(ctx: *StanzaPressureCtx) void {
+    var i: usize = 0;
+    while (i < ctx.attempts) : (i += 1) {
+        ctx.engine.postStanza(ctx.handle, "x") catch {
+            _ = ctx.result.rejected.fetchAdd(1, .monotonic);
+            continue;
+        };
+        _ = ctx.result.accepted.fetchAdd(1, .monotonic);
+    }
+}
+
+test "engine: concurrent stanza pressure respects node cap and leaves control headroom" {
+    const alloc = std.testing.allocator;
+    var engine = try Engine.init(alloc);
+    defer engine.deinit();
+
+    const h = try engine.allocSlot();
+    var result = StanzaPressureResult{};
+    const thread_count = 8;
+    const attempts_each = Engine.CMD_QUEUE_MAX / 4;
+    var contexts: [thread_count]StanzaPressureCtx = undefined;
+    var threads: [thread_count]std.Thread = undefined;
+    for (&contexts, 0..) |*ctx, i| {
+        ctx.* = .{ .engine = &engine, .handle = h, .attempts = attempts_each, .result = &result };
+        threads[i] = try std.Thread.spawn(.{}, postStanzaPressureThread, .{ctx});
+    }
+    for (threads) |t| t.join();
+
+    try std.testing.expectEqual(@as(usize, Engine.CMD_QUEUE_MAX), result.accepted.load(.monotonic));
+    try std.testing.expectEqual(@as(usize, thread_count * attempts_each - Engine.CMD_QUEUE_MAX), result.rejected.load(.monotonic));
+    try std.testing.expectEqual(Engine.CMD_DATA_NODE_MAX, engine.cmd_data_nodes_total);
+    try std.testing.expect(engine.cmd_data_nodes_total <= Engine.CMD_DATA_NODE_MAX);
+
+    try engine.postCommand(h, .start);
+    try std.testing.expectEqual(Engine.CMD_QUEUE_MAX + 1, engine.cmd_len);
+    try std.testing.expect(engine.cmd_control_nodes_total <= Engine.CMD_CONTROL_NODE_MAX);
+}
+
+test "engine: crypto derivation admission is capped with a visible refusal" {
+    const alloc = std.testing.allocator;
+    var engine = try Engine.init(alloc);
+    defer engine.deinit();
+
+    const h = Handle{ .index = 0, .generation = 0 };
+    var accepted: usize = 0;
+    var refusal: ?anyerror = null;
+    while (accepted <= Engine.CRYPTO_OUTSTANDING_MAX) {
+        engine.queueDerive(h, "pw", "salt", 1, .sha256) catch |err| {
+            refusal = err;
+            break;
+        };
+        accepted += 1;
+    }
+
+    try std.testing.expectEqual(Engine.CRYPTO_OUTSTANDING_MAX, accepted);
+    try std.testing.expectEqual(error.CryptoQueueFull, refusal.?);
+    try std.testing.expectEqual(Engine.CRYPTO_OUTSTANDING_MAX, engine.crypto_outstanding);
 }
 
 test "engine: SM unacked queue track/ack/drop incl. sequence wrap (T-9BC4D065)" {
