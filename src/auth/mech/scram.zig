@@ -323,12 +323,16 @@ fn accountName(req_name: []const u8, uname_buf: []u8) ?[]const u8 {
 /// store; null on a lookup miss, error.StoreFailed on a backend error.
 fn lookupCredentials(comptime Store: type, self: *handler_mod.AuthHandler(Store), account_username: []const u8, name_hash: u64) error{StoreFailed}!?sasl.scram.StoredCredentials {
     const now = std.time.timestamp();
-    self.cred_cache_mutex.lock();
-    defer self.cred_cache_mutex.unlock();
-    if (self.cacheLookupLocked(name_hash, now)) |c| return c;
+    if (self.cacheLookup(name_hash, now)) |c| return c;
+
+    // The store read can wait on LMDB or crypto-backed storage work. It is
+    // deliberately outside the cache mutex; the generation guards the fill
+    // against a password-change invalidation that lands while this lane is
+    // inside the store.
+    const generation = self.cred_generation.load(.acquire);
     const maybe = if (self.store.lookup(self.allocator, account_username)) |m| m else |_| return error.StoreFailed;
     const c = maybe orelse return null;
-    self.cacheStoreLocked(name_hash, now, c);
+    self.cacheStoreIfGenerationCurrent(name_hash, now, c, generation);
     return c;
 }
 

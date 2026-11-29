@@ -102,10 +102,11 @@ fn detectCpuCount() u16 {
     return 1;
 }
 
-fn resolveLaneCount(workers: anytype) usize {
+fn resolveLaneCount(workers: anytype, configured: u32) usize {
+    if (configured != 0) return @intCast(@min(configured, lane_runner_mod.MAX_LANES));
     const n: usize = switch (workers) {
         .kw => detectCpuCount(),
-        .num => |configured| configured,
+        .num => |configured_workers| configured_workers,
     };
     return @intCast(@min(@max(n, 1), lane_runner_mod.MAX_LANES));
 }
@@ -295,9 +296,9 @@ pub fn main() !void {
 
     // Run the multi-lane auth loop. Lane 0 keeps accept, signals and the
     // crypto-completion router on this thread; workers 1..N-1 run the same
-    // lane code on spawned threads. Lane count follows core.workers so the
-    // daemons scale to the same machine shape.
-    const lane_count = resolveLaneCount(v.core.workers);
+    // lane code on spawned threads. Lane count follows core.workers unless
+    // auth.lane_threads pins it independently.
+    const lane_count = resolveLaneCount(v.core.workers, v.auth.lane_threads);
     log.info("auth lane threads: {d}", .{lane_count});
     var hooks = AuthHooks{ .crypto_pool = if (pool_started) &crypto_pool else null };
     var auth_runner: lane_runner_mod.LaneRunner(UserStore, AuthHooks) = undefined;

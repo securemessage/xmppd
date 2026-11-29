@@ -8,6 +8,7 @@
 
 const std = @import("std");
 const protocol = @import("ipc_protocol");
+const crypto_pool_mod = @import("crypto_pool");
 const handler_mod = @import("handler.zig");
 
 const log = std.log.scoped(.auth_handler);
@@ -29,133 +30,224 @@ pub const RegistrationConfig = struct {
     require_invite: bool = true,
 };
 
-pub fn handlePasswordChange(comptime Store: type, self: *handler_mod.AuthHandler(Store), req: protocol.PasswordChangeRequest) protocol.Message {
+/// Account mutation parked while the worker pool performs its KDF/store
+/// write. Fixed inline in the handler table: no allocation happens after a
+/// pool job is accepted.
+pub const PendingAccount = struct {
+    occupied: bool = false,
+    slot: u32 = 0,
+    slot_gen: u32 = 0,
+    conn_id: u32 = 0,
+    job_id: u64 = 0,
+    op: crypto_pool_mod.AccountOp = .register_user,
+};
+
+fn resultReason(op: crypto_pool_mod.AccountOp, result: crypto_pool_mod.AccountResult) []const u8 {
+    if (result == .success) return "";
+    return switch (op) {
+        .register_user => if (result == .conflict) "conflict" else "internal-server-error",
+        .password_change => if (result == .item_not_found) "item-not-found" else "internal-server-error",
+        .account_delete => "internal-server-error",
+    };
+}
+
+fn resultMessage(op: crypto_pool_mod.AccountOp, conn_id: u32, result: crypto_pool_mod.AccountResult) protocol.Message {
+    const success = result == .success;
+    const reason = resultReason(op, result);
+    return switch (op) {
+        .register_user => .{ .register_result = .{ .conn_id = conn_id, .success = success, .reason = reason } },
+        .password_change => .{ .password_change_result = .{ .conn_id = conn_id, .success = success, .reason = reason } },
+        .account_delete => .{ .account_delete_result = .{ .conn_id = conn_id, .success = success, .reason = reason } },
+    };
+}
+
+fn immediateResult(op: crypto_pool_mod.AccountOp, conn_id: u32, reason: []const u8) handler_mod.HandleResult {
+    const msg: protocol.Message = switch (op) {
+        .register_user => .{ .register_result = .{ .conn_id = conn_id, .success = false, .reason = reason } },
+        .password_change => .{ .password_change_result = .{ .conn_id = conn_id, .success = false, .reason = reason } },
+        .account_delete => .{ .account_delete_result = .{ .conn_id = conn_id, .success = false, .reason = reason } },
+    };
+    return .{ .reply = msg };
+}
+
+/// Execute the mutation and cache invalidation. This runs on a worker when
+/// a pool job is available and on the lane only for the explicit no-pool
+/// compatibility path (OIDC/tests). Logging is outside the credential-cache
+/// mutex in both cases.
+fn executeAccountOperation(comptime Store: type, self: *handler_mod.AuthHandler(Store), op: crypto_pool_mod.AccountOp, username: []const u8, password: []const u8) crypto_pool_mod.AccountResult {
+    switch (op) {
+        .register_user => {
+            self.store.addUser(self.allocator, username, password) catch |err| {
+                const result: crypto_pool_mod.AccountResult = if (err == error.UserExists or err == error.OidcBound) .conflict else .internal_error;
+                log.info("registration failed for '{s}': {s}", .{ username, resultReason(op, result) });
+                return result;
+            };
+            log.info("user registered: '{s}'", .{username});
+            return .success;
+        },
+        .password_change => {
+            self.store.changePassword(self.allocator, username, password) catch |err| {
+                const result: crypto_pool_mod.AccountResult = if (err == error.UserNotFound) .item_not_found else .internal_error;
+                log.info("password change failed for '{s}': {s}", .{ username, resultReason(op, result) });
+                return result;
+            };
+            self.cacheInvalidate(username);
+            log.info("password changed for '{s}'", .{username});
+            return .success;
+        },
+        .account_delete => {
+            self.store.removeUser(self.allocator, username) catch |err| switch (err) {
+                error.UserNotFound => {},
+                else => {
+                    log.err("account delete failed for '{s}': store error", .{username});
+                    return .internal_error;
+                },
+            };
+            self.cacheInvalidate(username);
+            log.info("account deleted (auth): '{s}'", .{username});
+            return .success;
+        },
+    }
+}
+
+/// Store-specialized type erasure installed in each account job. The worker
+/// owns no lane state; it touches only the thread-safe store and the small
+/// cache-invalidation critical section.
+pub fn accountExecutor(comptime Store: type) crypto_pool_mod.AccountExecuteFn {
+    return struct {
+        fn run(ctx: *anyopaque, job: *const crypto_pool_mod.Job) crypto_pool_mod.AccountResult {
+            const self: *handler_mod.AuthHandler(Store) = @ptrCast(@alignCast(ctx));
+            return executeAccountOperation(Store, self, job.account_op, job.accountUsername(), job.accountPassword());
+        }
+    }.run;
+}
+
+/// Publish the pending record before the worker's completion can be taken.
+/// The mutex is held across pool submission and publication: a completion
+/// routed to the owning lane blocks on the same mutex rather than observing
+/// a half-published job. The table is fixed at MAX_JOBS, so the scan cannot
+/// fail independently of the pool's own outstanding-job bound.
+fn enqueueAccountJob(comptime Store: type, self: *handler_mod.AuthHandler(Store), op: crypto_pool_mod.AccountOp, username: []const u8, password: []const u8, conn_id: u32, slot: u32, slot_gen: u32) !void {
+    const pool = self.crypto_pool orelse return error.NoWorkerPool;
+    self.pending_account_mutex.lock();
+    defer self.pending_account_mutex.unlock();
+
+    var free_index: ?usize = null;
+    for (self.pending_account, 0..) |entry, i| {
+        if (!entry.occupied) {
+            free_index = i;
+            break;
+        }
+    }
+    const index = free_index orelse return error.QueueFull;
+    const job_id = pool.putAccountLane(
+        handler_mod.current_lane_id,
+        op,
+        username,
+        password,
+        self,
+        accountExecutor(Store),
+    ) catch |err| return err;
+    self.pending_account[index] = .{
+        .occupied = true,
+        .slot = slot,
+        .slot_gen = slot_gen,
+        .conn_id = conn_id,
+        .job_id = job_id,
+        .op = op,
+    };
+}
+
+fn deferredOrInline(comptime Store: type, self: *handler_mod.AuthHandler(Store), op: crypto_pool_mod.AccountOp, username: []const u8, password: []const u8, conn_id: u32, slot: u32, slot_gen: u32) handler_mod.HandleResult {
+    if (self.crypto_pool != null) {
+        enqueueAccountJob(Store, self, op, username, password, conn_id, slot, slot_gen) catch |err| {
+            const reason: []const u8 = if (err == error.QueueFull) "resource-constraint" else "internal-server-error";
+            return immediateResult(op, conn_id, reason);
+        };
+        return .deferred;
+    }
+    const result = executeAccountOperation(Store, self, op, username, password);
+    return .{ .reply = resultMessage(op, conn_id, result) };
+}
+
+/// Render a finished account job on the owning lane. Unknown ids are stale
+/// or belong to a job abandoned during shutdown and are intentionally
+/// ignored by the caller.
+pub fn takeAccountReply(comptime Store: type, self: *handler_mod.AuthHandler(Store), completion: crypto_pool_mod.Completion) ?handler_mod.DeferredReply {
+    self.pending_account_mutex.lock();
+    var found: ?usize = null;
+    for (self.pending_account, 0..) |entry, i| {
+        if (entry.occupied and entry.job_id == completion.id) {
+            found = i;
+            break;
+        }
+    }
+    const index = found orelse {
+        self.pending_account_mutex.unlock();
+        return null;
+    };
+    const pending = self.pending_account[index];
+    self.pending_account[index].occupied = false;
+    self.pending_account_mutex.unlock();
+
+    return .{
+        .slot = pending.slot,
+        .slot_gen = pending.slot_gen,
+        .msg = resultMessage(pending.op, pending.conn_id, completion.account_result),
+    };
+}
+
+pub fn handlePasswordChange(comptime Store: type, self: *handler_mod.AuthHandler(Store), req: protocol.PasswordChangeRequest, slot: u32, slot_gen: u32) handler_mod.HandleResult {
     const caps = handler_mod.AuthHandler(Store).capabilities;
     const auth_precis_scratch = &handler_mod.auth_precis_scratch;
     if (req.username.len == 0 or req.new_password.len == 0) {
-        return protocol.Message{ .password_change_result = .{
-            .conn_id = req.conn_id,
-            .success = false,
-            .reason = "bad-request",
-        } };
+        return immediateResult(.password_change, req.conn_id, "bad-request");
     }
 
     if (comptime !caps.change_password) {
-        return protocol.Message{ .password_change_result = .{
-            .conn_id = req.conn_id,
-            .success = false,
-            .reason = "not-allowed",
-        } };
+        return immediateResult(.password_change, req.conn_id, "not-allowed");
     }
 
     // Resolve the account through the one RFC 7622 localpart function.
     const account_username = auth_precis_scratch.localpart(
         req.username,
     ) catch {
-        return protocol.Message{ .password_change_result = .{
-            .conn_id = req.conn_id,
-            .success = false,
-            .reason = "not-acceptable",
-        } };
+        return immediateResult(.password_change, req.conn_id, "not-acceptable");
     };
 
-    self.cred_cache_mutex.lock();
-    defer self.cred_cache_mutex.unlock();
-    self.store.changePassword(self.allocator, account_username, req.new_password) catch |err| {
-        const reason: []const u8 = switch (err) {
-            error.UserNotFound => "item-not-found",
-            else => "internal-server-error",
-        };
-        log.info("password change failed for '{s}': {s}", .{ account_username, reason });
-        return protocol.Message{ .password_change_result = .{
-            .conn_id = req.conn_id,
-            .success = false,
-            .reason = reason,
-        } };
-    };
-
-    self.cacheInvalidateLocked(account_username);
-    log.info("password changed for '{s}'", .{account_username});
-    return protocol.Message{ .password_change_result = .{
-        .conn_id = req.conn_id,
-        .success = true,
-        .reason = "",
-    } };
+    return deferredOrInline(Store, self, .password_change, account_username, req.new_password, req.conn_id, slot, slot_gen);
 }
 
-pub fn handleAccountDelete(comptime Store: type, self: *handler_mod.AuthHandler(Store), req: protocol.AccountDeleteRequest) protocol.Message {
+pub fn handleAccountDelete(comptime Store: type, self: *handler_mod.AuthHandler(Store), req: protocol.AccountDeleteRequest, slot: u32, slot_gen: u32) handler_mod.HandleResult {
     const caps = handler_mod.AuthHandler(Store).capabilities;
     const auth_precis_scratch = &handler_mod.auth_precis_scratch;
     if (req.username.len == 0) {
-        return protocol.Message{ .account_delete_result = .{
-            .conn_id = req.conn_id,
-            .success = false,
-            .reason = "bad-request",
-        } };
+        return immediateResult(.account_delete, req.conn_id, "bad-request");
     }
 
     if (comptime !caps.remove_user) {
-        return protocol.Message{ .account_delete_result = .{
-            .conn_id = req.conn_id,
-            .success = false,
-            .reason = "not-allowed",
-        } };
+        return immediateResult(.account_delete, req.conn_id, "not-allowed");
     }
 
     // Resolve the account through the one RFC 7622 localpart function.
     const account_username = auth_precis_scratch.localpart(
         req.username,
     ) catch {
-        return protocol.Message{ .account_delete_result = .{
-            .conn_id = req.conn_id,
-            .success = false,
-            .reason = "not-acceptable",
-        } };
+        return immediateResult(.account_delete, req.conn_id, "not-acceptable");
     };
 
-    // Remove from UserStore (ignore UserNotFound, may be external auth)
-    self.cred_cache_mutex.lock();
-    defer self.cred_cache_mutex.unlock();
-    self.store.removeUser(self.allocator, account_username) catch |err| {
-        switch (err) {
-            error.UserNotFound => {},
-            else => {
-                log.err("account delete failed for '{s}': store error", .{account_username});
-                return protocol.Message{ .account_delete_result = .{
-                    .conn_id = req.conn_id,
-                    .success = false,
-                    .reason = "internal-server-error",
-                } };
-            },
-        }
-    };
-
-    // Remove from LockStore (if lock_checker is configured, the LockStore exists)
-    // The lock checker holds a reference to LockStore. We use a dedicated
-    // delete callback for cleanup. For now, locks are cleaned via xmppctl unlock
-    // or naturally don't apply once the account is gone.
-
-    self.cacheInvalidateLocked(account_username);
-    log.info("account deleted (auth): '{s}'", .{account_username});
-    return protocol.Message{ .account_delete_result = .{
-        .conn_id = req.conn_id,
-        .success = true,
-        .reason = "",
-    } };
+    // Lock rows are intentionally left to xmppctl unlock/expiry; the worker
+    // removes only the credential row and invalidates the auth cache.
+    return deferredOrInline(Store, self, .account_delete, account_username, "", req.conn_id, slot, slot_gen);
 }
 
-pub fn handleRegisterRequest(comptime Store: type, self: *handler_mod.AuthHandler(Store), req: protocol.RegisterRequest) protocol.Message {
+pub fn handleRegisterRequest(comptime Store: type, self: *handler_mod.AuthHandler(Store), req: protocol.RegisterRequest, slot: u32, slot_gen: u32) handler_mod.HandleResult {
     const caps = handler_mod.AuthHandler(Store).capabilities;
     const auth_precis_scratch = &handler_mod.auth_precis_scratch;
-    const regResult = protocol.RegisterResult;
 
     // OIDC backends don't support registration
     if (comptime !caps.add_user) {
-        return protocol.Message{ .register_result = regResult{
-            .conn_id = req.conn_id,
-            .success = false,
-            .reason = "not-allowed",
-        } };
+        return immediateResult(.register_user, req.conn_id, "not-allowed");
     }
 
     // Privileged admin requests (xmppctl) bypass registration policy.
@@ -166,32 +258,20 @@ pub fn handleRegisterRequest(comptime Store: type, self: *handler_mod.AuthHandle
 
     // Check if registration is enabled (skip for admin)
     if (!is_admin and !self.reg_config.enabled) {
-        return protocol.Message{ .register_result = regResult{
-            .conn_id = req.conn_id,
-            .success = false,
-            .reason = "not-allowed",
-        } };
+        return immediateResult(.register_user, req.conn_id, "not-allowed");
     }
 
     // Count and rate limit registration attempts (skip for admin).
     // Registration outcomes are not authentication outcomes.
     if (!is_admin) {
         if (self.policy.admitIp(req.client_ip)) |reason| {
-            return protocol.Message{ .register_result = regResult{
-                .conn_id = req.conn_id,
-                .success = false,
-                .reason = reason.text(),
-            } };
+            return immediateResult(.register_user, req.conn_id, reason.text());
         }
     }
 
     // Validate input
     if (req.username.len == 0 or req.password.len == 0) {
-        return protocol.Message{ .register_result = regResult{
-            .conn_id = req.conn_id,
-            .success = false,
-            .reason = "bad-request",
-        } };
+        return immediateResult(.register_user, req.conn_id, "bad-request");
     }
 
     // RFC 7622 Section 3.3: store and compare canonical localparts
@@ -204,64 +284,26 @@ pub fn handleRegisterRequest(comptime Store: type, self: *handler_mod.AuthHandle
         req.username,
     ) catch {
         log.info("registration rejected: '{s}' is not a valid UsernameCaseMapped name", .{req.username});
-        return protocol.Message{ .register_result = regResult{
-            .conn_id = req.conn_id,
-            .success = false,
-            .reason = "not-acceptable",
-        } };
+        return immediateResult(.register_user, req.conn_id, "not-acceptable");
     };
 
     // Validate invitation code if required (skip for admin)
     if (!is_admin and self.reg_config.require_invite) {
         if (req.invite_code.len == 0) {
-            return protocol.Message{ .register_result = regResult{
-                .conn_id = req.conn_id,
-                .success = false,
-                .reason = "not-allowed",
-            } };
+            return immediateResult(.register_user, req.conn_id, "not-allowed");
         }
         if (self.invite_validator) |validator| {
             if (!validator.validate(req.invite_code)) {
                 log.info("registration rejected: invalid invite code for '{s}'", .{req.username});
-                return protocol.Message{ .register_result = regResult{
-                    .conn_id = req.conn_id,
-                    .success = false,
-                    .reason = "not-allowed",
-                } };
+                return immediateResult(.register_user, req.conn_id, "not-allowed");
             }
         } else {
             // No validator configured but invites required: reject
-            return protocol.Message{ .register_result = regResult{
-                .conn_id = req.conn_id,
-                .success = false,
-                .reason = "not-allowed",
-            } };
+            return immediateResult(.register_user, req.conn_id, "not-allowed");
         }
     }
 
-    // Create the user (canonical name: conflicts are canonical-name
-    // conflicts).
-    self.store.addUser(self.allocator, canon_username, req.password) catch |err| {
-        // A bound localpart is taken by the OIDC subject; the
-        // client-visible failure is the same as a taken name.
-        const reason: []const u8 = if (err == error.UserExists or err == error.OidcBound)
-            "conflict"
-        else
-            "internal-server-error";
-        log.info("registration failed for '{s}': {s}", .{ canon_username, reason });
-        return protocol.Message{ .register_result = regResult{
-            .conn_id = req.conn_id,
-            .success = false,
-            .reason = reason,
-        } };
-    };
-
-    log.info("user registered: '{s}'", .{canon_username});
-    return protocol.Message{ .register_result = regResult{
-        .conn_id = req.conn_id,
-        .success = true,
-        .reason = "",
-    } };
+    return deferredOrInline(Store, self, .register_user, canon_username, req.password, req.conn_id, slot, slot_gen);
 }
 
 // ============================================================================
@@ -596,6 +638,78 @@ test "AuthHandler: account delete drops the daemon credential cache entry" {
     } }) orelse return error.NoResponse;
     try std.testing.expect(after == .scram_params);
     try std.testing.expect(!std.mem.eql(u8, &real_salt, after.scram_params.salt));
+}
+
+test "AuthHandler: account mutations defer through the crypto pool" {
+    const allocator = std.testing.allocator;
+
+    var db = try MemoryBackend.open("", .{});
+    defer db.close();
+    var store = TestUserStore.init(&db);
+    var handler = try TestHandler.init(allocator, &store, .{});
+    defer handler.deinit();
+    handler.reg_config = .{ .enabled = true, .require_invite = false };
+
+    var pool = testkit.TestCryptoPool{ .allocator = allocator };
+    try pool.start(1);
+    defer pool.stop();
+    handler.enableCryptoPool(&pool);
+
+    const register_initial = handler.handleMessage(.{ .register_request = .{
+        .conn_id = 700,
+        .username = "alice",
+        .password = "oldpw",
+        .invite_code = "",
+        .client_ip = "ctl",
+    } }, 7, 3);
+    try std.testing.expect(register_initial == .deferred);
+    try testkit.waitForPoolWake(&pool);
+    const register_completion = pool.popCompletion() orelse return error.NoCompletion;
+    var register_reply = handler.takeCryptoReply(register_completion) orelse return error.NoPendingReply;
+    defer register_reply.deinit(allocator);
+    try std.testing.expectEqual(@as(u32, 7), register_reply.slot);
+    try std.testing.expectEqual(@as(u32, 3), register_reply.slot_gen);
+    try std.testing.expect(register_reply.msg == .register_result);
+    try std.testing.expect(register_reply.msg.register_result.success);
+    try std.testing.expect((try store.lookup(allocator, "alice")) != null);
+
+    // Populate the credential cache before the mutation; the worker-side
+    // invalidation must clear it before the deferred success is rendered.
+    const params = handleSync(&handler, .{ .scram_params_request = .{
+        .conn_id = 701,
+        .username = "alice",
+        .client_ip = "10.0.0.70",
+    } }) orelse return error.NoResponse;
+    try std.testing.expect(params == .scram_params);
+    const hash = handler_mod.hashUsername("alice");
+    try std.testing.expect(handler.cacheLookup(hash, std.time.timestamp()) != null);
+
+    const change_initial = handler.handleMessage(.{ .password_change_request = .{
+        .conn_id = 702,
+        .username = "alice",
+        .new_password = "newpw",
+    } }, 8, 4);
+    try std.testing.expect(change_initial == .deferred);
+    try testkit.waitForPoolWake(&pool);
+    const change_completion = pool.popCompletion() orelse return error.NoCompletion;
+    var change_reply = handler.takeCryptoReply(change_completion) orelse return error.NoPendingReply;
+    defer change_reply.deinit(allocator);
+    try std.testing.expect(change_reply.msg == .password_change_result);
+    try std.testing.expect(change_reply.msg.password_change_result.success);
+    try std.testing.expect(handler.cacheLookup(hash, std.time.timestamp()) == null);
+
+    const delete_initial = handler.handleMessage(.{ .account_delete_request = .{
+        .conn_id = 703,
+        .username = "alice",
+    } }, 9, 5);
+    try std.testing.expect(delete_initial == .deferred);
+    try testkit.waitForPoolWake(&pool);
+    const delete_completion = pool.popCompletion() orelse return error.NoCompletion;
+    var delete_reply = handler.takeCryptoReply(delete_completion) orelse return error.NoPendingReply;
+    defer delete_reply.deinit(allocator);
+    try std.testing.expect(delete_reply.msg == .account_delete_result);
+    try std.testing.expect(delete_reply.msg.account_delete_result.success);
+    try std.testing.expect((try store.lookup(allocator, "alice")) == null);
 }
 
 test "AuthHandler: registration rejects PRECIS-invalid names with not-acceptable" {

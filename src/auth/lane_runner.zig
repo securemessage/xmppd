@@ -29,6 +29,19 @@ pub const RX_RESUME_AT: usize = 256 << 10;
 pub const MAX_LANES: usize = 64;
 const COMMAND_CAPACITY: usize = 1024;
 
+/// Worst-case non-stop commands ever waiting in one lane ring. Every
+/// accepted client owns one assign command until adopted and the process cap
+/// is MAX_IPC_CLIENTS even when a lane stalls; every accepted crypto/account
+/// job owns one completion and the pool caps those at MAX_JOBS. Clients and
+/// jobs already consumed still count against these conservative bounds, so
+/// the real occupancy is never higher. The final ring slot remains reserved
+/// for stop.
+const MAX_NONSTOP_COMMANDS_PER_LANE: usize = MAX_IPC_CLIENTS + crypto_pool_mod.MAX_JOBS;
+
+comptime {
+    std.debug.assert(MAX_NONSTOP_COMMANDS_PER_LANE <= COMMAND_CAPACITY - 1);
+}
+
 const LaneCommand = union(enum) {
     assign: posix.fd_t,
     completion: crypto_pool_mod.Completion,
@@ -79,6 +92,11 @@ pub fn LaneRunner(comptime Store: type, comptime Hooks: type) type {
         next_lane: usize = 0,
         active_clients: std.atomic.Value(u32) = std.atomic.Value(u32).init(0),
         stop_requested: std.atomic.Value(bool) = std.atomic.Value(bool).init(false),
+        /// True while lane 0 may have completions held behind a full lane
+        /// ring. Consumers write one pool-pipe byte after creating ring
+        /// space; the byte is only a retry hint because the completion
+        /// itself remains queued in the pool.
+        completion_route_blocked: std.atomic.Value(bool) = std.atomic.Value(bool).init(false),
 
         const Self = @This();
 
@@ -248,6 +266,9 @@ pub fn LaneRunner(comptime Store: type, comptime Hooks: type) type {
             fn handleCommands(self: *Lane) void {
                 self.drainCommandPipe();
                 while (self.ring.pop()) |cmd| {
+                    if (self.runner.completion_route_blocked.load(.acquire)) {
+                        self.runner.notifyCompletionRoute();
+                    }
                     switch (cmd) {
                         .assign => |fd| self.adoptAssigned(fd),
                         .completion => |completion| self.handleCryptoCompletion(completion),
@@ -282,6 +303,15 @@ pub fn LaneRunner(comptime Store: type, comptime Hooks: type) type {
             }
 
             fn handleCryptoCompletion(self: *Lane, completion: crypto_pool_mod.Completion) void {
+                if (self.runner.crypto_pool) |pool| {
+                    defer pool.releaseCompletion();
+                    self.finishCryptoCompletion(completion);
+                } else {
+                    self.finishCryptoCompletion(completion);
+                }
+            }
+
+            fn finishCryptoCompletion(self: *Lane, completion: crypto_pool_mod.Completion) void {
                 var reply = self.runner.handler.takeCryptoReply(completion) orelse return;
                 defer reply.deinit(self.runner.handler.allocator);
                 const slot: usize = reply.slot;
@@ -547,19 +577,38 @@ pub fn LaneRunner(comptime Store: type, comptime Hooks: type) type {
             }
         }
 
+        fn notifyCompletionRoute(self: *Self) void {
+            const pool = self.crypto_pool orelse return;
+            _ = posix.write(pool.pipe_wr, "\x00") catch {};
+        }
+
+        /// Route published completions without releasing their job
+        /// reservations. A full destination ring leaves the completion at
+        /// the pool head, so admissions backpressure at MAX_JOBS instead of
+        /// building unbounded routed-but-unconsumed work. Lane consumers
+        /// notify this pipe after creating ring space while the blocked flag
+        /// is set.
         fn routeCryptoCompletions(self: *Self) void {
             const pool = self.crypto_pool orelse return;
             pool.drainPipe();
-            while (pool.popCompletion()) |completion| {
+            self.completion_route_blocked.store(true, .release);
+            var blocked = false;
+            while (pool.peekCompletion()) |completion| {
                 const lane_id = @as(usize, completion.lane);
                 if (lane_id >= self.active_lane_count) {
-                    Hooks.log.err("crypto completion {d} names inactive auth lane {d}; dropping it", .{ completion.id, completion.lane });
-                    continue;
+                    // Producers stamp the lane they are running on and the
+                    // active set never shrinks during a run, so this cannot
+                    // be a live completion path.
+                    std.debug.panic("crypto completion {d} names inactive auth lane {d}", .{ completion.id, completion.lane });
                 }
                 if (!self.lanes[lane_id].pushCommand(.{ .completion = completion }, false)) {
-                    Hooks.log.err("auth lane {d} completion ring full; dropping crypto completion {d}", .{ lane_id, completion.id });
+                    blocked = true;
+                    break;
                 }
+                const popped = pool.popCompletionKeepReservation().?;
+                std.debug.assert(popped.id == completion.id);
             }
+            if (!blocked) self.completion_route_blocked.store(false, .release);
         }
     };
 }
@@ -609,6 +658,28 @@ const LaneTestHooks = struct {
 
 const LaneTestHandler = handler_mod.AuthHandler(LaneTestStore);
 const LaneTestRunner = LaneRunner(LaneTestStore, LaneTestHooks);
+
+const BlockingLaneStore = struct {
+    creds: sasl.StoredCredentials,
+    entered_blocked: std.atomic.Value(u32) = std.atomic.Value(u32).init(0),
+    release_blocked: std.atomic.Value(bool) = std.atomic.Value(bool).init(false),
+
+    pub const capabilities = .{ .lookup = true };
+
+    pub fn lookup(self: *BlockingLaneStore, allocator: std.mem.Allocator, username: []const u8) !?sasl.StoredCredentials {
+        _ = allocator;
+        if (std.mem.eql(u8, username, "blocked")) {
+            _ = self.entered_blocked.fetchAdd(1, .acq_rel);
+            while (!self.release_blocked.load(.acquire)) {
+                std.Thread.sleep(1 * std.time.ns_per_ms);
+            }
+        }
+        return self.creds;
+    }
+};
+
+const BlockingLaneHandler = handler_mod.AuthHandler(BlockingLaneStore);
+const BlockingLaneRunner = LaneRunner(BlockingLaneStore, LaneTestHooks);
 
 fn connectUnix(path: []const u8) !posix.fd_t {
     const fd = try posix.socket(posix.AF.UNIX, posix.SOCK.STREAM | posix.SOCK.NONBLOCK, 0);
@@ -743,4 +814,121 @@ test "LaneRunner: one lane serves deferred PLAIN auth" {
 
 test "LaneRunner: two lanes route deferred PLAIN completions to their owners" {
     try exercisePlainLanes(std.testing.allocator, 2, "two-lane.sock");
+}
+
+test "LaneRunner: an unrelated lane progresses while a store lookup is held" {
+    const allocator = std.testing.allocator;
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const base = try tmp.dir.realpathAlloc(allocator, ".");
+    defer allocator.free(base);
+    const socket_path = try std.fs.path.join(allocator, &.{ base, "blocking-store.sock" });
+    defer allocator.free(socket_path);
+
+    const creds = try sasl.StoredCredentials.derive("secret123", @splat(11), 4096);
+    var store = BlockingLaneStore{ .creds = creds };
+    defer store.release_blocked.store(true, .release);
+    var handler = try BlockingLaneHandler.init(allocator, &store, .{});
+    defer handler.deinit();
+
+    var hooks = LaneTestHooks{};
+    var runner: BlockingLaneRunner = undefined;
+    try runner.init(allocator, &hooks, &handler, socket_path, &.{.scram_sha_256}, null, 2);
+    defer runner.deinit();
+
+    const runner_thread = try std.Thread.spawn(.{}, BlockingLaneRunner.run, .{&runner});
+    var joined = false;
+    defer if (!joined) {
+        store.release_blocked.store(true, .release);
+        runner.requestStop();
+        runner_thread.join();
+    };
+
+    const first_fd = try connectUnix(socket_path);
+    defer posix.close(first_fd);
+    var frame_buf: [1024]u8 = undefined;
+    _ = try readFrameTimeout(first_fd, &frame_buf);
+
+    var written = try protocol.encode(.{ .scram_params_request = .{
+        .conn_id = 1,
+        .username = "blocked",
+        .client_ip = "127.0.0.1",
+    } }, &frame_buf);
+    try writeAllTimeout(first_fd, frame_buf[0..written]);
+
+    const entered_deadline = std.time.milliTimestamp() + 3000;
+    while (store.entered_blocked.load(.acquire) == 0 and std.time.milliTimestamp() < entered_deadline) {
+        std.Thread.sleep(1 * std.time.ns_per_ms);
+    }
+    try std.testing.expect(store.entered_blocked.load(.acquire) > 0);
+
+    const second_fd = try connectUnix(socket_path);
+    defer posix.close(second_fd);
+    _ = try readFrameTimeout(second_fd, &frame_buf);
+    written = try protocol.encode(.{ .scram_params_request = .{
+        .conn_id = 2,
+        .username = "alice",
+        .client_ip = "127.0.0.1",
+    } }, &frame_buf);
+    try writeAllTimeout(second_fd, frame_buf[0..written]);
+
+    // The first lookup is still parked inside the store. On the defective
+    // cache-lock shape this read times out behind that lane; with the lock
+    // narrowed to in-memory cache work, lane 1 answers immediately.
+    const second_payload = try readFrameTimeout(second_fd, &frame_buf);
+    const second_reply = try protocol.decode(second_payload);
+    try std.testing.expect(second_reply == .scram_params);
+    try std.testing.expectEqual(@as(u32, 2), second_reply.scram_params.conn_id);
+
+    store.release_blocked.store(true, .release);
+    const first_payload = try readFrameTimeout(first_fd, &frame_buf);
+    const first_reply = try protocol.decode(first_payload);
+    try std.testing.expect(first_reply == .scram_params);
+    try std.testing.expectEqual(@as(u32, 1), first_reply.scram_params.conn_id);
+
+    runner.requestStop();
+    runner_thread.join();
+    joined = true;
+}
+
+test "LaneRunner command ring: worst-case occupancy cannot strand a completion" {
+    var ring: CommandRing = .{};
+
+    for (0..MAX_IPC_CLIENTS) |_| {
+        try std.testing.expect(ring.push(.{ .assign = 0 }, false));
+    }
+
+    var completion = crypto_pool_mod.Completion{
+        .id = 1,
+        .kind = .password_verify,
+        .lane = 0,
+        .ok = true,
+        .account_result = .success,
+        .latency_us = 0,
+    };
+    for (0..crypto_pool_mod.MAX_JOBS - 1) |i| {
+        completion.id = @intCast(i + 1);
+        try std.testing.expect(ring.push(.{ .completion = completion }, false));
+    }
+
+    // The final outstanding completion and the reserved shutdown command
+    // still fit after every admissible assignment and earlier completion is
+    // already waiting in the ring.
+    completion.id = crypto_pool_mod.MAX_JOBS;
+    try std.testing.expect(ring.push(.{ .completion = completion }, false));
+    try std.testing.expect(ring.push(.stop, true));
+
+    var assigns: usize = 0;
+    var completions: usize = 0;
+    var stops: usize = 0;
+    while (ring.pop()) |cmd| {
+        switch (cmd) {
+            .assign => assigns += 1,
+            .completion => completions += 1,
+            .stop => stops += 1,
+        }
+    }
+    try std.testing.expectEqual(MAX_IPC_CLIENTS, assigns);
+    try std.testing.expectEqual(crypto_pool_mod.MAX_JOBS, completions);
+    try std.testing.expectEqual(@as(usize, 1), stops);
 }
