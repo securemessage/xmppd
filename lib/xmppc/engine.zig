@@ -120,8 +120,8 @@ pub const Engine = struct {
         session: Session,
         generation: u32,
         live: bool,
-        /// Generation-tagged control flags. The generation rides in the
-        /// upper bits so a stale stop cannot claim the reused slot's stop.
+        /// Coalescing marker for the newest committed stop generation. It is
+        /// never the command target: every queued stop carries its own handle.
         control_state: std.atomic.Value(u64) = .init(0),
     };
 
@@ -910,67 +910,84 @@ pub const Engine = struct {
         return a != b and (a -% b) < 0x8000_0000;
     }
 
-    const StopMark = enum { marked, duplicate, stale };
-
-    /// Claim the slot's single stop node, or coalesce into it. While the
-    /// node is pending its state tracks the newest requested generation, so
-    /// a stale stop cannot overwrite a newer teardown and repeated stops do
-    /// not allocate more mailbox storage.
-    fn markStopPending(self: *Engine, h: Handle) StopMark {
-        const slot = self.slotAt(h.index) orelse return .stale;
-        const desired = controlStateBase(h.generation) | CMD_CONTROL_STOP_POSTED;
-        var cur = slot.control_state.load(.acquire);
-        while (true) {
-            const was_pending = cur & CMD_CONTROL_STOP_POSTED != 0;
-            if (was_pending) {
-                const cur_generation: u32 = @intCast(cur >> 32);
-                if (!generationNewer(h.generation, cur_generation)) return .duplicate;
-            }
-            if (slot.control_state.cmpxchgWeak(cur, desired, .acq_rel, .acquire)) |next| {
-                cur = next;
-                continue;
-            }
-            return if (was_pending) .duplicate else .marked;
-        }
+    fn handleGenerationCurrent(self: *Engine, h: Handle) bool {
+        self.slots_lock.lock();
+        defer self.slots_lock.unlock();
+        const slot = self.slotAt(h.index) orelse return false;
+        return slot.generation == h.generation;
     }
 
+    const StopPublish = enum { published, duplicate, stale };
+
+    /// Publish a fully allocated stop node unless an identical one is already
+    /// committed. The control state is only a coalescing marker for the
+    /// newest generation: queued nodes always keep their own handle, so a
+    /// reused slot never retargets an older FIFO position.
+    fn publishStopNode(self: *Engine, node: *QueuedCmd) StopPublish {
+        self.cmd_lock.lock();
+        const slot = self.slotAt(node.handle.index).?;
+        const desired = controlStateBase(node.handle.generation) | CMD_CONTROL_STOP_POSTED;
+        const cur = slot.control_state.load(.monotonic);
+        if (cur & CMD_CONTROL_STOP_POSTED != 0) {
+            const cur_generation: u32 = @intCast(cur >> 32);
+            if (cur_generation == node.handle.generation) {
+                self.cmd_lock.unlock();
+                return .duplicate;
+            }
+            if (generationNewer(cur_generation, node.handle.generation)) {
+                self.cmd_lock.unlock();
+                return .stale;
+            }
+        }
+        slot.control_state.store(desired, .release);
+        self.appendCmdNodeLocked(node);
+        self.cmd_lock.unlock();
+
+        _ = self.stats.cmds_posted.fetchAdd(1, .monotonic);
+        self.requestWake();
+        return .published;
+    }
+
+    /// Clear the coalescing marker only when it still belongs to the stop
+    /// that just ran. A newer generation may have committed its own node
+    /// while the older one waited in the drain batch.
     fn clearStopPending(self: *Engine, h: Handle) void {
         const slot = self.slotAt(h.index) orelse return;
-        slot.control_state.store(0, .release);
-    }
-
-    /// Consume the newest generation represented by a drained stop node.
-    /// A stop posted after this swap owns a new node; one posted before it
-    /// is represented by the node currently being processed.
-    fn takeStopPending(self: *Engine, index: u32) ?Handle {
-        const slot = self.slotAt(index) orelse return null;
-        const cur = slot.control_state.swap(0, .acq_rel);
-        if (cur & CMD_CONTROL_STOP_POSTED == 0) return null;
-        return .{ .index = index, .generation = @intCast(cur >> 32) };
+        const expected = controlStateBase(h.generation) | CMD_CONTROL_STOP_POSTED;
+        self.cmd_lock.lock();
+        if (slot.control_state.load(.monotonic) == expected)
+            slot.control_state.store(0, .release);
+        self.cmd_lock.unlock();
     }
 
     /// Stop a session. Safe from ANY thread: the stop is posted to the
-    /// command mailbox and executed on the engine thread. Each slot has at
-    /// most one outstanding stop node; repeats coalesce into it instead of
-    /// consuming unbounded mailbox storage.
+    /// command mailbox and executed on the engine thread. Reason and node
+    /// allocation complete before the coalescing marker is claimed, so a
+    /// failed producer cannot discard a stop another caller already coalesced.
     pub fn stopSession(self: *Engine, h: Handle, reason: []const u8) void {
-        switch (self.markStopPending(h)) {
-            .marked => {},
-            .duplicate => return,
-            .stale => {
-                self.noteStopDropped();
-                return;
-            },
-        }
-        const copy = self.allocator.dupe(u8, reason) catch {
-            self.clearStopPending(h);
+        if (!self.handleGenerationCurrent(h)) {
+            self.noteStopDropped();
             return;
-        };
-        self.postCommand(h, .{ .stop = copy }) catch {
-            self.clearStopPending(h);
+        }
+        const copy = self.allocator.dupe(u8, reason) catch return;
+        const node = self.acquireCmdNode(.control) catch {
             self.allocator.free(copy);
             log.err("unable to post stop command for a session", .{});
+            return;
         };
+        node.* = .{ .pool = .control, .handle = h, .cmd = .{ .stop = copy } };
+        switch (self.publishStopNode(node)) {
+            .published => {},
+            .duplicate => {
+                self.allocator.free(copy);
+                self.recycleCmdNode(node);
+            },
+            .stale => {
+                self.allocator.free(copy);
+                self.recycleCmdNode(node);
+                self.noteStopDropped();
+            },
+        }
     }
 
     // ---- consumer timers ------------------------------------------------
@@ -1156,8 +1173,7 @@ pub const Engine = struct {
         self.cmd_lock.unlock();
     }
 
-    fn enqueueCmdNode(self: *Engine, node: *QueuedCmd) void {
-        self.cmd_lock.lock();
+    fn appendCmdNodeLocked(self: *Engine, node: *QueuedCmd) void {
         if (self.cmd_tail) |tail| {
             tail.next = node;
         } else {
@@ -1165,6 +1181,11 @@ pub const Engine = struct {
         }
         self.cmd_tail = node;
         self.cmd_len += 1;
+    }
+
+    fn enqueueCmdNode(self: *Engine, node: *QueuedCmd) void {
+        self.cmd_lock.lock();
+        self.appendCmdNodeLocked(node);
         self.cmd_lock.unlock();
 
         _ = self.stats.cmds_posted.fetchAdd(1, .monotonic);
@@ -1212,11 +1233,11 @@ pub const Engine = struct {
                     self.releaseDataCommand();
                 },
                 .stop => |reason| {
-                    const effective = self.takeStopPending(queued.handle.index) orelse queued.handle;
-                    if (self.sessionAt(effective)) |s|
+                    if (self.sessionAt(queued.handle)) |s|
                         s.fail(reason)
                     else
                         self.noteStopDropped();
+                    self.clearStopPending(queued.handle);
                     self.allocator.free(reason);
                 },
             }
@@ -1708,6 +1729,7 @@ const BlockingAlloc = struct {
     target: std.atomic.Value(usize) = .init(0),
     target_hit: std.atomic.Value(bool) = .init(false),
     release: std.atomic.Value(bool) = .init(false),
+    fail_target: bool = false,
 
     fn allocator(self: *BlockingAlloc) std.mem.Allocator {
         return .{ .ptr = self, .vtable = &.{
@@ -1726,6 +1748,11 @@ const BlockingAlloc = struct {
         self.enabled.store(true, .monotonic);
     }
 
+    fn armFailure(self: *BlockingAlloc, target: usize) void {
+        self.fail_target = true;
+        self.arm(target);
+    }
+
     fn waitTarget(self: *BlockingAlloc) bool {
         const deadline = std.time.milliTimestamp() + 2000;
         while (std.time.milliTimestamp() < deadline) {
@@ -1742,6 +1769,7 @@ const BlockingAlloc = struct {
             if (n == self.target.load(.monotonic)) {
                 self.target_hit.store(true, .monotonic);
                 while (!self.release.load(.monotonic)) std.atomic.spinLoopHint();
+                if (self.fail_target) return null;
             }
         }
         return self.inner.rawAlloc(len, align_, ret_addr);
@@ -1881,25 +1909,130 @@ test "engine: repeated stops coalesce and control survives a full data queue" {
     try std.testing.expectEqual(@as(usize, 0), engine.cmd_len);
 }
 
-test "engine: a pending stop follows the newest slot generation" {
+const CloseProbe = struct {
+    const Record = struct {
+        index: u32,
+        generation: u32,
+        reason_len: usize,
+        reason: [128]u8,
+        resolver_armed: bool,
+    };
+
+    records: [4]Record = undefined,
+    count: usize = 0,
+
+    fn reset(self: *CloseProbe) void {
+        self.count = 0;
+    }
+
+    fn onEvent(ctx: ?*anyopaque, engine: *Engine, handle: Handle, ev: Event) void {
+        const self: *CloseProbe = @ptrCast(@alignCast(ctx.?));
+        const reason = switch (ev) {
+            .closed => |r| r,
+            else => return,
+        };
+        if (self.count >= self.records.len) return;
+        const rec = &self.records[self.count];
+        rec.index = handle.index;
+        rec.generation = handle.generation;
+        const n = @min(reason.len, rec.reason.len);
+        @memcpy(rec.reason[0..n], reason[0..n]);
+        rec.reason_len = n;
+        rec.resolver_armed = engine.resolver_watch_armed;
+        self.count += 1;
+    }
+};
+
+test "engine: slot reuse preserves stop order and close reason" {
     const alloc = std.testing.allocator;
     var engine = try Engine.init(alloc);
     defer engine.deinit();
+    engine.resolver.?.setServer(try std.net.Address.parseIp("127.0.0.1", 9));
 
-    const h = try engine.allocSlot();
-    const reused = Handle{ .index = h.index, .generation = h.generation +% 1 };
-    engine.stopSession(h, "old");
-    engine.stopSession(reused, "new");
-    engine.stopSession(h, "stale");
+    var probe = CloseProbe{};
+    engine.setEventHandler(CloseProbe.onEvent, &probe);
+    const config: SessionConfig = .{
+        .domain = "probe.test",
+        .user = "u",
+        .password = "p",
+        .host = "slot-reuse.test",
+        .port = 5222,
+    };
 
-    try std.testing.expectEqual(@as(usize, 1), engine.cmd_len);
-    const slot = engine.slotAt(h.index).?;
-    const state = slot.control_state.load(.acquire);
-    try std.testing.expect(state & Engine.CMD_CONTROL_STOP_POSTED != 0);
-    try std.testing.expectEqual(@as(u64, reused.generation), state >> 32);
+    const old_h = try engine.prepareSession(config);
+    engine.stopSession(old_h, "old-stop");
+    engine.sessionAt(old_h).?.fail("old-close");
+    engine.reapDead();
+    probe.reset();
+
+    const new_h = try engine.prepareSession(config);
+    try std.testing.expectEqual(old_h.index, new_h.index);
+    try std.testing.expectEqual(old_h.generation +% 1, new_h.generation);
+
+    try engine.postCommand(new_h, .start);
+    try engine.postStanza(new_h, "<presence/>");
+    engine.stopSession(new_h, "new-stop");
+
+    try std.testing.expectEqual(@as(usize, 4), engine.cmd_len);
+    const q0 = engine.cmd_head.?;
+    const q1 = q0.next.?;
+    const q2 = q1.next.?;
+    const q3 = q2.next.?;
+    try std.testing.expectEqual(old_h, q0.handle);
+    try std.testing.expect(q0.cmd == .stop);
+    try std.testing.expectEqual(new_h, q1.handle);
+    try std.testing.expect(q1.cmd == .start);
+    try std.testing.expectEqual(new_h, q2.handle);
+    try std.testing.expect(q2.cmd == .stanza);
+    try std.testing.expectEqual(new_h, q3.handle);
+    switch (q3.cmd) {
+        .stop => |reason| try std.testing.expectEqualStrings("new-stop", reason),
+        else => return error.TestUnexpectedResult,
+    }
 
     engine.drainCommands();
-    try std.testing.expectEqual(@as(u64, 0), slot.control_state.load(.acquire));
+    try std.testing.expectEqual(@as(usize, 1), probe.count);
+    const close = probe.records[0];
+    try std.testing.expectEqual(new_h.index, close.index);
+    try std.testing.expectEqual(new_h.generation, close.generation);
+    try std.testing.expectEqualStrings("new-stop", close.reason[0..close.reason_len]);
+    try std.testing.expect(close.resolver_armed);
+    try std.testing.expectEqual(@as(u64, 0), engine.slotAt(new_h.index).?.control_state.load(.acquire));
+    engine.reapDead();
+}
+
+fn stopSessionThread(engine: *Engine, h: Handle, reason: []const u8) void {
+    engine.stopSession(h, reason);
+}
+
+test "engine: failed stop allocation cannot discard a coalesced stop" {
+    var blocking = BlockingAlloc{ .inner = std.testing.allocator };
+    var engine = try Engine.init(std.testing.allocator);
+    defer engine.deinit();
+
+    const h = try engine.allocSlot();
+    const warm = try engine.acquireCmdNode(.control);
+    engine.recycleCmdNode(warm);
+    engine.allocator = blocking.allocator();
+
+    blocking.armFailure(1);
+    const thread = try std.Thread.spawn(.{}, stopSessionThread, .{ &engine, h, "first" });
+    const hit = blocking.waitTarget();
+    engine.stopSession(h, "second");
+    blocking.release.store(true, .monotonic);
+    thread.join();
+    blocking.enabled.store(false, .monotonic);
+
+    try std.testing.expect(hit);
+    try std.testing.expectEqual(@as(usize, 1), engine.cmd_len);
+    const queued = engine.cmd_head.?;
+    try std.testing.expectEqual(h, queued.handle);
+    switch (queued.cmd) {
+        .stop => |reason| try std.testing.expectEqualStrings("second", reason),
+        else => return error.TestUnexpectedResult,
+    }
+    engine.drainCommands();
+    try std.testing.expectEqual(@as(usize, 0), engine.cmd_len);
 }
 
 const StanzaPressureResult = struct {
