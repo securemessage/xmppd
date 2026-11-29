@@ -579,7 +579,10 @@ pub fn LaneRunner(comptime Store: type, comptime Hooks: type) type {
 
         fn notifyCompletionRoute(self: *Self) void {
             const pool = self.crypto_pool orelse return;
-            _ = posix.write(pool.pipe_wr, "\x00") catch {};
+            _ = posix.write(pool.pipe_wr, "\x00") catch |err| switch (err) {
+                error.WouldBlock => {},
+                else => Hooks.log.err("completion route retry wake write failed: {s}", .{@errorName(err)}),
+            };
         }
 
         /// Route published completions without releasing their job
