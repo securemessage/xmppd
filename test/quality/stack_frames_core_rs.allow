@@ -24,8 +24,17 @@
 #     registry.RoomRegistry.createRoom measure under the 16 KiB threshold
 #     so their rows are removed (any return is flagged as new); every
 #     remaining row is re-pinned at the -Dcpu=baseline measurement.
-main.main	1296856
+#   C11 merge e048e8f: worker-owned SM expiry wheel buckets (512 pointers)
+#     and the drain executor ring (256 pointers) live in Server state,
+#     growing Server by 6352. main.main reserves two inline Server instances
+#     (single-worker and main-worker paths), so it grows by 12704 from the
+#     pre-C11 150f5ab measurement of 1288056 to 1300760. dispatchEvents and
+#     Server.run grow by 16 each. The pre-C11 build already measured
+#     dispatchEvents at 39576 while the quality lane was not running, so
+#     most of that row's excess over the stale cap predates C11. Caps move
+#     to the measured -Dcpu=baseline values; further growth is still flagged.
+main.main	1300760
 muc.fanout.longestEncodedRealJid	210536
 muc.handler.handleMucDiscoItems	175928
-worker.worker.Server.dispatchEvents	34632
-worker.worker.Server.run	70632
+worker.worker.Server.dispatchEvents	39592
+worker.worker.Server.run	70648
