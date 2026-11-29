@@ -1265,6 +1265,9 @@ pub const IdpPool = struct {
     /// worker blocks in kevent, so the check-to-wait race is deterministic.
     test_before_wait: if (builtin.is_test) ?*const fn (?*anyopaque) void else void = if (builtin.is_test) null else {},
     test_before_wait_ctx: if (builtin.is_test) ?*anyopaque else void = if (builtin.is_test) null else {},
+    /// Test-only fault injection for synchronous dispatch setup in start().
+    test_worker_setup_failure: if (builtin.is_test) ?TestWorkerSetupFailure else void = if (builtin.is_test) null else {},
+    test_worker_setup_fail_at: if (builtin.is_test) usize else void = if (builtin.is_test) 0 else {},
 
     /// FIFO completion ring (workers produce, loop consumes; completion_mutex).
     completions: []IdpJob = &.{},
@@ -1298,9 +1301,15 @@ pub const IdpPool = struct {
 
     threads_buf: [max_threads]std.Thread = undefined,
     thread_count: usize = 0,
+    /// Per-worker dispatch kqueues, created and registered synchronously by
+    /// start before spawning so setup failure is a start error. Workers only
+    /// borrow these fds; start/stop close them after the threads are joined.
+    worker_kq: [max_threads]posix.fd_t = [_]posix.fd_t{-1} ** max_threads,
     started: bool = false,
 
     pub const max_threads = 32;
+
+    const TestWorkerSetupFailure = enum { create, register };
 
     pub const Options = struct {
         threads: u8,
@@ -1309,11 +1318,13 @@ pub const IdpPool = struct {
         timeout_ms: u32,
     };
 
-    /// Everything start() can fail with: the two pipes, the ring
-    /// allocations and the worker spawns.
-    pub const StartError = posix.PipeError || std.Thread.SpawnError || error{OutOfMemory};
+    /// Everything start() can fail with: the pipes, ring allocations,
+    /// per-worker kqueue setup and registration, and worker spawns.
+    pub const StartError = posix.PipeError || posix.KQueueError || posix.KEventError || std.Thread.SpawnError || error{ OutOfMemory, InvalidThreadCount };
 
-    /// Spawn the workers and open the wake and cancel pipes.
+    /// Open the pipes, register every worker's dispatch kqueue, then spawn
+    /// the workers. Setup is synchronous: a pool is only marked started
+    /// after every spawned worker already has a registered kqueue.
     pub fn start(
         self: *IdpPool,
         allocator: Allocator,
@@ -1335,23 +1346,38 @@ pub const IdpPool = struct {
         self.job_wake_wr = job_wake[1];
 
         const wake = try posix.pipe2(.{ .NONBLOCK = true, .CLOEXEC = true });
-        errdefer posix.close(wake[0]);
-        errdefer posix.close(wake[1]);
+        errdefer {
+            if (self.wake_rd >= 0) posix.close(self.wake_rd);
+            if (self.wake_wr >= 0) posix.close(self.wake_wr);
+            self.wake_rd = -1;
+            self.wake_wr = -1;
+        }
         self.wake_rd = wake[0];
         self.wake_wr = wake[1];
 
         const cancel = try posix.pipe2(.{ .CLOEXEC = true });
-        errdefer posix.close(cancel[0]);
-        errdefer posix.close(cancel[1]);
+        errdefer {
+            if (self.cancel_rd >= 0) posix.close(self.cancel_rd);
+            if (self.cancel_wr >= 0) posix.close(self.cancel_wr);
+            self.cancel_rd = -1;
+            self.cancel_wr = -1;
+        }
         self.cancel_rd = cancel[0];
         self.cancel_wr = cancel[1];
 
         self.jobs = try allocator.alloc(IdpJob, options.max_outstanding);
-        errdefer allocator.free(self.jobs);
+        errdefer {
+            allocator.free(self.jobs);
+            self.jobs = &.{};
+        }
         self.completions = try allocator.alloc(IdpJob, options.max_outstanding);
-        errdefer allocator.free(self.completions);
+        errdefer {
+            allocator.free(self.completions);
+            self.completions = &.{};
+        }
 
         const n = @min(options.threads, max_threads);
+        if (n == 0) return error.InvalidThreadCount;
         errdefer {
             // Undo spawned threads on a partial-start failure. Closing the
             // job pipe write end is the shutdown broadcast they wait on.
@@ -1364,9 +1390,14 @@ pub const IdpPool = struct {
             }
             for (self.threads_buf[0..self.thread_count]) |t| t.join();
             self.thread_count = 0;
+            self.closeWorkerKqueues();
         }
         for (0..n) |i| {
-            self.threads_buf[i] = std.Thread.spawn(.{}, workerMain, .{self}) catch |err| {
+            const kq = try self.createWorkerKqueue(i);
+            self.worker_kq[i] = kq;
+            self.threads_buf[i] = std.Thread.spawn(.{}, workerMain, .{ self, kq }) catch |err| {
+                posix.close(kq);
+                self.worker_kq[i] = -1;
                 // Pool with zero threads is useless; errdefer closes everything.
                 if (i == 0) return err;
                 break;
@@ -1511,6 +1542,7 @@ pub const IdpPool = struct {
         }
         for (self.threads_buf[0..self.thread_count]) |t| t.join();
         self.thread_count = 0;
+        self.closeWorkerKqueues();
 
         for (0..self.jobs_count) |i| {
             releaseJob(&self.jobs[(self.jobs_head + i) % self.jobs.len]);
@@ -1537,6 +1569,64 @@ pub const IdpPool = struct {
         self.wake_wr = -1;
         self.job_wake_rd = -1;
         self.cancel_rd = -1;
+    }
+
+    fn closeWorkerKqueues(self: *IdpPool) void {
+        for (&self.worker_kq) |*kq| {
+            if (kq.* >= 0) posix.close(kq.*);
+            kq.* = -1;
+        }
+    }
+
+    /// Create one worker kqueue and register the job pipe before the worker
+    /// exists. FreeBSD can report a per-change registration failure as an
+    /// EV_ERROR event instead of failing kevent itself; both forms are start
+    /// errors, never a silently unusable worker.
+    fn createWorkerKqueue(self: *IdpPool, worker_index: usize) (posix.KQueueError || posix.KEventError)!posix.fd_t {
+        if (builtin.is_test) {
+            if (self.test_worker_setup_failure) |failure| {
+                if (worker_index == self.test_worker_setup_fail_at and failure == .create) {
+                    return error.ProcessFdQuotaExceeded;
+                }
+            }
+        }
+
+        const kq = try posix.kqueue();
+        errdefer posix.close(kq);
+
+        var register_fd = self.job_wake_rd;
+        if (builtin.is_test) {
+            if (self.test_worker_setup_failure) |failure| {
+                if (worker_index == self.test_worker_setup_fail_at and failure == .register) {
+                    // An invalid fd number makes the kernel return the change
+                    // as EV_ERROR, exercising the receipt check itself.
+                    register_fd = 999999;
+                }
+            }
+        }
+        try registerJobWake(kq, register_fd);
+        return kq;
+    }
+
+    fn registerJobWake(kq: posix.fd_t, job_wake_rd: posix.fd_t) posix.KEventError!void {
+        const changes = [1]posix.Kevent{.{
+            .ident = @intCast(job_wake_rd),
+            .filter = std.c.EVFILT.READ,
+            .flags = std.c.EV.ADD | std.c.EV.ENABLE,
+            .fflags = 0,
+            .data = 0,
+            .udata = 0,
+        }};
+        const zero: posix.timespec = .{ .sec = 0, .nsec = 0 };
+        var events: [1]posix.Kevent = undefined;
+        const n = try posix.kevent(kq, &changes, &events, &zero);
+        for (events[0..n]) |ev| {
+            const matches_change = ev.ident == changes[0].ident and ev.filter == changes[0].filter;
+            if ((ev.flags & std.c.EV.ERROR) != 0 and matches_change) {
+                log.warn("IdP job wake registration failed: kqueue errno {d}", .{ev.data});
+                return error.SystemResources;
+            }
+        }
     }
 
     /// Publish a completion then write one wake byte. The push cannot fail
@@ -1630,31 +1720,11 @@ pub const IdpPool = struct {
         }
     }
 
-    fn workerMain(self: *IdpPool) void {
+    fn workerMain(self: *IdpPool, kq: posix.fd_t) void {
         // The keep-alive pool is threadlocal to this worker; release its
-        // parked fds so they do not outlive the thread.
+        // parked fds so they do not outlive the thread. The kqueue itself is
+        // owned by the pool and closed after this thread is joined.
         defer http.drainIdlePool();
-
-        const kq = posix.kqueue() catch |err| {
-            log.err("IdP worker kqueue creation failed: {s}", .{@errorName(err)});
-            return;
-        };
-        defer posix.close(kq);
-
-        const changes = [1]posix.Kevent{.{
-            .ident = @intCast(self.job_wake_rd),
-            .filter = std.c.EVFILT.READ,
-            .flags = std.c.EV.ADD | std.c.EV.ENABLE,
-            .fflags = 0,
-            .data = 0,
-            .udata = 0,
-        }};
-        const zero: posix.timespec = .{ .sec = 0, .nsec = 0 };
-        var events: [1]posix.Kevent = undefined;
-        _ = posix.kevent(kq, &changes, &events, &zero) catch |err| {
-            log.err("IdP job wake registration failed: {s}", .{@errorName(err)});
-            return;
-        };
 
         while (self.nextJob(kq)) |entry| {
             var owned_job = entry.job;
@@ -2870,6 +2940,57 @@ fn enqueueDuringCheckToWait(ctx: ?*anyopaque) void {
     pool.test_before_wait = null;
     const cred = Credential{ .password = .{ .username = "alice", .password = "pw" } };
     _ = pool.put(cred) catch @panic("test job queue failed");
+}
+
+fn expectFailedSetupStart(
+    store: *OidcStore,
+    failure: IdpPool.TestWorkerSetupFailure,
+    expected: IdpPool.StartError,
+) !void {
+    const allocator = std.testing.allocator;
+    var pool = IdpPool{ .allocator = undefined, .store = undefined, .options = undefined };
+    pool.test_worker_setup_failure = failure;
+    // Worker zero starts normally. Failing worker one's setup proves the
+    // partial-start cleanup wakes and joins the live worker before returning.
+    pool.test_worker_setup_fail_at = 1;
+
+    const t0 = http.monotonicNs();
+    try std.testing.expectError(expected, pool.start(allocator, store, .{
+        .threads = 2,
+        .max_outstanding = 2,
+        .connect_timeout_ms = 1000,
+        .timeout_ms = 3000,
+    }));
+    const elapsed_ms = (http.monotonicNs() - t0) / std.time.ns_per_ms;
+    try std.testing.expect(elapsed_ms < 1000);
+
+    try std.testing.expect(!pool.started);
+    try std.testing.expectEqual(@as(usize, 0), pool.thread_count);
+    try std.testing.expectEqual(@as(usize, 0), pool.jobs.len);
+    try std.testing.expectEqual(@as(usize, 0), pool.completions.len);
+    try std.testing.expectEqual(@as(posix.fd_t, -1), pool.job_wake_rd);
+    try std.testing.expectEqual(@as(posix.fd_t, -1), pool.job_wake_wr);
+    try std.testing.expectEqual(@as(posix.fd_t, -1), pool.wake_rd);
+    try std.testing.expectEqual(@as(posix.fd_t, -1), pool.wake_wr);
+    try std.testing.expectEqual(@as(posix.fd_t, -1), pool.cancel_rd);
+    try std.testing.expectEqual(@as(posix.fd_t, -1), pool.cancel_wr);
+    for (pool.worker_kq) |kq| {
+        try std.testing.expectEqual(@as(posix.fd_t, -1), kq);
+    }
+
+    const stop_t0 = http.monotonicNs();
+    pool.stop();
+    const stop_elapsed_ms = (http.monotonicNs() - stop_t0) / std.time.ns_per_ms;
+    try std.testing.expect(stop_elapsed_ms < 1000);
+}
+
+test "IdpPool: dispatch setup failure fails start and cleanup is bounded" {
+    const allocator = std.testing.allocator;
+    var store = testStore(allocator, .{});
+    defer store.deinit();
+
+    try expectFailedSetupStart(&store, .create, error.ProcessFdQuotaExceeded);
+    try expectFailedSetupStart(&store, .register, error.SystemResources);
 }
 
 test "IdpPool: readiness wake covers the check-to-wait race and stop is clean" {
