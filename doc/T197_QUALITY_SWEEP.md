@@ -1,7 +1,10 @@
 # xmppd v0.9.1: Performance and Refactor Plan (T197)
 
-Status: **PROPOSED**. Nothing below is implemented. Phase 0 can start now;
-Phases 2+ wait on the architecture decisions in section 4.
+Status: **HISTORICAL PLANNING DOCUMENT**. Large portions of the plan have
+since been implemented or superseded (including lib/net, Outbox, envelopes,
+SessionMap v2, stream-management completion, OIDC pool hardening and the
+TLS handshake pool). Do not read the defect tables below as current-open
+issues; use doc/ARCHITECTURE.md and CHANGELOG.md for current behavior.
 
 - Date: 2026-10-04. Tree: `master` 2219f7d (v0.9.0 = 3f14f21, plus the first
   version of this document).

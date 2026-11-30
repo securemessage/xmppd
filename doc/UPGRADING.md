@@ -1,5 +1,27 @@
 # Upgrading
 
+## 0.9.0 -> 0.9.1: stateless SCRAM, SM drain and TLS handshakes
+
+No operator migration is required for these changes.
+
+- SCRAM-SHA-256 authentication is now a one-round-trip stateless exchange.
+  The core caches only public `(salt, iteration count)` parameters, and
+  `xmppd-auth` creates `{db}/auth/scram_secret` on first start if the file
+  does not exist. Protect that file with the same permissions and backup
+  policy as the auth database: it keys server nonces, replay detection and
+  deterministic unknown-user credentials. Existing user credentials remain
+  valid.
+- Stream management now enforces `[core] sm_max_unacked_bytes` (default
+  4 MiB per session) in addition to the 256-entry count bound. On teardown
+  or the 300 second detached-session expiry, eligible messages are offered
+  to offline storage and other unacked stanzas are bounced or counted
+  according to type instead of silently disappearing.
+- TLS handshakes run in the bounded pool governed by `[tls]
+  handshake_threads`, `handshake_concurrency`, `handshake_queue` and
+  `handshake_timeout_ms`. The defaults require no configuration. Raising
+  the queue or concurrency increases worst-case handshake memory and CPU;
+  lowering them increases admission refusals during reconnect storms.
+
 ## 0.9.0 -> 0.9.1: OIDC account binding
 
 v0.9.1 changes how `xmppd-auth-oidc` maps IdP identities to XMPP

@@ -4,7 +4,7 @@ This document tracks the development roadmap for xmppd. Each phase builds on
 the previous one. Phases are not versioned - they represent implementation
 milestones, not releases.
 
-Last updated: 2026-08-30
+Last updated: 2026-11-30 (current-status header only; phase history below is archival)
 
 ## Current Status
 
@@ -24,12 +24,10 @@ Last updated: 2026-08-30
 | 12. Polish & Deploy | ✅ Complete (MVP) | Fan-out, config, privsep, port, V1 pre-reqs. Tagged v0.1.0 |
 | 13. Session Robustness Hardening | ✅ Complete | SM resume dispatch bug, stream ID reuse, stale-bind eviction, detached-session delivery. Tagged v0.8.6 |
 
-**Current tree:** `master` = **v0.8.8** (`95e9c5c`, tagged 2026-08-30) +
-CHANGELOG backfill. v0.8.8 collects the TLS session-id-context fix, XEP-0077
-IBR advertisement, SM-resume dangling JID fix, T156 IPC pool bump, the
-T155/T153 stale-fd/detached-session delivery hardening, and the slixmpp 1.17
-suite port. Deployed to the freebsd-dev1 test jail (10.10.219.38) from a
-ReleaseSafe tarball build.
+**Current tree:** `master` is the v0.9.1 development line after v0.9.0.
+For merged v0.9.1 content see CHANGELOG.md and doc/ARCHITECTURE.md. The
+remainder of this file is the archival phase plan; phase status text below
+is not a live release dashboard.
 
 ---
 

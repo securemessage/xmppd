@@ -6,7 +6,12 @@
 zig build test
 ```
 
-Runs every module's test step (105 steps). Expected: all pass.
+Runs every module's test step. Expected: all pass. `zig build test-xmppc`
+runs only the lib/xmppc unit suite; `zig build xmppc-smoke` and
+`zig build xmppc-load` build the live-network smoke and load binaries.
+SQLite test paths are remapped to process-local physical files, including
+WAL/SHM cleanup, so concurrent unit binaries can run without deleting or
+opening each other's databases.
 
 ## Integration suites (slixmpp)
 

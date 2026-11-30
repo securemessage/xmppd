@@ -83,7 +83,10 @@ be transient).
 ```
 {db}/auth/      User credentials, locks, invites, OIDC bindings.
                 Opened by xmppd-auth / xmppd-auth-oidc and xmppctl on
-                the operational backend.
+                the operational backend. The directory also contains the
+                ordinary file `scram_secret` (32 bytes, mode 0600), created
+                by xmppd-auth when absent and used for stateless SCRAM
+                nonce, replay and unknown-user HMACs.
 {db}/op/        Everything else operational: rosters, offline pointers
                 and held payloads, vcards, rooms, affiliations,
                 blocklist, PEP, lastact, pending_sub.

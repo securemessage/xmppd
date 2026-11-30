@@ -4,6 +4,15 @@
 
 ### Security
 
+- A5 stateless one-round-trip SCRAM (PR #95, ADR-6): the core builds
+  server-first locally, keeps only public `(salt, iterations)` in a
+  generation-checked cache and sends one `scram_verify` to the auth
+  daemon. Server nonces carry an HMAC-protected issue timestamp in a
+  per-boot secret; verification enforces freshness and a keyed replay
+  cache. A full probe window refuses authentication with
+  temporary-auth-failure instead of evicting a live nonce, and a
+  password-change mismatch answers `scram_stale` so the core evicts the
+  stale cached parameters immediately.
 - T-FB6FD8B2 OIDC account binding: local XMPP accounts now bind
   permanently to the `(iss, sub)` pair instead of mutable claims
   (preferred_username/email/username). Previously an IdP user who could
@@ -164,6 +173,20 @@
 
 ### Features
 
+- C11 stream-management completion (PRs #98, #108): SM unacked queues
+  retain refcounted xworker blobs instead of copies, enforce the
+  `[core] sm_max_unacked_bytes` byte bound, replay through the Outbox
+  without re-tracking, expire detached sessions through a per-worker
+  timing wheel, and drain teardown/expiry under the offline-or-bounce
+  policy. Offline writes run through a bounded drain executor off the
+  worker loop, with all outcomes counted in the SIGUSR1 dump.
+- F7 TLS handshake pool (PR #109): production STARTTLS handshakes no
+  longer run on worker loops. One process-wide SSL_CTX feeds bounded
+  handshake lanes governed by `[tls] handshake_threads`,
+  `handshake_concurrency`, `handshake_queue` and
+  `handshake_timeout_ms`; completions return generation-checked fds and
+  TLS objects to the owning worker, and successful handshakes log cipher
+  plus kTLS TX/RX engagement once.
 - F6 local-domain ingress preparation (PR #46): stanza `to`/`from` and
   the payload JIDs that name the hosted domain are prepared at ingress on
   both c2s and s2s (iq_handler, muc_handler, presence, router, session).
@@ -201,6 +224,16 @@
 
 ### Changed
 
+- C6 SessionMap v2 (PR #102): JID keys are normalized once before lock
+  acquisition, each shard stores one entry object indexed by both full
+  and bare JID, fan-out copies bounded entries before publishing and
+  runs outside shard locks, and bound JID strings are cached rather than
+  reformatted on hot paths.
+- OIDC IdP dispatch is readiness-backed (PR #105): worker kqueues are
+  registered synchronously before pool threads spawn, one persistent
+  pipe ticket represents each queued job until consumed, and queue
+  predicates are checked before every kevent wait so queued work cannot
+  be lost behind a wake race.
 - F5 typed configuration (PR #17, ADR-9): the INI file is parsed once
   into typed values through lib/conf, and doc/CONFIGURATION.md is
   generated from src/config/schema.zig. New keys: `[s2s] bind_address`,
@@ -331,6 +364,11 @@
 
 ### Internal
 
+- WS8 xmppc ownership and quality sweep (PRs #104, #107): parser and
+  failure ownership now match the public API, control and data command
+  mailboxes are independently bounded, wake registration is staged in
+  engine initialization, allocation failures unwind partial state, and
+  send-copy/mutex lifetime bugs are fixed.
 - lib/net (F2/F3, ADR-8; PRs #31, #41): shared connection and frame
   primitives; the auth IPC, s2s and xmppc now run on FrameReader /
   FrameWriter with a comptime codec (A2, PR #70).
@@ -347,6 +385,9 @@
 
 ### Testing
 
+- SQLite test-database isolation (PR #103): test paths are remapped to
+  process-local physical files, including WAL/SHM cleanup, so concurrent
+  suites no longer remove or open each other's databases.
 - Deflake sweeps: lib/net deadline, accept-queue and handshake-driver
   tests (PRs #58, #60), s2s SO_ERROR last-target tests (PR #76, T432),
   OIDC reply waits made load-independent (PR #78, T433), unix-socket
