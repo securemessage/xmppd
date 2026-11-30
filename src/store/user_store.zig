@@ -604,10 +604,11 @@ test "UserStore: an overlapping delete cannot be undone by a password change" {
         }
     };
 
-    const path = "/home/admin/tmp/xmppd-test-password-delete-race";
-    std.fs.cwd().deleteTree(path) catch {};
-    defer std.fs.cwd().deleteTree(path) catch {};
-    try std.fs.cwd().makePath(path);
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    try tmp.dir.makePath("lmdb");
+    const path = try tmp.dir.realpathAlloc(std.testing.allocator, "lmdb");
+    defer std.testing.allocator.free(path);
     var auth = try Lmdb.open(path, .{ .create = false, .map_size = 16 * 1024 * 1024 });
     defer auth.close();
     var store = Store.init(&auth);
