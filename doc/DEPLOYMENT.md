@@ -91,9 +91,15 @@ To authenticate against an external Identity Provider (e.g., Rauthy, Keycloak):
 
 See `doc/CONFIGURATION.md` for the full `[oidc]` reference.
 
-**Note:** OIDC uses PLAIN→ROPC delegation. MFA-enabled IdP accounts cannot
-authenticate via XMPP (ROPC doesn't support second factors). Use app-specific
-passwords or disable MFA for XMPP users.
+**Note:** PLAIN authentication delegates the password to the IdP through
+the ROPC grant. ROPC cannot carry an interactive second-factor challenge,
+so accounts that require interactive MFA cannot use that PLAIN/ROPC path.
+`xmppd-auth-oidc` also supports OAUTHBEARER: clients that obtain a bearer
+token through the IdP's interactive or MFA-capable flow can authenticate
+with that token, while MFA policy remains enforced at token issuance. Do
+not disable MFA for XMPP users. For provisioning and migration, follow
+the `(iss, sub)` account-binding flow in `doc/UPGRADING.md`; mutable
+claims only suggest the first-login localpart.
 
 ## User Management
 

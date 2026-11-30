@@ -158,12 +158,14 @@ the same work and fails with the same `not_authorized` as a wrong password.
 
 ## 5. Deterministic fakes (no user enumeration)
 
-The daemon generates one 32-byte secret on first start and persists it in
-`{db}/auth/scram_secret` (0600, `secureZero` on teardown), so a fake salt is
-as stable across restarts as a real one. Publication is atomic and durable:
-write and fsync a unique temporary file, link it into place, then fsync the
-directory. A corrupt published file is left untouched and fails startup for
-offline repair; it is never unlinked or replaced, even when startups race.
+The daemon loads one 32-byte secret from `{db}/auth/scram_secret` or
+creates it on first start (0600, `secureZero` on teardown), so a fake salt
+is as stable across restarts as a real one. Publication is atomic and
+durable: write and fsync a unique temporary file, link it into place, then
+fsync the directory. A corrupt published file is left untouched and fails
+startup for offline repair; it is never unlinked or replaced, even when
+startups race. If the directory or file cannot be opened or created, the
+daemon logs the error and falls back to a random per-boot key.
 For an unknown user `u`:
 
 ```
@@ -187,8 +189,8 @@ nonce freshness window, so a full table means the rate limit was already
 exceeded, not that nonces expired early.
 
 - The tag is HMAC(scram_secret, nonce) truncated to 16 B, so an attacker
-  cannot steer inserts into one probe window; the daemon-side secret is
-  drawn at init.
+  cannot steer inserts into one probe window. The secret is the persisted
+  file when available, or the random per-boot fallback described above.
 - Freshness is covered by the proof: the server nonce embeds the core's
   issue time (see step 5 of the verify), so the daemon refuses nonces
   outside [now - window, now + skew] and a replayer cannot mint a fresh

@@ -232,14 +232,35 @@ excess work with temporary-auth-failure.
 `src/s2s/` (`main`, `connector`, `session`, `stream`, `dialback`) runs
 the same lib/net loop for both directions. Name resolution goes through
 the shared async resolver `lib/dns/async.zig` with a bounded cache and
-serve-stale (ADR-13): per-target `tlsa_status` decides verification -
-matching TLSA records verify through the shared `dane` package
-(a `build.zig.zon` dependency), TLSA present-but-unmatched fails the
-target, authenticated absence falls back to PKIX, and a failed lookup is
-a temporary failure of that target, retried with backoff (5/15/45 s,
-120 s queue lifetime) instead of bouncing queued stanzas. TLS context
-comes from `lib/tls` (`ssl.zig`/`tls.zig`), which probes and logs kTLS
-engagement after the handshake.
+serve-stale (ADR-13). Outbound trust is decided per target:
+
+- Usable TLSA records arm DANE before the TLS handshake through the
+  shared `dane` package (a `build.zig.zon` dependency). When at least
+  one usable record exists, DANE is mandatory: if none of those records
+  matches, the handshake fails the target.
+- A published RRset whose records are all unusable takes the separate
+  PKIX path against the system CA store and reference identifiers. No
+  DANE verdict is recorded on that path, so the connection does not use
+  SASL EXTERNAL; dialback still decides whether the XMPP peer is
+  authenticated.
+- Successful TLSA absence (NXDOMAIN/NODATA) is not a PKIX fallback in
+  the merged implementation. The outbound connection upgrades with the
+  ordinary client context, which sets `SSL_VERIFY_NONE`; the peer is
+  then authenticated by dialback. **Warning:** this is a security gap
+  relative to certificate-authenticated federation. TLS encrypts the
+  channel but does not authenticate the peer certificate on this path,
+  and the resolver does not establish DNSSEC-authenticated absence.
+  Operators should publish TLSA records where possible and must not
+  treat TLSA absence as CA validation.
+- A failed TLSA lookup is a temporary failure of that target, retried
+  with backoff (5/15/45 s, 120 s queue lifetime) instead of bouncing
+  queued stanzas.
+
+Inbound s2s verifies DANE after the handshake because the peer domain is
+known only from the stream. Verified DANE permits SASL EXTERNAL; absent
+or failed DANE leaves dialback only. TLS context comes from `lib/tls`
+(`ssl.zig`/`tls.zig`), which probes and logs kTLS engagement after the
+handshake.
 
 ## lib/xmppc
 
@@ -299,8 +320,11 @@ fresh values and no supervised child re-reads the file.
 
 - STARTTLS mandatory for c2s authentication; TLS 1.3 on both c2s and
   s2s; kTLS offloads the record layer on FreeBSD (see AGENTS.md rules).
-- DANE-first verification on s2s (TLSA primary, PKIX only on
-  authenticated absence).
+- DANE-first verification on s2s: usable TLSA records authenticate the
+  peer, and a published but unusable RRset takes the PKIX path. When
+  TLSA is absent the TLS peer certificate is not CA-verified; dialback
+  is the authentication mechanism. Treat that absence path as a security
+  gap, not as a PKIX fallback.
 - Auth is a separate process: SCRAM-SHA-256 plus channel binding
   plumbing (XEP-0440, not negotiated), rate limiting per account and per
   IP, temporary and permanent lockout.

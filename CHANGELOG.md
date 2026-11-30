@@ -4,15 +4,21 @@
 
 ### Security
 
-- A5 stateless one-round-trip SCRAM (PR #95, ADR-6): the core builds
-  server-first locally, keeps only public `(salt, iterations)` in a
-  generation-checked cache and sends one `scram_verify` to the auth
-  daemon. Server nonces carry an HMAC-protected issue timestamp in a
-  per-boot secret; verification enforces freshness and a keyed replay
-  cache. A full probe window refuses authentication with
-  temporary-auth-failure instead of evicting a live nonce, and a
-  password-change mismatch answers `scram_stale` so the core evicts the
-  stale cached parameters immediately.
+- A5 stateless SCRAM (PR #95, ADR-6): the core builds server-first
+  locally, keeps only public `(salt, iterations)` in a generation-checked
+  cache and sends one `scram_verify` to the auth daemon on a cache hit;
+  a miss first costs one `scram_params_request` lookup. Server nonces
+  carry only the issue time and 18 random bytes. The nonce rides inside
+  server-first, so the client proof covers the timestamp; the auth
+  daemon enforces freshness and a restart cutoff, then consumes the
+  nonce in a replay cache keyed by HMAC. The persisted
+  `{db}/auth/scram_secret` keys replay tags and deterministic
+  unknown-user credentials, with a random per-boot fallback only when
+  the file or directory cannot be opened or created; corrupt contents
+  refuse startup. A full probe window refuses
+  authentication with temporary-auth-failure instead of evicting a live
+  nonce, and a password-change mismatch answers `scram_stale` so the
+  core evicts the stale cached parameters immediately.
 - T-FB6FD8B2 OIDC account binding: local XMPP accounts now bind
   permanently to the `(iss, sub)` pair instead of mutable claims
   (preferred_username/email/username). Previously an IdP user who could
@@ -180,13 +186,15 @@
   timing wheel, and drain teardown/expiry under the offline-or-bounce
   policy. Offline writes run through a bounded drain executor off the
   worker loop, with all outcomes counted in the SIGUSR1 dump.
-- F7 TLS handshake pool (PR #109): production STARTTLS handshakes no
-  longer run on worker loops. One process-wide SSL_CTX feeds bounded
-  handshake lanes governed by `[tls] handshake_threads`,
-  `handshake_concurrency`, `handshake_queue` and
-  `handshake_timeout_ms`; completions return generation-checked fds and
-  TLS objects to the owning worker, and successful handshakes log cipher
-  plus kTLS TX/RX engagement once.
+- F7 TLS handshake pool (PR #109): production core C2S STARTTLS
+  handshakes no longer run on `xmppd-core` worker loops. One process-wide
+  SSL_CTX feeds bounded handshake lanes governed by `[tls]
+  handshake_threads`, `handshake_concurrency`, `handshake_queue` and
+  `handshake_timeout_ms`. These keys are core-only in this release;
+  `xmppd-s2s` still drives inbound and outbound TLS handshakes inline.
+  Completions return generation-checked fds and TLS objects to the
+  owning worker, and successful handshakes log cipher plus kTLS TX/RX
+  engagement once.
 - F6 local-domain ingress preparation (PR #46): stanza `to`/`from` and
   the payload JIDs that name the hosted domain are prepared at ingress on
   both c2s and s2s (iq_handler, muc_handler, presence, router, session).
@@ -234,6 +242,13 @@
   pipe ticket represents each queued job until consumed, and queue
   predicates are checked before every kevent wait so queued work cannot
   be lost behind a wake race.
+- A8 OIDC IdP transport (PRs #88, #90): token, introspection and JWKS
+  HTTPS requests use the shared async resolver with DANE-first
+  verification and PKIX fallback when TLSA is absent, then park one
+  keep-alive connection per endpoint per IdP worker thread. JWKS
+  responses cache parsed EVP_PKEY objects by kid; failed fetches
+  suppress immediate kid-miss refetches for one minute while cached
+  keys continue serving.
 - F5 typed configuration (PR #17, ADR-9): the INI file is parsed once
   into typed values through lib/conf, and doc/CONFIGURATION.md is
   generated from src/config/schema.zig. New keys: `[s2s] bind_address`,
