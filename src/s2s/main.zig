@@ -6536,6 +6536,7 @@ test "S2sDaemon: a full handshake pool backs off instead of closing the outbound
     const fds = try makeS2sTestTcpPair();
     defer posix.close(fds[1]);
     const conn = try daemon.pool.getOrCreate("us.example", "them.example");
+    try conn.queueStanza(alloc, "juliet@us.example", "romeo@them.example", "<message><body>held</body></message>");
     conn.fd = fds[0];
     conn.tls_conn = try SslConn.initClient(client_ctx, fds[0], "localhost");
     conn.tls_state = .handshake_want_read;
@@ -6552,6 +6553,8 @@ test "S2sDaemon: a full handshake pool backs off instead of closing the outbound
     try std.testing.expect(conn.tls_conn == null);
     try std.testing.expect(conn.state == .connecting);
     try std.testing.expect(conn.retry_ident != 0);
+    try std.testing.expectEqual(@as(usize, 1), conn.pending_stanzas.items.len);
+    try std.testing.expectEqualStrings("<message><body>held</body></message>", conn.pending_stanzas.items[0].xml);
     try std.testing.expect(daemon.outbound[slot] == conn);
 
     daemon.closeOutbound(&cl, slot);
