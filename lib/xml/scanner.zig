@@ -101,6 +101,13 @@ pub const Scanner = struct {
     max_item_bytes: usize = default_max_item_bytes,
     item_bytes: usize = 0,
     item_active: bool = false,
+    /// Optional byte-for-byte capture of the current top-level stream child.
+    raw_capture_enabled: bool = false,
+    raw_capture: std.ArrayList(u8) = .{},
+    raw_capture_active: bool = false,
+    raw_capture_discard: bool = false,
+    raw_item: []const u8 = "",
+    raw_item_ready: bool = false,
     buf: std.ArrayList(u8) = .{},
     /// Secondary buffer for attribute values
     val_buf: std.ArrayList(u8) = .{},
@@ -127,6 +134,7 @@ pub const Scanner = struct {
     }
 
     pub fn deinit(self: *Scanner) void {
+        self.raw_capture.deinit(self.allocator);
         self.buf.deinit(self.allocator);
         self.val_buf.deinit(self.allocator);
         self.ent_buf.deinit(self.allocator);
@@ -153,6 +161,7 @@ pub const Scanner = struct {
         self.saw_slash = false;
         self.item_bytes = 0;
         self.item_active = false;
+        self.clearRawCapture();
         self.pending.clearRetainingCapacity();
         _ = self.token_arena.reset(.retain_capacity);
     }
@@ -161,13 +170,42 @@ pub const Scanner = struct {
         self.max_item_bytes = max_bytes;
     }
 
-    /// Bytes the scanner holds for the item being parsed: the token arena
-    /// plus the three token buffers.
+    /// Enable or disable capture of complete top-level stream children.
+    pub fn setRawItemCapture(self: *Scanner, enabled: bool) void {
+        self.raw_capture_enabled = enabled;
+        if (!enabled) self.clearRawCapture();
+    }
+
+    /// The most recently completed top-level item's exact bytes, if any.
+    /// The slice is capture storage and is invalidated by the next item or reset.
+    pub fn lastRawItem(self: *const Scanner) ?[]const u8 {
+        if (!self.raw_item_ready) return null;
+        return self.raw_item;
+    }
+
+    fn clearRawCapture(self: *Scanner) void {
+        self.raw_capture.clearRetainingCapacity();
+        self.raw_capture_active = false;
+        self.raw_capture_discard = false;
+        self.raw_item = "";
+        self.raw_item_ready = false;
+    }
+
+    fn finishRawCapture(self: *Scanner) void {
+        self.raw_item = self.raw_capture.items;
+        self.raw_item_ready = true;
+        self.raw_capture_active = false;
+        self.raw_capture_discard = false;
+    }
+
+    /// Bytes the scanner holds for the item being parsed: the token arena,
+    /// token buffers, and optional raw item capture.
     pub fn memoryBytes(self: *const Scanner) usize {
         return self.token_arena.queryCapacity() +
             self.buf.capacity +
             self.val_buf.capacity +
-            self.ent_buf.capacity;
+            self.ent_buf.capacity +
+            self.raw_capture.capacity;
     }
 
     const ally = struct {
@@ -195,9 +233,18 @@ pub const Scanner = struct {
             // Opens and closes in one token, so the net depth change is zero,
             // matching the reader's own bookkeeping.
             .element_self_close => {
+                if (self.raw_capture_active and self.depth == 1) self.finishRawCapture();
                 if (self.depth <= 1) self.item_active = false;
             },
             .element_close => {
+                const closing_depth = self.depth;
+                if (self.raw_capture_active) {
+                    if (self.raw_capture_discard or closing_depth <= 1) {
+                        self.clearRawCapture();
+                    } else if (closing_depth == 2) {
+                        self.finishRawCapture();
+                    }
+                }
                 if (self.depth > 0) self.depth -= 1;
                 if (self.depth <= 1) self.item_active = false;
             },
@@ -218,6 +265,20 @@ pub const Scanner = struct {
         while (pos.* < input.len) {
             const c = input[pos.*];
             pos.* += 1;
+
+            if (self.raw_capture_enabled) {
+                if (!self.raw_capture_active and self.state == .content and c == '<' and self.depth == 1) {
+                    self.raw_capture.clearRetainingCapacity();
+                    self.raw_capture_active = true;
+                    self.raw_capture_discard = false;
+                    self.raw_item = "";
+                    self.raw_item_ready = false;
+                }
+                if (self.raw_capture_active) try self.raw_capture.append(a, c);
+                if (self.raw_capture_active and self.state == .tag_start and c == '/' and self.depth == 1) {
+                    self.raw_capture_discard = true;
+                }
+            }
 
             if (self.state == .content and c == '<' and self.depth <= 1) {
                 self.item_bytes = 0;
