@@ -6110,7 +6110,8 @@ fn poolEndpointState(pool: *handshake_pool_mod.Pool, worker_id: u16) PoolEndpoin
 }
 
 fn waitPoolEndpointLen(pool: *handshake_pool_mod.Pool, worker_id: u16, want: usize) !void {
-    for (0..100_000) |_| {
+    const deadline = std.time.milliTimestamp() + 5_000;
+    while (std.time.milliTimestamp() < deadline) {
         if (poolEndpointState(pool, worker_id).len == want) return;
         std.Thread.yield() catch {};
     }
@@ -6118,7 +6119,8 @@ fn waitPoolEndpointLen(pool: *handshake_pool_mod.Pool, worker_id: u16, want: usi
 }
 
 fn waitPoolCompletion(pool: *handshake_pool_mod.Pool, worker_id: u16) !handshake_pool_mod.Completion {
-    for (0..100_000) |_| {
+    const deadline = std.time.milliTimestamp() + 5_000;
+    while (std.time.milliTimestamp() < deadline) {
         if (pool.popCompletion(worker_id)) |comp| return comp;
         std.Thread.yield() catch {};
     }
@@ -6126,7 +6128,8 @@ fn waitPoolCompletion(pool: *handshake_pool_mod.Pool, worker_id: u16) !handshake
 }
 
 fn waitLaneOccupancy(pool: *handshake_pool_mod.Pool, lane_index: usize, active: usize, queued: usize) !void {
-    for (0..100_000) |_| {
+    const deadline = std.time.milliTimestamp() + 5_000;
+    while (std.time.milliTimestamp() < deadline) {
         const lane = &pool.lanes[lane_index];
         lane.mutex.lock();
         const got_active = lane.active_count.load(.acquire);
@@ -6242,6 +6245,7 @@ test "F7 handshake pool lane wait failure returns terminal failure completions" 
 
     const peer1 = try submitPoolServerHandshake(&pool, server_ctx, 1, false);
     defer posix.close(peer1);
+    try waitLaneOccupancy(&pool, 0, 1, 0);
     const peer2 = try submitPoolServerHandshake(&pool, server_ctx, 2, false);
     defer posix.close(peer2);
     try waitLaneOccupancy(&pool, 0, 1, 1);
