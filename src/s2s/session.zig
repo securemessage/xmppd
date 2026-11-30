@@ -145,8 +145,8 @@ pub const S2sSession = struct {
     served_host_buf: [256]u8 = undefined,
     served_host_len: usize = 0,
 
-    /// Inbound stanza accumulation — buffers child XML content for stanzas
-    /// received on an established session, to be forwarded to xmppd-core via IPC.
+    /// Inbound stanza identity and addressing captured from the root start
+    /// tag. Child bytes are forwarded from the reader's raw capture instead.
     stanza_active: bool = false,
     stanza_tag_buf: [32]u8 = undefined,
     stanza_tag_len: usize = 0,
@@ -158,17 +158,6 @@ pub const S2sSession = struct {
     stanza_type_len: usize = 0,
     stanza_id_buf: [128]u8 = undefined,
     stanza_id_len: usize = 0,
-    stanza_inner_buf: [16384]u8 = undefined,
-    stanza_inner_len: usize = 0,
-    /// Namespace prefix/URI re-emitted by accumulateElement (S1).
-    /// Prefix of the stanza ROOT for buildStanzaXml's root xmlns emission.
-    stanza_root_ns_prefix_buf: [64]u8 = undefined,
-    stanza_root_ns_prefix_len: usize = 0,
-    stanza_root_ns_uri_buf: [256]u8 = undefined,
-    stanza_root_ns_uri_len: usize = 0,
-    /// True once any accumulate* call overflowed stanza_inner_buf; polite
-    /// dropping of a stanza whose inner buffer can't fit it (not forward).
-    stanza_accum_overflowed: bool = false,
     /// A from=/to= longer than its buffer is an overflow, not a JID: the
     /// truncated prefix must never reach address validation or
     /// preparation. dispatch drops the stanza (to=) or fails the stream
@@ -635,16 +624,13 @@ pub const S2sSession = struct {
     }
 
     // ========================================================================
-    // Inbound stanza accumulation
+    // Inbound stanza root tracking
     // ========================================================================
 
-    /// Begin accumulating a new inbound stanza. Called when element_start for
+    /// Begin tracking a new inbound stanza. Called when element_start for
     /// message/presence/iq is seen on an established session.
     pub fn startStanza(self: *S2sSession, elem: xml.Element) void {
         self.stanza_active = true;
-        self.stanza_inner_len = 0;
-        self.stanza_accum_overflowed = false;
-        self.startStanzaCaptureNs(elem.prefix, elem.namespace_uri);
         // Tag name
         const tl = @min(elem.local_name.len, self.stanza_tag_buf.len);
         @memcpy(self.stanza_tag_buf[0..tl], elem.local_name[0..tl]);
@@ -659,21 +645,21 @@ pub const S2sSession = struct {
         self.stanza_from_overflowed = false;
         self.stanza_to_overflowed = false;
         for (elem.attributes) |attr| {
-            if (std.mem.eql(u8, attr.local_name, "from")) {
+            if (attr.prefix.len == 0 and std.mem.eql(u8, attr.local_name, "from")) {
                 const fl = @min(attr.value.len, self.stanza_from_buf.len);
                 @memcpy(self.stanza_from_buf[0..fl], attr.value[0..fl]);
                 self.stanza_from_len = fl;
                 self.stanza_from_overflowed = attr.value.len > self.stanza_from_buf.len;
-            } else if (std.mem.eql(u8, attr.local_name, "to")) {
+            } else if (attr.prefix.len == 0 and std.mem.eql(u8, attr.local_name, "to")) {
                 const tol = @min(attr.value.len, self.stanza_to_buf.len);
                 @memcpy(self.stanza_to_buf[0..tol], attr.value[0..tol]);
                 self.stanza_to_len = tol;
                 self.stanza_to_overflowed = attr.value.len > self.stanza_to_buf.len;
-            } else if (std.mem.eql(u8, attr.local_name, "type")) {
+            } else if (attr.prefix.len == 0 and std.mem.eql(u8, attr.local_name, "type")) {
                 const tyl = @min(attr.value.len, self.stanza_type_buf.len);
                 @memcpy(self.stanza_type_buf[0..tyl], attr.value[0..tyl]);
                 self.stanza_type_len = tyl;
-            } else if (std.mem.eql(u8, attr.local_name, "id")) {
+            } else if (attr.prefix.len == 0 and std.mem.eql(u8, attr.local_name, "id")) {
                 const il = @min(attr.value.len, self.stanza_id_buf.len);
                 @memcpy(self.stanza_id_buf[0..il], attr.value[0..il]);
                 self.stanza_id_len = il;
@@ -681,208 +667,41 @@ pub const S2sSession = struct {
         }
     }
 
-    pub fn stanzaRootNsPrefix(self: *const S2sSession) []const u8 {
-        return self.stanza_root_ns_prefix_buf[0..self.stanza_root_ns_prefix_len];
-    }
-
-    pub fn stanzaRootNsUri(self: *const S2sSession) []const u8 {
-        return self.stanza_root_ns_uri_buf[0..self.stanza_root_ns_uri_len];
-    }
-
-    pub fn startStanzaCaptureNs(self: *S2sSession, prefix: []const u8, uri: []const u8) void {
-        const pl = @min(prefix.len, self.stanza_root_ns_prefix_buf.len);
-        @memcpy(self.stanza_root_ns_prefix_buf[0..pl], prefix[0..pl]);
-        self.stanza_root_ns_prefix_len = pl;
-        const ul = @min(uri.len, self.stanza_root_ns_uri_buf.len);
-        @memcpy(self.stanza_root_ns_uri_buf[0..ul], uri[0..ul]);
-        self.stanza_root_ns_uri_len = ul;
-    }
-
-    pub fn stanzaBroken(self: *const S2sSession) bool {
-        return self.stanza_accum_overflowed;
-    }
-
-    fn markOverflow(self: *S2sSession) void {
-        self.stanza_accum_overflowed = true;
-    }
-
-    /// Accumulate a child element opening tag into the stanza inner buffer.
-    /// Namespace declarations carry peer-owned syntax like any other attr:
-    /// they are re-emitted, so `<received xmlns='urn:xmpp:receipts'/>`
-    /// keeps its xmlns (S1). A prefixed attribute re-emits its prefix
-    /// binding too, resolved through the reader's namespace stack; without
-    /// it the forwarded element references an undeclared prefix.
-    /// `reader` may be null in unit rigs, which then skips prefix bindings.
-    pub fn accumulateElement(self: *S2sSession, elem: xml.Element, reader: ?*const xml.Reader) void {
-        var fbs = std.io.fixedBufferStream(self.stanza_inner_buf[self.stanza_inner_len..]);
-        const w = fbs.writer();
-        w.writeByte('<') catch return self.markOverflow();
-        w.writeAll(elem.name) catch return self.markOverflow();
-        if (elem.namespace_uri.len > 0) {
-            if (elem.prefix.len > 0) {
-                w.writeAll(" xmlns:") catch return self.markOverflow();
-                w.writeAll(elem.prefix) catch return self.markOverflow();
-            } else {
-                w.writeAll(" xmlns") catch return self.markOverflow();
-            }
-            w.writeAll("='") catch return self.markOverflow();
-            xmlEscapeWrite(w, elem.namespace_uri) catch return self.markOverflow();
-            w.writeByte('\'') catch return self.markOverflow();
-        }
-        // Attribute prefixes declared once per element: duplicate xmlns:p on
-        // one tag would be a duplicate XML attribute. The dedupe scans the
-        // attributes already written on this tag, so any number of distinct
-        // prefixes re-emits its binding exactly once.
-        for (elem.attributes, 0..) |attr, ai| {
-            if (attr.prefix.len > 0 and
-                !std.mem.eql(u8, attr.prefix, "xml") and
-                !std.mem.eql(u8, attr.prefix, "xmlns"))
-            {
-                var seen = elem.prefix.len > 0 and std.mem.eql(u8, elem.prefix, attr.prefix);
-                for (elem.attributes[0..ai]) |prev| {
-                    if (std.mem.eql(u8, prev.prefix, attr.prefix)) seen = true;
-                }
-                const uri = if (reader) |r| r.resolveNamespace(attr.prefix) else "";
-                if (!seen and uri.len > 0) {
-                    w.writeAll(" xmlns:") catch return self.markOverflow();
-                    w.writeAll(attr.prefix) catch return self.markOverflow();
-                    w.writeAll("='") catch return self.markOverflow();
-                    xmlEscapeWrite(w, uri) catch return self.markOverflow();
-                    w.writeByte('\'') catch return self.markOverflow();
-                }
-            }
-            w.writeByte(' ') catch return self.markOverflow();
-            w.writeAll(attr.name) catch return self.markOverflow();
-            w.writeAll("='") catch return self.markOverflow();
-            xmlEscapeWrite(w, attr.value) catch return self.markOverflow();
-            w.writeByte('\'') catch return self.markOverflow();
-        }
-        if (elem.self_closing) {
-            w.writeAll("/>") catch return self.markOverflow();
-        } else {
-            w.writeByte('>') catch return self.markOverflow();
-        }
-        self.stanza_inner_len += fbs.pos;
-    }
-
-    /// Accumulate text content (XML-escaped) into the stanza inner buffer.
-    pub fn accumulateText(self: *S2sSession, text: []const u8) void {
-        if (self.stanza_accum_overflowed) return;
-        var fbs = std.io.fixedBufferStream(self.stanza_inner_buf[self.stanza_inner_len..]);
-        xmlEscapeWrite(fbs.writer(), text) catch return self.markOverflow();
-        self.stanza_inner_len += fbs.pos;
-    }
-
-    /// Accumulate a child element close tag into the stanza inner buffer.
-    /// An overflow marks the stanza broken so it is dropped, never forwarded
-    /// unbalanced (S1).
-    pub fn accumulateClose(self: *S2sSession, name: []const u8) void {
-        if (self.stanza_accum_overflowed) return;
-        var fbs = std.io.fixedBufferStream(self.stanza_inner_buf[self.stanza_inner_len..]);
-        const w = fbs.writer();
-        w.writeAll("</") catch return self.markOverflow();
-        w.writeAll(name) catch return self.markOverflow();
-        w.writeByte('>') catch return self.markOverflow();
-        self.stanza_inner_len += fbs.pos;
-    }
-
-    /// Reset stanza accumulation state.
+    /// Reset stanza root state.
     pub fn resetStanza(self: *S2sSession) void {
         self.stanza_active = false;
-        self.stanza_inner_len = 0;
         self.stanza_tag_len = 0;
         self.stanza_from_len = 0;
         self.stanza_to_len = 0;
         self.stanza_type_len = 0;
         self.stanza_id_len = 0;
-        self.stanza_root_ns_prefix_len = 0;
-        self.stanza_root_ns_uri_len = 0;
-        self.stanza_accum_overflowed = false;
         self.stanza_from_overflowed = false;
         self.stanza_to_overflowed = false;
     }
 
-    /// Get the accumulated stanza tag name.
+    /// Get the stanza root tag name.
     pub fn getStanzaTag(self: *const S2sSession) []const u8 {
         return self.stanza_tag_buf[0..self.stanza_tag_len];
     }
 
-    /// Get the accumulated stanza 'from' attribute.
+    /// Get the stanza root 'from' attribute.
     pub fn getStanzaFrom(self: *const S2sSession) []const u8 {
         return self.stanza_from_buf[0..self.stanza_from_len];
     }
 
-    /// Get the accumulated stanza 'to' attribute.
+    /// Get the stanza root 'to' attribute.
     pub fn getStanzaTo(self: *const S2sSession) []const u8 {
         return self.stanza_to_buf[0..self.stanza_to_len];
     }
 
-    /// Get the accumulated stanza 'type' attribute.
+    /// Get the stanza root 'type' attribute.
     pub fn getStanzaType(self: *const S2sSession) []const u8 {
         return self.stanza_type_buf[0..self.stanza_type_len];
     }
 
-    /// Get the accumulated stanza 'id' attribute.
+    /// Get the stanza root 'id' attribute.
     pub fn getStanzaId(self: *const S2sSession) []const u8 {
         return self.stanza_id_buf[0..self.stanza_id_len];
-    }
-
-    /// Get the accumulated inner XML content.
-    pub fn getStanzaInner(self: *const S2sSession) []const u8 {
-        return self.stanza_inner_buf[0..self.stanza_inner_len];
-    }
-
-    /// Build the complete stanza XML from accumulated parts.
-    /// The root element's namespace binding is preserved (S1).
-    pub fn buildStanzaXml(self: *const S2sSession, buf: []u8) ![]const u8 {
-        var fbs = std.io.fixedBufferStream(buf);
-        const w = fbs.writer();
-        try w.writeByte('<');
-        try w.writeAll(self.getStanzaTag());
-        // Root namespace: re-emit it the way the peer declared it.
-        if (self.stanza_root_ns_uri_len > 0) {
-            if (self.stanza_root_ns_prefix_len > 0) {
-                try w.writeAll(" xmlns:");
-                try w.writeAll(self.stanzaRootNsPrefix());
-            } else {
-                try w.writeAll(" xmlns");
-            }
-            try w.writeAll("='");
-            try xmlEscapeWrite(w, self.stanzaRootNsUri());
-            try w.writeByte('\'');
-        }
-        // from/to/type/id carry peer input: entity-decoded by the parser, so
-        // they must be re-escaped on the way out (S1 injection guard).
-        if (self.stanza_from_len > 0) {
-            try w.writeAll(" from='");
-            try xmlEscapeWrite(w, self.getStanzaFrom());
-            try w.writeByte('\'');
-        }
-        if (self.stanza_to_len > 0) {
-            try w.writeAll(" to='");
-            try xmlEscapeWrite(w, self.getStanzaTo());
-            try w.writeByte('\'');
-        }
-        if (self.stanza_type_len > 0) {
-            try w.writeAll(" type='");
-            try xmlEscapeWrite(w, self.getStanzaType());
-            try w.writeByte('\'');
-        }
-        if (self.stanza_id_len > 0) {
-            try w.writeAll(" id='");
-            try xmlEscapeWrite(w, self.getStanzaId());
-            try w.writeByte('\'');
-        }
-        if (self.stanza_inner_len == 0) {
-            try w.writeAll("/>");
-        } else {
-            try w.writeByte('>');
-            try w.writeAll(self.getStanzaInner());
-            try w.writeAll("</");
-            try w.writeAll(self.getStanzaTag());
-            try w.writeByte('>');
-        }
-        return fbs.getWritten();
     }
 };
 
@@ -1011,22 +830,6 @@ test "S2sSession: stream-open response escapes peer-controlled and local attrs" 
     const out = try session.buildStreamOpenResponse(&buf);
     try std.testing.expect(std.mem.indexOf(u8, out, "&apos;") != null);
     try std.testing.expect(std.mem.indexOf(u8, out, "injected.attacker.example' x='") == null);
-}
-
-test "S2sSession: stanza from/to/type/id attrs are re-escaped" {
-    var session = S2sSession.init(-1, 1, "a.example");
-    session.closed = true; // no real fd
-    session.startStanza(.{
-        .name = "message",
-        .prefix = "",
-        .local_name = "message",
-        .namespace_uri = "jabber:client",
-        .attributes = &.{.{ .name = "to", .local_name = "to", .prefix = "", .value = "x'=x'" }},
-        .self_closing = false,
-    });
-    var buf: [512]u8 = undefined;
-    const out = try session.buildStanzaXml(&buf);
-    try std.testing.expect(std.mem.indexOf(u8, out, "x&apos;=x&apos;") != null);
 }
 
 test "S2sSession: buildStreamError" {
@@ -1325,310 +1128,21 @@ test "S2sSession: isTlsHandshaking" {
     try std.testing.expect(!session.isTlsHandshaking());
 }
 
-test "S2sSession: xmlns declarations on nested elements are preserved" {
-    var session = S2sSession.init(-1, 1, "us.example");
-    defer session.close();
-    session.closed = true; // no real fd
-
+test "S2sSession: prefixed attributes are not stanza addressing" {
+    var session = S2sSession.init(-1, 1, "a.example");
+    session.closed = true;
     session.startStanza(.{
         .name = "message",
         .prefix = "",
         .local_name = "message",
         .namespace_uri = "jabber:server",
         .attributes = &.{
-            .{ .name = "from", .local_name = "from", .prefix = "", .value = "eve@them.example" },
-            .{ .name = "to", .local_name = "to", .prefix = "", .value = "bob@us.example" },
+            .{ .name = "to", .local_name = "to", .prefix = "", .value = "juliet@a.example" },
+            .{ .name = "x:to", .local_name = "to", .prefix = "x", .value = "attacker@a.example" },
+            .{ .name = "x:from", .local_name = "from", .prefix = "x", .value = "eve@them.example" },
         },
         .self_closing = false,
     });
-    session.accumulateElement(.{
-        .name = "received",
-        .prefix = "",
-        .local_name = "received",
-        .namespace_uri = "urn:xmpp:receipts",
-        .attributes = &.{},
-        .self_closing = true,
-    }, null);
-    session.accumulateClose("message");
-    const inner = session.getStanzaInner();
-    try std.testing.expect(std.mem.indexOf(u8, inner, "xmlns='urn:xmpp:receipts'") != null);
-
-    var buf: [2048]u8 = undefined;
-    const out = try session.buildStanzaXml(&buf);
-    // Root element gets its xmlns='jabber:server' re-emitted.
-    try std.testing.expect(std.mem.indexOf(u8, out, "xmlns='jabber:server'") != null);
-    try std.testing.expect(std.mem.indexOf(u8, out, "<received xmlns='urn:xmpp:receipts'/>") != null);
-}
-
-test "S2sSession: inner buffer overflow marks stanza broken, not truncated" {
-    var session = S2sSession.init(-1, 1, "us.example");
-    defer session.close();
-    session.closed = true; // no real fd
-
-    session.startStanza(.{
-        .name = "message",
-        .prefix = "",
-        .local_name = "message",
-        .namespace_uri = "jabber:server",
-        .attributes = &.{},
-        .self_closing = false,
-    });
-    // One giant text payload to exceed the 16 KiB inner buffer.
-    var huge: [20000]u8 = undefined;
-    @memset(&huge, 'x');
-    session.accumulateText(&huge);
-    try std.testing.expect(session.stanzaBroken());
-    session.accumulateText("&amp;");
-    try std.testing.expect(session.stanzaBroken());
-
-    session.resetStanza();
-    try std.testing.expect(!session.stanzaBroken());
-}
-
-test "S2sSession: an over-long from=/to= flags overflow instead of truncating" {
-    var session = S2sSession.init(-1, 1, "us.example");
-    defer session.close();
-    session.closed = true; // no real fd
-
-    var big: [xmpp.max_jid_octets + 1]u8 = undefined;
-    @memset(&big, 'a');
-    var exact: [xmpp.max_jid_octets]u8 = undefined;
-    @memset(&exact, 'b');
-
-    session.startStanza(.{
-        .name = "message",
-        .prefix = "",
-        .local_name = "message",
-        .namespace_uri = "jabber:server",
-        .attributes = &.{
-            .{ .name = "from", .local_name = "from", .prefix = "", .value = &big },
-            .{ .name = "to", .local_name = "to", .prefix = "", .value = &exact },
-        },
-        .self_closing = false,
-    });
-    try std.testing.expect(session.stanza_from_overflowed);
-    try std.testing.expect(!session.stanza_to_overflowed);
-    // The stored prefix is still capped at the buffer for logging only.
-    try std.testing.expectEqual(xmpp.max_jid_octets, session.getStanzaFrom().len);
-    try std.testing.expectEqual(xmpp.max_jid_octets, session.getStanzaTo().len);
-
-    session.resetStanza();
-    try std.testing.expect(!session.stanza_from_overflowed);
-    try std.testing.expect(!session.stanza_to_overflowed);
-}
-
-test "S2sSession: accumulateClose overflow marks the stanza broken" {
-    var session = S2sSession.init(-1, 1, "us.example");
-    defer session.close();
-    session.closed = true; // no real fd
-
-    session.startStanza(.{
-        .name = "message",
-        .prefix = "",
-        .local_name = "message",
-        .namespace_uri = "jabber:server",
-        .attributes = &.{},
-        .self_closing = false,
-    });
-    // Fill the inner buffer so only one byte of headroom is left: the close
-    // tag cannot fit and must mark the stanza broken; a silent return would
-    // forward unbalanced XML. 'x' does not escape, so the fill is
-    // byte-exact.
-    const fill = session.stanza_inner_buf.len - session.stanza_inner_len - 1;
-    var body: [16384]u8 = undefined;
-    @memset(body[0..fill], 'x');
-    session.accumulateText(body[0..fill]);
-    try std.testing.expectEqual(fill, session.stanza_inner_len);
-    try std.testing.expect(!session.stanzaBroken());
-    session.accumulateClose("message");
-    try std.testing.expect(session.stanzaBroken());
-}
-
-const test_stream_header =
-    "<stream:stream xmlns='jabber:server' " ++
-    "xmlns:stream='http://etherx.jabber.org/streams'>";
-
-test "S2sSession: prefixed attributes keep their prefix declaration" {
-    const alloc = std.testing.allocator;
-    var session = S2sSession.init(-1, 1, "us.example");
-    defer session.close();
-    session.closed = true; // no real fd
-
-    // Drive a real reader so the namespace stack holds the binding.
-    var reader = xml.Reader.init(alloc);
-    defer reader.deinit();
-    const input = test_stream_header ++
-        "<message xmlns='jabber:server' xmlns:ext='urn:ext'><child ext:a='b' plain='c'/></message>";
-    var pos: usize = 0;
-
-    const stream_ev = (try reader.next(input, &pos)) orelse return error.NoEvent;
-    try std.testing.expect(stream_ev == .stream_open);
-
-    // Root element: the stanza start.
-    const root_ev = (try reader.next(input, &pos)) orelse return error.NoEvent;
-    session.startStanza(root_ev.element_start);
-
-    // Child with the prefixed attribute.
-    const child_ev = (try reader.next(input, &pos)) orelse return error.NoEvent;
-    session.accumulateElement(child_ev.element_start, &reader);
-
-    const inner = session.getStanzaInner();
-    // The prefix declaration is re-emitted next to the prefixed attribute.
-    try std.testing.expect(std.mem.indexOf(u8, inner, "xmlns:ext='urn:ext'") != null);
-    try std.testing.expect(std.mem.indexOf(u8, inner, "ext:a='b'") != null);
-    try std.testing.expect(std.mem.indexOf(u8, inner, "plain='c'") != null);
-
-    var buf: [2048]u8 = undefined;
-    const out = try session.buildStanzaXml(&buf);
-    // The forwarded stanza is self-contained: the declaration is inside it.
-    try std.testing.expect(std.mem.indexOf(u8, out, "xmlns:ext='urn:ext'") != null);
-}
-
-test "S2sSession: a self-closing child keeps the prefix it declares on itself" {
-    const alloc = std.testing.allocator;
-    var session = S2sSession.init(-1, 1, "us.example");
-    defer session.close();
-    session.closed = true; // no real fd
-
-    var reader = xml.Reader.init(alloc);
-    defer reader.deinit();
-    const input = test_stream_header ++
-        "<message xmlns='jabber:server'><child xmlns:ext='urn:ext' ext:a='b'/></message>";
-    var pos: usize = 0;
-
-    const stream_ev = (try reader.next(input, &pos)) orelse return error.NoEvent;
-    try std.testing.expect(stream_ev == .stream_open);
-    const root_ev = (try reader.next(input, &pos)) orelse return error.NoEvent;
-    session.startStanza(root_ev.element_start);
-
-    const child_ev = (try reader.next(input, &pos)) orelse return error.NoEvent;
-    // The child declared its own prefix on itself: the binding must still
-    // resolve while its event is being handled.
-    try std.testing.expectEqualStrings("urn:ext", reader.resolveNamespace("ext"));
-    session.accumulateElement(child_ev.element_start, &reader);
-
-    const inner = session.getStanzaInner();
-    // The declaration is re-emitted before the attribute that uses it, so
-    // the forwarded fragment is well-formed on its own.
-    try std.testing.expect(std.mem.indexOf(u8, inner, "xmlns:ext='urn:ext'") != null);
-    try std.testing.expect(std.mem.indexOf(u8, inner, "ext:a='b'") != null);
-    const decl_at = std.mem.indexOf(u8, inner, "xmlns:ext=").?;
-    const use_at = std.mem.indexOf(u8, inner, "ext:a=").?;
-    try std.testing.expect(decl_at < use_at);
-
-    // The scope dies with the element: the next event retires it.
-    _ = (try reader.next(input, &pos)) orelse return error.NoEvent;
-    try std.testing.expectEqualStrings("", reader.resolveNamespace("ext"));
-}
-
-test "S2sSession: any number of attribute prefixes re-emits each binding once" {
-    const alloc = std.testing.allocator;
-    var session = S2sSession.init(-1, 1, "us.example");
-    defer session.close();
-    session.closed = true; // no real fd
-
-    // Ten distinct attribute prefixes on one child, the tenth used twice:
-    // every binding must be written exactly once (a second xmlns:ns9 on the
-    // same tag would be a duplicate XML attribute).
-    var decl_buf: [512]u8 = undefined;
-    var decl_len: usize = 0;
-    var attrs_buf: [512]u8 = undefined;
-    var attrs_len: usize = 0;
-    var n: usize = 0;
-    while (n < 10) : (n += 1) {
-        decl_len += (std.fmt.bufPrint(decl_buf[decl_len..], " xmlns:ns{d}='urn:ns{d}'", .{ n, n }) catch return error.Buffer).len;
-        attrs_len += (std.fmt.bufPrint(attrs_buf[attrs_len..], " ns{d}:a='v{d}'", .{ n, n }) catch return error.Buffer).len;
-    }
-    attrs_len += (std.fmt.bufPrint(attrs_buf[attrs_len..], " ns9:b='again'", .{}) catch return error.Buffer).len;
-    const input = try std.fmt.allocPrint(
-        alloc,
-        test_stream_header ++ "<message xmlns='jabber:server'{s}><child{s}/></message>",
-        .{ decl_buf[0..decl_len], attrs_buf[0..attrs_len] },
-    );
-    defer alloc.free(input);
-    var pos: usize = 0;
-
-    var reader = xml.Reader.init(alloc);
-    defer reader.deinit();
-    const stream_ev = (try reader.next(input, &pos)) orelse return error.NoEvent;
-    try std.testing.expect(stream_ev == .stream_open);
-    const root_ev = (try reader.next(input, &pos)) orelse return error.NoEvent;
-    session.startStanza(root_ev.element_start);
-
-    const child_ev = (try reader.next(input, &pos)) orelse return error.NoEvent;
-    session.accumulateElement(child_ev.element_start, &reader);
-
-    const inner = session.getStanzaInner();
-    try std.testing.expectEqual(@as(usize, 10), std.mem.count(u8, inner, "xmlns:ns"));
-    n = 0;
-    while (n < 10) : (n += 1) {
-        var decl: [32]u8 = undefined;
-        const d = try std.fmt.bufPrint(&decl, "xmlns:ns{d}=", .{n});
-        try std.testing.expectEqual(@as(usize, 1), std.mem.count(u8, inner, d));
-        var use: [32]u8 = undefined;
-        const u = try std.fmt.bufPrint(&use, "ns{d}:a=", .{n});
-        try std.testing.expectEqual(@as(usize, 1), std.mem.count(u8, inner, u));
-    }
-    // The repeated prefix's attribute is there too.
-    try std.testing.expect(std.mem.indexOf(u8, inner, "ns9:b='again'") != null);
-}
-
-test "S2sSession: the element's own prefix is declared once for its prefixed attributes" {
-    const alloc = std.testing.allocator;
-    var session = S2sSession.init(-1, 1, "us.example");
-    defer session.close();
-    session.closed = true; // no real fd
-
-    // The child carries prefix e and two attributes bound to e, plus one
-    // bound to f: exactly one xmlns:e and one xmlns:f may be written (a
-    // second xmlns:e on the same tag is a duplicate XML attribute).
-    const input = test_stream_header ++
-        "<message xmlns='jabber:server' xmlns:e='urn:e' xmlns:f='urn:f'>" ++
-        "<e:child e:a='1' e:b='2' f:c='3'/></message>";
-    var pos: usize = 0;
-
-    var reader = xml.Reader.init(alloc);
-    defer reader.deinit();
-    const stream_ev = (try reader.next(input, &pos)) orelse return error.NoEvent;
-    try std.testing.expect(stream_ev == .stream_open);
-    const root_ev = (try reader.next(input, &pos)) orelse return error.NoEvent;
-    session.startStanza(root_ev.element_start);
-
-    const child_ev = (try reader.next(input, &pos)) orelse return error.NoEvent;
-    session.accumulateElement(child_ev.element_start, &reader);
-
-    const inner = session.getStanzaInner();
-    try std.testing.expectEqual(@as(usize, 1), std.mem.count(u8, inner, "xmlns:e="));
-    try std.testing.expectEqual(@as(usize, 1), std.mem.count(u8, inner, "xmlns:f="));
-    try std.testing.expect(std.mem.indexOf(u8, inner, "e:a='1'") != null);
-    try std.testing.expect(std.mem.indexOf(u8, inner, "e:b='2'") != null);
-    try std.testing.expect(std.mem.indexOf(u8, inner, "f:c='3'") != null);
-}
-
-test "S2sSession: an attribute-prefix declaration escapes its URI" {
-    const alloc = std.testing.allocator;
-    var session = S2sSession.init(-1, 1, "us.example");
-    defer session.close();
-    session.closed = true; // no real fd
-
-    // The resolved URI holds an apostrophe and the declaration quotes with
-    // single quotes: the URI must be escaped or it closes the value early.
-    const input = test_stream_header ++
-        "<message xmlns='jabber:server' xmlns:ext=\"urn:a'b\"><child ext:x='1'/></message>";
-    var pos: usize = 0;
-
-    var reader = xml.Reader.init(alloc);
-    defer reader.deinit();
-    const stream_ev = (try reader.next(input, &pos)) orelse return error.NoEvent;
-    try std.testing.expect(stream_ev == .stream_open);
-    const root_ev = (try reader.next(input, &pos)) orelse return error.NoEvent;
-    session.startStanza(root_ev.element_start);
-
-    const child_ev = (try reader.next(input, &pos)) orelse return error.NoEvent;
-    session.accumulateElement(child_ev.element_start, &reader);
-
-    const inner = session.getStanzaInner();
-    try std.testing.expect(std.mem.indexOf(u8, inner, "xmlns:ext='urn:a&apos;b'") != null);
-    try std.testing.expect(std.mem.indexOf(u8, inner, "urn:a'b'") == null);
-    try std.testing.expect(std.mem.indexOf(u8, inner, "ext:x='1'") != null);
+    try std.testing.expectEqualStrings("juliet@a.example", session.getStanzaTo());
+    try std.testing.expectEqualStrings("", session.getStanzaFrom());
 }

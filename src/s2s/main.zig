@@ -2158,10 +2158,10 @@ fn validateInboundAddress(local_domain: []const u8, muc_host: ?[]const u8, auth_
     return .host_unknown;
 }
 
-/// Forward a fully accumulated inbound stanza to xmppd-core via IPC.
+/// Forward a complete inbound stanza to xmppd-core via IPC.
 ///
 /// closeInbound frees the session; every reject path resets the stanza
-/// accumulator before closing, so no deferred reset can touch freed
+/// root state before closing, so no deferred reset can touch freed
 /// memory (S2).
 fn dispatchInboundStanza(daemon: *S2sDaemon, session: *S2sSession, reader: *XmlReader, batch: *ChangeList) void {
     const from = session.getStanzaFrom();
@@ -2669,16 +2669,6 @@ fn closeInboundWithStreamError(daemon: *S2sDaemon, batch: *ChangeList, slot: usi
     sendStreamError(session, err);
     _ = session.flushWrite() catch {};
     daemon.closeInbound(batch, slot);
-}
-
-/// Drop a stanza that overflowed the accumulator and fail the stream.
-/// A peer whose stanza we cannot relay is not a peer we can serve, and
-/// staying open would let it keep sending bytes we must parse and discard.
-fn closeBrokenStanza(daemon: *S2sDaemon, batch: *ChangeList, session: *S2sSession) void {
-    const slot = session.id;
-    log.warn("inbound S2S id={d} stanza exceeds {d} bytes: policy-violation", .{ slot, session.stanza_inner_buf.len });
-    session.resetStanza();
-    closeInboundWithStreamError(daemon, batch, slot, .policy_violation);
 }
 
 fn handleInboundWritable(daemon: *S2sDaemon, batch: *ChangeList, slot: usize) void {
@@ -4454,6 +4444,42 @@ test "S2sDaemon: X1 inbound stanza forwarding preserves exact wire bytes" {
     try std.testing.expectEqualStrings(stanza, msg.s2s_inbound.stanza_xml);
 }
 
+test "S2sDaemon: X1 an inherited extension prefix is bound on the forwarded root" {
+    const alloc = std.testing.allocator;
+    var daemon = try S2sDaemon.init(alloc, "a.example");
+    defer daemon.deinit();
+    const peer_fd = try attachInboundSocketpairForTest(&daemon, 0);
+    defer posix.close(peer_fd);
+
+    var ipc_fds: [2]posix.fd_t = undefined;
+    if (std.c.socketpair(std.c.AF.UNIX, std.c.SOCK.STREAM | std.c.SOCK.NONBLOCK, 0, &ipc_fds) != 0) {
+        return error.SocketPairFailed;
+    }
+    defer posix.close(ipc_fds[1]);
+    daemon.ipc.clients[0] = .{
+        .fd = ipc_fds[0],
+        .alloc = alloc,
+        .active = true,
+    };
+
+    var scratch: [8]posix.Kevent = undefined;
+    var batch = ChangeList.init(&scratch);
+    const stream_open = "<stream:stream xmlns='jabber:server' xmlns:stream='http://etherx.jabber.org/streams' xmlns:ext='urn:ext' from='b.example' to='a.example' version='1.0'>";
+    try feedInboundForTest(&daemon, &batch, peer_fd, stream_open);
+    daemon.getInbound(0).?.stream.setAuthenticated();
+    try std.testing.expect(daemon.getInbound(0).?.addAuthenticatedDomain("b.example"));
+
+    try feedInboundForTest(&daemon, &batch, peer_fd, "<message from='bob@b.example' to='alice@a.example'><ext:child ext:a='1'><ext:leaf>exact  bytes</ext:leaf></ext:child></message>");
+
+    const ipc = daemon.ipc.getClient(0).?;
+    const frame = (try protocol.parseFrame(ipc.unsentBytes())) orelse return error.NoIPCFrame;
+    const msg = try protocol.decode(frame.payload);
+    try std.testing.expectEqualStrings(
+        "<message from='bob@b.example' to='alice@a.example' xmlns:ext='urn:ext'><ext:child ext:a='1'><ext:leaf>exact  bytes</ext:leaf></ext:child></message>",
+        msg.s2s_inbound.stanza_xml,
+    );
+}
+
 test "F6: inbound S2S stanza to= on the local domain is prepared before forwarding" {
     const alloc = std.testing.allocator;
     var daemon = try S2sDaemon.init(alloc, "localhost");
@@ -4487,8 +4513,10 @@ test "F6: inbound S2S stanza to= on the local domain is prepared before forwardi
     const msg = try protocol.decode(frame.payload);
     try std.testing.expectEqualStrings("naplestb@localhost", msg.s2s_inbound.to_jid);
     try std.testing.expectEqualStrings("Peer@Remote.Example", msg.s2s_inbound.from_jid);
-    try std.testing.expect(std.mem.indexOf(u8, msg.s2s_inbound.stanza_xml, "to='naplestb@localhost'") != null);
-    try std.testing.expect(std.mem.indexOf(u8, msg.s2s_inbound.stanza_xml, "from='Peer@Remote.Example'") != null);
+    try std.testing.expectEqualStrings(
+        "<message from='Peer@Remote.Example' to='naplestb@localhost'><body>hi</body></message>",
+        msg.s2s_inbound.stanza_xml,
+    );
 }
 
 test "F6: an unprepareable inbound to= drops only that stanza" {
