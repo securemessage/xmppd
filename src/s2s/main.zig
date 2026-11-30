@@ -6473,6 +6473,15 @@ fn waitHandshakePoolCompletion(pool: *handshake_pool_mod.Pool, timeout_ms: i64) 
     return false;
 }
 
+fn waitHandshakePoolActive(pool: *handshake_pool_mod.Pool, count: usize, timeout_ms: i64) bool {
+    const deadline = std.time.milliTimestamp() + timeout_ms;
+    while (std.time.milliTimestamp() < deadline) {
+        if (pool.lanes[0].active_count.load(.acquire) == count) return true;
+        std.Thread.yield() catch {};
+    }
+    return false;
+}
+
 fn occupyTestHandshakePool(pool: *handshake_pool_mod.Pool, ctx: SslContext, token: usize) !posix.fd_t {
     const fds = try makeS2sTestTcpPair();
     var tls = SslConn.initClient(ctx, fds[0], "localhost") catch |err| {
@@ -6517,6 +6526,10 @@ test "S2sDaemon: a full handshake pool backs off instead of closing the outbound
 
     const server_fd1 = try occupyTestHandshakePool(&pool, client_ctx, 1);
     defer posix.close(server_fd1);
+    // The first handoff must leave the admission queue before the second is
+    // submitted. Otherwise the test depends on the lane thread winning a
+    // scheduling race rather than on the intended active-plus-queue shape.
+    try std.testing.expect(waitHandshakePoolActive(&pool, 1, 1000));
     const server_fd2 = try occupyTestHandshakePool(&pool, client_ctx, 2);
     defer posix.close(server_fd2);
 
