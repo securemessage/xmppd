@@ -269,7 +269,7 @@ test "InviteStore: concurrent lanes consume a one-use invite exactly once" {
             if (entries.fetchAdd(1, .acq_rel) != 0) return;
             const deadline = std.time.milliTimestamp() + 50;
             while (entries.load(.acquire) < 2 and std.time.milliTimestamp() < deadline) {
-                std.Thread.yield() catch {};
+                if (std.Thread.yield()) |_| {} else |_| {}
             }
         }
     };
@@ -292,7 +292,7 @@ test "InviteStore: concurrent lanes consume a one-use invite exactly once" {
         fn run(s: *Store, arrivals: *std.atomic.Value(u32), flag: *std.atomic.Value(u32), out: *bool) void {
             _ = arrivals.fetchAdd(1, .acq_rel);
             while (flag.load(.acquire) == 0) std.atomic.spinLoopHint();
-            out.* = s.validate(std.heap.c_allocator, "INV-race") catch false;
+            out.* = if (s.validate(std.heap.c_allocator, "INV-race")) |valid| valid else |_| false;
         }
     };
 

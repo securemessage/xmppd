@@ -346,7 +346,11 @@ const TestInviteCtx = struct {
 fn testInviteValidate(raw_ctx: *anyopaque, code: []const u8) bool {
     const ctx: *TestInviteCtx = @ptrCast(@alignCast(raw_ctx));
     ctx.calls += 1;
-    return ctx.store.validate(ctx.allocator, code) catch false;
+    if (ctx.store.validate(ctx.allocator, code)) |valid| {
+        return valid;
+    } else |_| {
+        return false;
+    }
 }
 
 fn testInviteValidator(ctx: *TestInviteCtx) InviteValidator {
