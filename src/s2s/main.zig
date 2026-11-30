@@ -6502,14 +6502,17 @@ test "S2sDaemon: outbound DANE-TA accepts a leaf named only for the SRV target" 
 
     var peer_done = false;
     const deadline = std.time.milliTimestamp() + 5000;
-    while (!peer_done and conn.tls_state != .established and !conn.isFailed() and std.time.milliTimestamp() < deadline) {
+    while (!peer_done and std.time.milliTimestamp() < deadline) {
+        if (daemon.outbound[0] != conn) break;
+        if (conn.tls_state == .established or conn.isFailed()) break;
         if (!peer_done) {
             peer_done = (peer.doHandshake() catch break) == .complete;
         }
-        if (conn.tls_state != .established and !conn.isFailed()) {
+        if (daemon.outbound[0] == conn and conn.tls_state != .established and !conn.isFailed()) {
             continueOutboundTls(&daemon, &cl, 0, conn);
         }
     }
+    try std.testing.expect(daemon.outbound[0] == conn);
     if (conn.isFailed()) std.debug.print("SRV-target rig failed: {s}\n", .{conn.error_msg});
     try std.testing.expect(conn.tls_state == .established);
     try std.testing.expectEqual(connector_mod.DaneStatus.verified, conn.dane_status);
