@@ -273,6 +273,10 @@ pub const Server = struct {
     /// Process-wide F7 handshake pool and this worker's completion endpoint.
     handshake_pool: ?*handshake_pool_mod.Pool = null,
 
+    /// Multi-worker startup/teardown latch owned by main. When set, every
+    /// worker loop exits even if no process signal was the cause.
+    shared_shutdown: ?*std.atomic.Value(bool) = null,
+
     /// Test seam (T215): when set, the next TLS upgrade fails instead of
     /// starting a handshake, which exercises the teardown that frees the
     /// session. A real `upgradeToTls` failure needs `SSL_new` to run out of
@@ -1213,7 +1217,7 @@ pub const Server = struct {
         if (self.offline != null) try self.sm_drain_exec.start();
         defer self.sm_drain_exec.stop();
 
-        while (self.running) {
+        while (self.running and !self.sharedShutdownRequested()) {
             // Mark active before processing events (coalesced signaling)
             if (self.delivery_system) |ds| {
                 ds.getState(self.worker_id).setActive();
@@ -1330,6 +1334,11 @@ pub const Server = struct {
             .sm_drain_park_overflow = delivery_queue_mod.sm_drain_park_overflow.load(.monotonic),
             .sm_drain_overload_drops = delivery_queue_mod.sm_drain_overload_drops.load(.monotonic),
         });
+    }
+
+    fn sharedShutdownRequested(self: *const Server) bool {
+        const shutdown = self.shared_shutdown orelse return false;
+        return shutdown.load(.acquire);
     }
 
     /// Stop the server (callable from signal handler or test).
@@ -6089,6 +6098,226 @@ fn destroyPoolTestCompletion(comp: *handshake_pool_mod.Completion) void {
     comp.tls.conn.deinit();
     if (comp.fd >= 0) posix.close(comp.fd);
     comp.fd = -1;
+}
+
+const PoolEndpointState = struct { len: usize, reserved: usize };
+
+fn poolEndpointState(pool: *handshake_pool_mod.Pool, worker_id: u16) PoolEndpointState {
+    const ep = &pool.endpoints[worker_id];
+    ep.mutex.lock();
+    defer ep.mutex.unlock();
+    return .{ .len = ep.len, .reserved = ep.reserved };
+}
+
+fn waitPoolEndpointLen(pool: *handshake_pool_mod.Pool, worker_id: u16, want: usize) !void {
+    for (0..100_000) |_| {
+        if (poolEndpointState(pool, worker_id).len == want) return;
+        std.Thread.yield() catch {};
+    }
+    return error.TestUnexpectedResult;
+}
+
+fn waitPoolCompletion(pool: *handshake_pool_mod.Pool, worker_id: u16) !handshake_pool_mod.Completion {
+    for (0..100_000) |_| {
+        if (pool.popCompletion(worker_id)) |comp| return comp;
+        std.Thread.yield() catch {};
+    }
+    return error.TestUnexpectedResult;
+}
+
+fn waitLaneOccupancy(pool: *handshake_pool_mod.Pool, lane_index: usize, active: usize, queued: usize) !void {
+    for (0..100_000) |_| {
+        const lane = &pool.lanes[lane_index];
+        lane.mutex.lock();
+        const got_active = lane.active_count.load(.acquire);
+        const got_queued = lane.qlen;
+        lane.mutex.unlock();
+        if (got_active == active and got_queued == queued) return;
+        std.Thread.yield() catch {};
+    }
+    return error.TestUnexpectedResult;
+}
+
+/// Submit a server-side Unix-socketpair half to the pool. On success the
+/// pool owns fds[0] and the SSL object; the returned peer fd remains owned
+/// by the caller, or is -1 when close_peer already closed it.
+fn submitPoolServerHandshake(
+    pool: *handshake_pool_mod.Pool,
+    server_ctx: ssl.SslContext,
+    token_index: usize,
+    close_peer: bool,
+) !posix.fd_t {
+    const fds = try makeSocketPair();
+    errdefer posix.close(fds[0]);
+    var peer_open = true;
+    errdefer if (peer_open) posix.close(fds[1]);
+
+    var conn = try ssl.SslConn.init(server_ctx, fds[0]);
+    errdefer conn.deinit();
+    if (close_peer) {
+        posix.close(fds[1]);
+        peer_open = false;
+    }
+    try pool.submit(.{
+        .worker_id = 0,
+        .token_udata = Token.init(token_index, 1, token_kinds.session).toUdata(),
+        .fd = fds[0],
+        .tls = .{ .conn = conn },
+    });
+    return if (peer_open) fds[1] else -1;
+}
+
+fn failSecondLaneSpawn(lane_index: usize) bool {
+    return lane_index == 1;
+}
+
+test "F7 handshake pool completion credit backpressures an undrained worker" {
+    const allocator = std.testing.allocator;
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const pem_path = try connection_mod.makeTestPem(allocator, tmp.dir);
+    defer allocator.free(pem_path);
+    var server_ctx = try ssl.SslContext.initServer(pem_path, pem_path);
+    defer server_ctx.deinit();
+
+    var pool: handshake_pool_mod.Pool = undefined;
+    try pool.init(allocator, .{
+        .workers = 1,
+        .threads = 1,
+        .active_per_thread = 1,
+        .queue_per_thread = 1,
+        .timeout_ms = 2_000,
+    });
+    defer pool.deinit();
+    try pool.start();
+
+    const peer1 = try submitPoolServerHandshake(&pool, server_ctx, 1, false);
+    try waitLaneOccupancy(&pool, 0, 1, 0);
+    const peer2 = try submitPoolServerHandshake(&pool, server_ctx, 2, false);
+    posix.close(peer1);
+    posix.close(peer2);
+    try waitPoolEndpointLen(&pool, 0, 2);
+    try std.testing.expectEqual(PoolEndpointState{ .len = 2, .reserved = 2 }, poolEndpointState(&pool, 0));
+
+    // Both lane slots are free again, but both endpoint credits are still
+    // held by undrained completions. Admission must therefore stay closed.
+    try std.testing.expectError(error.PoolBusy, submitPoolServerHandshake(&pool, server_ctx, 3, true));
+
+    for (0..2) |_| {
+        var comp = try waitPoolCompletion(&pool, 0);
+        try std.testing.expect(!comp.ok);
+        destroyPoolTestCompletion(&comp);
+    }
+    try std.testing.expectEqual(PoolEndpointState{ .len = 0, .reserved = 0 }, poolEndpointState(&pool, 0));
+
+    // Consumption releases credit, so a later job is admitted and also gets
+    // a terminal failure completion instead of being dropped at a full ring.
+    _ = try submitPoolServerHandshake(&pool, server_ctx, 3, true);
+    var comp = try waitPoolCompletion(&pool, 0);
+    try std.testing.expect(!comp.ok);
+    try std.testing.expectEqual(Token.init(3, 1, token_kinds.session).toUdata(), comp.token_udata);
+    destroyPoolTestCompletion(&comp);
+    try std.testing.expectEqual(@as(u64, 0), pool.counters.completion_ring_full.load(.monotonic));
+}
+
+test "F7 handshake pool lane wait failure returns terminal failure completions" {
+    const allocator = std.testing.allocator;
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const pem_path = try connection_mod.makeTestPem(allocator, tmp.dir);
+    defer allocator.free(pem_path);
+    var server_ctx = try ssl.SslContext.initServer(pem_path, pem_path);
+    defer server_ctx.deinit();
+
+    var pool: handshake_pool_mod.Pool = undefined;
+    try pool.init(allocator, .{
+        .workers = 1,
+        .threads = 1,
+        .active_per_thread = 1,
+        .queue_per_thread = 1,
+        .timeout_ms = 2_000,
+    });
+    defer pool.deinit();
+    try pool.start();
+
+    const peer1 = try submitPoolServerHandshake(&pool, server_ctx, 1, false);
+    defer posix.close(peer1);
+    const peer2 = try submitPoolServerHandshake(&pool, server_ctx, 2, false);
+    defer posix.close(peer2);
+    try waitLaneOccupancy(&pool, 0, 1, 1);
+
+    pool.lanes[0].test_wait_error.store(true, .release);
+    pool.lanes[0].loop.waker().notify() catch {};
+
+    var saw1 = false;
+    var saw2 = false;
+    for (0..2) |_| {
+        var comp = try waitPoolCompletion(&pool, 0);
+        try std.testing.expect(!comp.ok);
+        const token = Token.fromUdata(comp.token_udata);
+        if (token.index == 1) saw1 = true;
+        if (token.index == 2) saw2 = true;
+        destroyPoolTestCompletion(&comp);
+    }
+    try std.testing.expect(saw1 and saw2);
+    try std.testing.expect(pool.lanes[0].failed.load(.acquire));
+    try std.testing.expect(pool.counters.failed.load(.monotonic) >= 2);
+    try std.testing.expectEqual(PoolEndpointState{ .len = 0, .reserved = 0 }, poolEndpointState(&pool, 0));
+
+    // The dead lane is removed from admission instead of accepting jobs it
+    // can never drain.
+    try std.testing.expectError(error.PoolStopped, submitPoolServerHandshake(&pool, server_ctx, 3, true));
+}
+
+test "F7 handshake pool partial lane allocation rolls back the current lane" {
+    var failing = std.testing.FailingAllocator.init(std.testing.allocator, .{ .fail_index = 4 });
+    var pool: handshake_pool_mod.Pool = undefined;
+    try std.testing.expectError(error.OutOfMemory, pool.init(failing.allocator(), .{
+        .workers = 1,
+        .threads = 1,
+        .active_per_thread = 1,
+        .queue_per_thread = 1,
+    }));
+}
+
+test "F7 handshake pool loop init failure is synchronous and clean" {
+    var failing = std.testing.FailingAllocator.init(std.testing.allocator, .{});
+    var pool: handshake_pool_mod.Pool = undefined;
+    try pool.init(failing.allocator(), .{
+        .workers = 1,
+        .threads = 1,
+        .active_per_thread = 1,
+        .queue_per_thread = 1,
+    });
+    failing.fail_index = failing.alloc_index;
+    try std.testing.expectError(error.OutOfMemory, pool.start());
+    try std.testing.expectEqual(@as(usize, 0), pool.loops_initialized);
+    pool.deinit();
+}
+
+test "F7 handshake pool partial spawn joins lanes before loop teardown" {
+    var pool: handshake_pool_mod.Pool = undefined;
+    try pool.init(std.testing.allocator, .{
+        .workers = 1,
+        .threads = 2,
+        .active_per_thread = 1,
+        .queue_per_thread = 1,
+    });
+    handshake_pool_mod.test_hooks.spawn_hook = failSecondLaneSpawn;
+    defer handshake_pool_mod.test_hooks.spawn_hook = null;
+    try std.testing.expectError(error.SystemResources, pool.start());
+    try std.testing.expectEqual(@as(usize, 0), pool.loops_initialized);
+    for (pool.lanes) |lane| try std.testing.expect(lane.thread == null);
+    pool.deinit();
+}
+
+test "Server: shared shutdown latch exits before the first event-loop wait" {
+    var server: Server = undefined;
+    try server.init("localhost", "127.0.0.1", 0, std.testing.allocator);
+    defer server.deinit();
+    var shutdown = std.atomic.Value(bool).init(true);
+    server.shared_shutdown = &shutdown;
+    try server.run();
 }
 
 test "F7 handshake pool completes a server handshake off the caller thread" {

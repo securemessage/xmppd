@@ -487,6 +487,14 @@ pub const Loop = struct {
         return self.now_ms_;
     }
 
+    /// Transfer ownership to the current thread before the loop's first
+    /// consumer-side use. Handshake lanes allocate their loops on the main
+    /// thread so cross-thread wake publication is valid before spawn, then
+    /// adopt them on the lane thread that will perform every loop operation.
+    pub fn adoptForCurrentThread(self: *Loop) void {
+        self.owner_tid = std.Thread.getCurrentId();
+    }
+
     /// The cross-thread wake handle. Producers join the pointer before the
     /// loop is torn down; `notify` is the only call made off-thread.
     pub fn waker(self: *Loop) *wake_mod.Wake {

@@ -35,7 +35,7 @@ The handoff sequence is strict:
 2. The worker creates the server `SSL` object from the process-shared context.
 3. The worker stages deletion of the fd read and write knotes, moves fd and TLS object into the job, and submits it. If admission is refused the session fails closed.
 4. The pool lane promotes queued jobs only up to its active concurrency bound. Each active job gets one lifecycle deadline. Handshake steps run on the lane thread.
-5. Completion detaches the fd from the lane loop before posting the result. The completion queue is bounded by total in-flight capacity, so a completion cannot allocate or grow without bound.
+5. Completion detaches the fd from the lane loop before posting the result. Submission reserves one slot in the destination worker's bounded completion ring and holds that credit until the worker pops the result, so every accepted job has space for exactly one terminal completion.
 6. The worker drains its completion pipe, validates the session token generation, and either adopts the fd/TLS object or destroys it as stale.
 
 A session closing mid-handshake does not close the fd: ownership already moved to the job. This avoids the unsafe pair of a pool thread dereferencing freed session memory and a worker closing an fd still registered in another kqueue. Token invalidation is only a routing decision, not a memory-safety mechanism.
@@ -100,8 +100,9 @@ The tests must fail when any of these regressions return:
 - **Admission full:** close the STARTTLS session and count the refusal. The rest of the worker is unaffected.
 - **Handshake timeout:** the lane completes the job as failed after its deadline; no timer drives I/O.
 - **Peer disconnect:** the handshake fails on the lane and follows the normal failure completion.
+- **Lane loop failure:** a runtime lane failure retires that lane from admission and returns failure completions for every job it had already accepted. Process shutdown is different: queued and active jobs are destroyed directly because workers are also stopping.
 - **Worker exits before completion:** pool shutdown destroys queued and active jobs directly. No completion is posted to a dead worker.
-- **Completion pipe backpressure:** pipe bytes are only a coalesced wake. A full pipe is harmless because the worker drains the bounded completion ring until empty.
+- **Completion pipe backpressure:** pipe bytes are only a coalesced wake. A full pipe is harmless because the worker drains the bounded completion ring until empty. Ring space itself is guaranteed by the completion credit reserved at submission.
 - **fd number reuse:** the fd is never closed while registered in a lane loop. Completion detaches before handback, and the worker re-registers only after ownership returns.
 
 ## 7. Evidence snapshot

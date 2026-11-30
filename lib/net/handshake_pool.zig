@@ -6,10 +6,17 @@
 //! object is shared concurrently: ownership transfers with the job.
 
 const std = @import("std");
+const builtin = @import("builtin");
 const posix = std.posix;
 const net = @import("net");
 
 const log = std.log.scoped(.handshake_pool);
+
+pub const test_hooks = if (builtin.is_test) struct {
+    /// Return true to make the next lane spawn fail. Test-only fault
+    /// injection for startup cleanup; never present in production binaries.
+    pub var spawn_hook: ?*const fn (lane_index: usize) bool = null;
+} else struct {};
 
 pub const Error = error{
     PoolBusy,
@@ -75,7 +82,10 @@ const Lane = struct {
     active_count: std.atomic.Value(usize) = std.atomic.Value(usize).init(0),
     loop: net.Loop = undefined,
     ready: std.atomic.Value(bool) = std.atomic.Value(bool).init(false),
-    init_failed: std.atomic.Value(bool) = std.atomic.Value(bool).init(false),
+    failed: std.atomic.Value(bool) = std.atomic.Value(bool).init(false),
+    /// Test seam: a lane consumes this once before wait() and takes the
+    /// runtime wait-failure drain. Never set in production.
+    test_wait_error: std.atomic.Value(bool) = std.atomic.Value(bool).init(false),
     stopping: *std.atomic.Value(bool),
     pool: *Pool,
     thread: ?std.Thread = null,
@@ -90,6 +100,10 @@ const Endpoint = struct {
     ring: []Completion,
     head: usize = 0,
     len: usize = 0,
+    /// Accepted jobs whose terminal completion belongs to this worker. A
+    /// credit is held from submit until the completion is popped, or until
+    /// the job is rolled back locally before a completion exists.
+    reserved: usize = 0,
     read_fd: posix.fd_t = -1,
     write_fd: posix.fd_t = -1,
 };
@@ -101,6 +115,7 @@ pub const Pool = struct {
     endpoints: []Endpoint,
     stopping: std.atomic.Value(bool) = std.atomic.Value(bool).init(false),
     started: bool = false,
+    loops_initialized: usize = 0,
     next_lane: std.atomic.Value(usize) = std.atomic.Value(usize).init(0),
     counters: Counters = .{},
 
@@ -138,11 +153,16 @@ pub const Pool = struct {
             gpa.free(lane.active);
         };
         for (lanes) |*lane| {
+            const queue = try gpa.alloc(Job, options.queue_per_thread);
+            const active = gpa.alloc(Active, options.active_per_thread) catch |err| {
+                gpa.free(queue);
+                return err;
+            };
             lane.* = .{
                 .gpa = gpa,
                 .timeout_ms = options.timeout_ms,
-                .queue = try gpa.alloc(Job, options.queue_per_thread),
-                .active = try gpa.alloc(Active, options.active_per_thread),
+                .queue = queue,
+                .active = active,
                 .stopping = &self.stopping,
                 .pool = self,
             };
@@ -153,27 +173,41 @@ pub const Pool = struct {
 
     pub fn start(self: *Pool) Error!void {
         if (self.started) return;
+        if (self.loops_initialized == 0) {
+            for (self.lanes) |*lane| {
+                initLaneLoop(lane) catch |err| {
+                    self.deinitLoops();
+                    return err;
+                };
+                self.loops_initialized += 1;
+            }
+        }
+
         var spawned: usize = 0;
         errdefer {
             self.stopping.store(true, .release);
             for (self.lanes[0..spawned]) |*lane| lane.wakePtr().notify() catch {};
-            for (self.lanes[0..spawned]) |*lane| if (lane.thread) |t| t.join();
+            for (self.lanes[0..spawned]) |*lane| {
+                if (lane.thread) |t| {
+                    t.join();
+                    lane.thread = null;
+                }
+            }
+            self.deinitLoops();
+            self.stopping.store(false, .release);
         }
         for (self.lanes, 0..) |*lane, i| {
-            lane.thread = std.Thread.spawn(.{}, laneMain, .{lane}) catch |err| switch (err) {
-                else => return error.SystemResources,
-            };
+            lane.ready.store(false, .release);
+            lane.failed.store(false, .release);
+            lane.thread = spawnLaneThread(lane, i) catch return error.SystemResources;
             spawned = i + 1;
         }
         var spins: usize = 0;
         while (true) {
             var ready_count: usize = 0;
-            var failed = false;
             for (self.lanes) |*lane| {
                 if (lane.ready.load(.acquire)) ready_count += 1;
-                if (lane.init_failed.load(.acquire)) failed = true;
             }
-            if (failed) return error.SystemResources;
             if (ready_count == self.lanes.len) break;
             spins += 1;
             if (spins > 100_000) return error.SystemResources;
@@ -183,16 +217,23 @@ pub const Pool = struct {
     }
 
     pub fn deinit(self: *Pool) void {
-        if (self.started) {
+        if (self.loops_initialized != 0) {
             self.stopping.store(true, .release);
-            for (self.lanes) |*lane| lane.wakePtr().notify() catch {};
-            for (self.lanes) |*lane| if (lane.thread) |t| t.join();
+            for (self.lanes[0..self.loops_initialized]) |*lane| lane.wakePtr().notify() catch {};
+            for (self.lanes) |*lane| {
+                if (lane.thread) |t| {
+                    t.join();
+                    lane.thread = null;
+                }
+            }
+            self.deinitLoops();
         }
         for (0..self.options.workers) |worker_id| {
             while (self.popCompletion(@intCast(worker_id))) |comp| {
                 var owned = comp;
                 destroyOwned(owned.fd, &owned.tls);
             }
+            std.debug.assert(self.endpoints[worker_id].reserved == 0);
         }
         for (self.lanes) |*lane| {
             self.gpa.free(lane.queue);
@@ -207,6 +248,13 @@ pub const Pool = struct {
         self.* = undefined;
     }
 
+    fn deinitLoops(self: *Pool) void {
+        while (self.loops_initialized > 0) {
+            self.loops_initialized -= 1;
+            self.lanes[self.loops_initialized].loop.deinit(self.gpa);
+        }
+    }
+
     pub fn completionFd(self: *const Pool, worker_id: u16) posix.fd_t {
         return self.endpoints[worker_id].read_fd;
     }
@@ -218,13 +266,25 @@ pub const Pool = struct {
             _ = self.counters.refused.fetchAdd(1, .monotonic);
             return error.PoolStopped;
         }
+        if (job.worker_id >= self.endpoints.len) {
+            _ = self.counters.refused.fetchAdd(1, .monotonic);
+            return error.Unexpected;
+        }
+        if (!self.reserveCompletionCredit(job.worker_id)) {
+            _ = self.counters.refused.fetchAdd(1, .monotonic);
+            return error.PoolBusy;
+        }
+
         const cap = self.options.active_per_thread + self.options.queue_per_thread;
         const base = self.next_lane.fetchAdd(1, .monotonic) % self.lanes.len;
+        var live_lane_seen = false;
         for (0..self.lanes.len) |off| {
             const lane = &self.lanes[(base + off) % self.lanes.len];
             lane.mutex.lock();
+            const lane_failed = lane.failed.load(.acquire);
+            if (!lane_failed) live_lane_seen = true;
             const occupied = lane.active_count.load(.acquire) + lane.qlen;
-            if (occupied < cap and lane.qlen < lane.queue.len) {
+            if (!lane_failed and occupied < cap and lane.qlen < lane.queue.len) {
                 const at = (lane.qhead + lane.qlen) % lane.queue.len;
                 lane.queue[at] = job;
                 lane.qlen += 1;
@@ -236,14 +296,16 @@ pub const Pool = struct {
                 } else |_| {
                     lane.qlen -= 1;
                     lane.mutex.unlock();
+                    self.releaseCompletionCredit(job.worker_id);
                     _ = self.counters.refused.fetchAdd(1, .monotonic);
                     return error.PoolStopped;
                 }
             }
             lane.mutex.unlock();
         }
+        self.releaseCompletionCredit(job.worker_id);
         _ = self.counters.refused.fetchAdd(1, .monotonic);
-        return error.PoolBusy;
+        return if (live_lane_seen) error.PoolBusy else error.PoolStopped;
     }
 
     /// Pop one completion for a worker. The caller owns fd and tls in the
@@ -256,17 +318,36 @@ pub const Pool = struct {
         const out = ep.ring[ep.head];
         ep.head = (ep.head + 1) % ep.ring.len;
         ep.len -= 1;
+        std.debug.assert(ep.reserved > 0);
+        ep.reserved -= 1;
         return out;
     }
 
-    fn pushCompletion(self: *Pool, completion: Completion) bool {
+    fn reserveCompletionCredit(self: *Pool, worker_id: u16) bool {
+        const ep = &self.endpoints[worker_id];
+        ep.mutex.lock();
+        defer ep.mutex.unlock();
+        if (ep.reserved == ep.ring.len) return false;
+        ep.reserved += 1;
+        return true;
+    }
+
+    fn releaseCompletionCredit(self: *Pool, worker_id: u16) void {
+        const ep = &self.endpoints[worker_id];
+        ep.mutex.lock();
+        defer ep.mutex.unlock();
+        std.debug.assert(ep.reserved > 0);
+        ep.reserved -= 1;
+    }
+
+    /// Post the terminal result reserved for one accepted job. Credit
+    /// accounting makes space a structural invariant: a completion still
+    /// owns its endpoint slot until popCompletion releases the credit.
+    fn pushCompletion(self: *Pool, completion: Completion) void {
         const ep = &self.endpoints[completion.worker_id];
         ep.mutex.lock();
-        if (ep.len == ep.ring.len) {
-            ep.mutex.unlock();
-            _ = self.counters.completion_ring_full.fetchAdd(1, .monotonic);
-            return false;
-        }
+        std.debug.assert(ep.len < ep.ring.len);
+        std.debug.assert(ep.len < ep.reserved);
         const at = (ep.head + ep.len) % ep.ring.len;
         ep.ring[at] = completion;
         ep.len += 1;
@@ -279,7 +360,6 @@ pub const Pool = struct {
             }
             break :blk 0;
         };
-        return true;
     }
 };
 
@@ -307,21 +387,57 @@ fn destroyOwned(fd: posix.fd_t, tls: *net.Tls) void {
     if (fd >= 0) posix.close(fd);
 }
 
-fn laneMain(lane: *Lane) void {
+fn destroyAcceptedJob(lane: *Lane, job: Job) void {
+    var tls = job.tls;
+    destroyOwned(job.fd, &tls);
+    lane.pool.releaseCompletionCredit(job.worker_id);
+}
+
+fn failQueuedJob(lane: *Lane, job: Job) void {
+    _ = lane.pool.counters.failed.fetchAdd(1, .monotonic);
+    lane.pool.pushCompletion(.{
+        .worker_id = job.worker_id,
+        .token_udata = job.token_udata,
+        .fd = job.fd,
+        .tls = job.tls,
+        .ok = false,
+        .timed_out = false,
+    });
+}
+
+fn initLaneLoop(lane: *Lane) Error!void {
     const options: net.LoopOptions = .{
         .handles_max = @intCast(lane.active.len),
         .timers_max = @intCast(lane.active.len),
         .events_max = @intCast(@min(lane.active.len * 2 + 2, 256)),
     };
-    lane.loop.init(lane.gpa, &options) catch {
-        lane.init_failed.store(true, .release);
-        lane.ready.store(true, .release);
-        return;
-    };
+    try lane.loop.init(lane.gpa, &options);
+}
+
+fn spawnLaneThread(lane: *Lane, lane_index: usize) error{SystemResources}!std.Thread {
+    if (builtin.is_test) {
+        if (test_hooks.spawn_hook) |hook| {
+            if (hook(lane_index)) return error.SystemResources;
+        }
+    }
+    return std.Thread.spawn(.{}, laneMain, .{lane}) catch return error.SystemResources;
+}
+
+fn laneMain(lane: *Lane) void {
+    lane.loop.adoptForCurrentThread();
     lane.ready.store(true, .release);
 
+    var runtime_wait_failure = false;
     while (!lane.stopping.load(.acquire) or lane.active_count.load(.acquire) != 0 or queuedLen(lane) != 0) {
+        if (lane.test_wait_error.swap(false, .acq_rel)) {
+            runtime_wait_failure = !lane.stopping.load(.acquire);
+            lane.failed.store(true, .release);
+            log.warn("handshake lane wait failed: injected test fault", .{});
+            break;
+        }
         lane.loop.wait() catch |err| {
+            runtime_wait_failure = !lane.stopping.load(.acquire);
+            lane.failed.store(true, .release);
             log.err("handshake lane wait failed: {s}", .{@errorName(err)});
             break;
         };
@@ -337,17 +453,21 @@ fn laneMain(lane: *Lane) void {
         promoteQueued(lane);
     }
 
-    // Shutdown owns every remaining job directly. Workers are already stopping
-    // or stopped, so no completion is posted across a dying loop boundary.
+    // A runtime wait failure is not process shutdown: every accepted job
+    // still owes its worker a terminal failure result. Ordinary shutdown
+    // destroys remaining jobs locally because the workers are stopping or
+    // already stopped and cannot consume completions.
     for (lane.active, 0..) |*a, idx| {
         if (!a.used) continue;
-        finishActive(lane, idx, null);
+        finishActive(lane, idx, if (runtime_wait_failure) false else null);
     }
     while (popQueued(lane)) |job| {
-        var tls = job.tls;
-        destroyOwned(job.fd, &tls);
+        if (runtime_wait_failure) {
+            failQueuedJob(lane, job);
+        } else {
+            destroyAcceptedJob(lane, job);
+        }
     }
-    lane.loop.deinit(lane.gpa);
 }
 
 fn laneToken(idx: usize, gen: u24) net.Token {
@@ -420,8 +540,7 @@ fn promoteQueued(lane: *Lane) void {
         }
         const i = idx orelse {
             lane.active_count.store(lane.active_count.load(.acquire) - 1, .release);
-            var tls = job.tls;
-            destroyOwned(job.fd, &tls);
+            destroyAcceptedJob(lane, job);
             continue;
         };
         var a = &lane.active[i];
@@ -496,12 +615,10 @@ fn finishActive(lane: *Lane, idx: usize, ok: ?bool) void {
         } else {
             _ = lane.pool.counters.failed.fetchAdd(1, .monotonic);
         }
-        if (!lane.pool.pushCompletion(completion)) {
-            var tls = completion.tls;
-            destroyOwned(completion.fd, &tls);
-        }
+        lane.pool.pushCompletion(completion);
     } else {
         var tls = job.tls;
         tls.conn.deinit();
+        lane.pool.releaseCompletionCredit(job.worker_id);
     }
 }

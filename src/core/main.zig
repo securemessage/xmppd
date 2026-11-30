@@ -334,6 +334,7 @@ pub fn main() !void {
         .scram_exchange_slots = v.core.scram_exchange_slots,
         .shared_ssl_ctx = shared_ssl_ctx,
         .handshake_pool = if (handshake_pool_enabled) &handshake_pool else null,
+        .shutdown = std.atomic.Value(bool).init(false),
         .allocator = allocator,
     };
 
@@ -360,15 +361,23 @@ pub fn main() !void {
     var worker_args: [MAX_LISTEN_FDS]WorkerArgs = undefined;
 
     var spawned: usize = 0;
+    errdefer {
+        requestWorkerShutdown(&ctx);
+        for (threads[0..spawned]) |thread| thread.join();
+    }
+
+    var spawn_failed = false;
     var i: usize = 0;
     while (i < listen_fd_count - 1) : (i += 1) {
         worker_args[i] = .{ .fd = listen_fds[i], .worker_id = i, .ctx = &ctx };
         threads[i] = std.Thread.spawn(.{}, workerThread, .{&worker_args[i]}) catch |err| {
             log.err("failed to spawn worker thread {d}: {}", .{ i, err });
+            spawn_failed = true;
             break;
         };
         spawned += 1;
     }
+    if (spawn_failed) return error.SystemResources;
 
     // Main thread runs the last worker
     log.info("main thread running worker {d}", .{listen_fd_count - 1});
@@ -480,6 +489,7 @@ const WorkerCtx = struct {
     scram_exchange_slots: usize,
     shared_ssl_ctx: ?ssl.SslContext,
     handshake_pool: ?*handshake_pool_mod.Pool,
+    shutdown: std.atomic.Value(bool),
     allocator: std.mem.Allocator,
 };
 
@@ -500,9 +510,37 @@ fn archiveWriterMain(queue: *ArchiveWriteQueue, store: *archive_store_mod.Archiv
     log.info("archive writer thread exiting", .{});
 }
 
+/// Stop every worker loop after a partial multi-worker startup failure.
+/// The atomic covers workers that have not entered run() yet; pipe wakes
+/// cover workers already blocked in kevent.
+fn requestWorkerShutdown(ctx: *WorkerCtx) void {
+    ctx.shutdown.store(true, .release);
+    if (ctx.delivery_system) |ds| {
+        var worker_id: u16 = 0;
+        while (worker_id < ds.worker_count) : (worker_id += 1) {
+            ds.wakeWorker(worker_id);
+        }
+    }
+}
+
+test "core worker shutdown request sets the latch and wakes every endpoint" {
+    var ds = try DeliverySystem.init(testing.allocator, 2);
+    defer ds.deinit();
+    var ctx: WorkerCtx = undefined;
+    ctx.shutdown = std.atomic.Value(bool).init(false);
+    ctx.delivery_system = &ds;
+
+    requestWorkerShutdown(&ctx);
+
+    try testing.expect(ctx.shutdown.load(.acquire));
+    try testing.expect(ds.getState(0).wake_pending.load(.seq_cst));
+    try testing.expect(ds.getState(1).wake_pending.load(.seq_cst));
+}
+
 /// Configure a Server instance with TLS, auth, S2S, roster, offline, archive, vcard, MUC, and session map.
 fn configureServer(server: *Server, ctx: *WorkerCtx, worker_id: u16) !void {
     server.worker_id = worker_id;
+    server.shared_shutdown = &ctx.shutdown;
     try server.configureSessionMap(ctx.session_map);
     server.sm_max_unacked_bytes = ctx.sm_max_unacked_bytes;
     const caps = @import("worker/worker.zig").caps_mod;
