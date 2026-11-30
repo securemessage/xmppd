@@ -656,7 +656,7 @@ pub const S2sDaemon = struct {
     /// connect error or the deadline advances to the next target, and an
     /// exhausted list fails the initiation as temporary.
     fn connectNextTarget(self: *S2sDaemon, batch: *ChangeList, conn: *OutboundConnection) void {
-        self.resetOutboundAttempt(conn);
+        self.resetOutboundAttempt(batch, conn);
         while (conn.next_idx < conn.targets.len) {
             const idx = conn.next_idx;
             const t = &conn.targets[idx];
@@ -818,10 +818,15 @@ pub const S2sDaemon = struct {
                 continue;
             }
             if (!stalled) {
-                if (conn.queueWrite(stanza.xml)) {
+                if (conn.queueStanzaWrite(self.allocator, stanza.origin_worker, stanza.from_jid, stanza.to_jid, stanza.xml)) {
                     stanza.deinit(self.allocator);
                     continue;
-                } else |_| {
+                } else |err| {
+                    if (err == error.OutOfMemory) {
+                        self.sendDeliveryFailed(batch, stanza.origin_worker, stanza.from_jid, stanza.to_jid, "internal-error");
+                        stanza.deinit(self.allocator);
+                        continue;
+                    }
                     // Backpressure, not a drop: the tail stays in order and
                     // the writable edge retries it (the structural answer is
                     // X1's bounded queue with delivery-failed, T278).
@@ -892,6 +897,16 @@ pub const S2sDaemon = struct {
         }
     }
 
+    /// Answer stanzas copied into the write buffer whose final byte the
+    /// write cursor never passed. Their order precedes every stanza still
+    /// in the pending queue.
+    fn failWriteCompletions(self: *S2sDaemon, batch: *ChangeList, conn: *OutboundConnection, reason: []const u8) void {
+        while (conn.popWriteCompletion()) |completion| {
+            self.sendDeliveryFailed(batch, completion.origin_worker, completion.from_jid, completion.to_jid, reason);
+            completion.deinit(self.allocator);
+        }
+    }
+
     /// The one outbound teardown path. Every queued stanza is answered
     /// exactly once, every pending dialback exchange receives a verdict,
     /// resolver/timer state is disarmed, fd-keyed staged changes are purged
@@ -900,6 +915,7 @@ pub const S2sDaemon = struct {
         self.cancelResolve(conn);
         self.clearConnectDeadline(batch, conn);
         self.clearRetryDeadline(batch, conn);
+        self.failWriteCompletions(batch, conn, stanza_reason);
         self.failQueuedStanzas(batch, conn, stanza_reason);
         for (0..conn.db_pending.len) |idx| {
             if (conn.db_pending[idx].in_use) handleDbVerifyResponse(self, batch, conn, idx, db_verdict);
@@ -960,7 +976,11 @@ pub const S2sDaemon = struct {
     /// Return one outbound conn to the pre-connect baseline while preserving
     /// domain-lifetime queued work. The XML parser is slot-owned, so its
     /// reset lives here rather than on the conn.
-    fn resetOutboundAttempt(self: *S2sDaemon, conn: *OutboundConnection) void {
+    fn resetOutboundAttempt(self: *S2sDaemon, batch: *ChangeList, conn: *OutboundConnection) void {
+        // A reset drops the wire buffer before its cursor can pass any
+        // unfinished stanza; those stanzas cannot safely be retried because
+        // a partial prefix may already have reached the peer.
+        self.failWriteCompletions(batch, conn, "write-failed");
         conn.resetAttemptState();
         if (self.findOutboundSlot(conn)) |slot| {
             if (self.outbound_readers[slot]) |reader| reader.reset();
@@ -977,7 +997,7 @@ pub const S2sDaemon = struct {
         if (conn.fd >= 0) self.abortConnectAttempt(batch, conn);
         self.clearConnectDeadline(batch, conn);
         self.clearRetryDeadline(batch, conn);
-        self.resetOutboundAttempt(conn);
+        self.resetOutboundAttempt(batch, conn);
         const now = self.now_ms();
         // Callback-only conns carry no stanza: stamp the queue so its
         // lifetime is still bounded.
@@ -5021,6 +5041,18 @@ fn makeBufferOnlyClientAt(daemon: *S2sDaemon, alloc: std.mem.Allocator, slot: us
     client.active = true;
 }
 
+/// Exactly one delivery-failed frame is queued, with the expected routing
+/// provenance. `consumed == bytes.len` catches both a missing suffix notice
+/// and a duplicate notice for a stanza already written.
+fn expectSingleDeliveryFailed(bytes: []const u8, reason: []const u8, from: []const u8, to: []const u8) !void {
+    const frame = (try protocol.parseFrame(bytes)) orelse return error.NoDeliveryFailedNotice;
+    try std.testing.expectEqual(bytes.len, frame.consumed);
+    const notice = try protocol.decode(frame.payload);
+    try std.testing.expectEqualStrings(reason, notice.s2s_delivery_failed.error_type);
+    try std.testing.expectEqualStrings(from, notice.s2s_delivery_failed.from_jid);
+    try std.testing.expectEqualStrings(to, notice.s2s_delivery_failed.to_jid);
+}
+
 test "S2sDaemon: worker hello maps a lane and replacement displaces the old lane" {
     const alloc = std.testing.allocator;
     var daemon = try S2sDaemon.init(alloc, "us.example");
@@ -5157,6 +5189,63 @@ test "S2sDaemon: writable tail teardown is terminal for writable dispatch" {
     try std.testing.expect(daemon.outbound[0] == null);
     try std.testing.expect(daemon.pool.connections.get("them.example") == null);
     try std.testing.expectEqual(@as(u64, 0), cl.closed_fd_skips);
+}
+
+test "S2sDaemon: teardown reports only stanzas the write cursor did not finish" {
+    const alloc = std.testing.allocator;
+    var daemon = try S2sDaemon.init(alloc, "us.example");
+    defer daemon.deinit();
+    makeBufferOnlyClientAt(&daemon, alloc, 0);
+    makeBufferOnlyClientAt(&daemon, alloc, 1);
+    daemon.ipc_slot_workers[0] = 0;
+    daemon.worker_ipc_slots[0] = 0;
+    daemon.ipc_slot_workers[1] = 1;
+    daemon.worker_ipc_slots[1] = 1;
+
+    var link = try makeTestTlsLink(&daemon, "them.example");
+    defer link.deinit();
+    const conn = link.conn;
+    conn.handleAuthSuccess();
+    daemon.outbound[0] = conn;
+
+    var scratch: [8]posix.Kevent = undefined;
+    var cl = ChangeList.init(&scratch);
+    try conn.queueStanza(alloc, 0, "written@us.example", "b@them.example", "<message><body>written</body></message>");
+    _ = daemon.flushOutboundStanzas(&cl, conn);
+    try std.testing.expectEqual(@as(usize, 0), conn.pendingCount());
+    try std.testing.expect(!conn.hasPendingWrite());
+    var wire: [2048]u8 = undefined;
+    try std.testing.expect(drainTlsPeer(&link.peer, &wire) > 0);
+
+    // The prefix is complete. A small kernel send buffer stalls the next
+    // TLS write with two suffix stanzas in the userspace buffer; teardown
+    // still owes each unfinished suffix exactly one failure notice.
+    const sndbuf: c_int = 1024;
+    try posix.setsockopt(conn.fd, posix.SOL.SOCKET, posix.SO.SNDBUF, std.mem.asBytes(&sndbuf));
+    const pad = try alloc.alloc(u8, 9000);
+    defer alloc.free(pad);
+    @memset(pad, 'x');
+    const big = try std.fmt.allocPrint(alloc, "<message to='b@them.example'><body>{s}</body></message>", .{pad});
+    defer alloc.free(big);
+    try conn.queueStanza(alloc, 1, "unsent1@us.example", "b@them.example", big);
+    try conn.queueStanza(alloc, 0, "unsent0@us.example", "b@them.example", "<message><body>zero</body></message>");
+    _ = daemon.flushOutboundStanzas(&cl, conn);
+    try std.testing.expect(conn.hasPendingWrite());
+    daemon.closeOutboundConn(&cl, conn);
+
+    try std.testing.expect(daemon.outbound[0] == null);
+    try expectSingleDeliveryFailed(
+        daemon.ipc.clients[0].unsentBytes(),
+        "remote-server-timeout",
+        "unsent0@us.example",
+        "b@them.example",
+    );
+    try expectSingleDeliveryFailed(
+        daemon.ipc.clients[1].unsentBytes(),
+        "remote-server-timeout",
+        "unsent1@us.example",
+        "b@them.example",
+    );
 }
 
 test "S2sDaemon: a failed conn is answered before a replacement is created" {
