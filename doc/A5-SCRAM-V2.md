@@ -262,9 +262,9 @@ Parked exchange state (per worker, bounded):
    architecture (core and auth are co-hosted by design).
 8. Expensive operations priced: verify cost is bounded and measured (A1 pool
    histogram + counters); admission control is policy.admit, unchanged.
-9. Overload: every table bounded; replay-cache probes stay O(1); a live
-   probe window refuses the verify with temporary-auth-failure rather than
-   evicting a live nonce or blocking.
+9. Overload: every table bounded; replay-cache insertion stays O(1). A probe
+   window of live tags refuses the verify with temporary-auth-failure rather
+   than evicting a live nonce or blocking.
 10. Measured: LG10k re-measure on this branch vs master is part of the
     deliverable (same rig as A1).
 
