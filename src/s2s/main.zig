@@ -4393,7 +4393,7 @@ test "S2sDaemon: X1 an over-16 KiB stanza is forwarded whole through IPC" {
 
     const prefix = "<message from='b.example' to='alice@a.example'><body>";
     const suffix = "</body></message>";
-    const payload = try alloc.alloc(u8, 18_000);
+    const payload = try alloc.alloc(u8, xml.max_item_bytes_authenticated);
     defer alloc.free(payload);
     @memcpy(payload[0..prefix.len], prefix);
     @memset(payload[prefix.len..][0 .. payload.len - prefix.len - suffix.len], 'x');
