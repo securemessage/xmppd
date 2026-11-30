@@ -928,8 +928,11 @@ pub const ConnectionPool = struct {
         remote_domain: []const u8,
     ) !*OutboundConnection {
         if (self.connections.get(remote_domain)) |conn| {
-            // If the existing connection has failed, remove and create fresh
+            // If the existing connection has failed, remove and create fresh.
+            // A failed conn that still carries work is not silent-reapable:
+            // only the daemon can answer its stanzas and dialback exchanges.
             if (conn.isFailed()) {
+                if (conn.pendingCount() > 0 or conn.hasPendingVerify()) return error.FailedConnectionPendingWork;
                 _ = self.connections.remove(remote_domain);
                 conn.deinit(self.allocator);
                 self.allocator.destroy(conn);

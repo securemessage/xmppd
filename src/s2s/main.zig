@@ -461,8 +461,10 @@ pub const S2sDaemon = struct {
             return;
         }
 
-        // Get or create outbound connection
-        const conn = self.pool.getOrCreate(self.local_domain, domain) catch {
+        // Get or create outbound connection. A failed conn is never
+        // silently reaped: its queued stanzas are answered before the
+        // replacement attempt is created.
+        const conn = self.getOrCreateOutbound(batch, domain) catch {
             self.sendDeliveryFailed(batch, origin_worker, from, to, "internal-error");
             return;
         };
@@ -834,10 +836,19 @@ pub const S2sDaemon = struct {
         if (kept == 0) conn.queue_started_ms = 0;
         _ = conn.flushWrite() catch {
             log.err("outbound write failed for {s}", .{conn.remote_domain});
+            conn.fail("write-failed");
+            self.closeOutboundConn(batch, conn);
+            return;
         };
         if (kept > 0 or conn.hasPendingWrite()) {
             if (self.findOutboundSlot(conn)) |slot| {
-                batch.addWriteOnce(conn.fd, OUTBOUND_UDATA_BASE + slot) catch {};
+                batch.addWriteOnce(conn.fd, OUTBOUND_UDATA_BASE + slot) catch {
+                    // With no writable edge the kept tail can never resume.
+                    log.err("outbound write re-arm failed for {s}", .{conn.remote_domain});
+                    conn.fail("write-failed");
+                    self.closeOutboundConn(batch, conn);
+                    return;
+                };
             }
         }
     }
@@ -871,6 +882,44 @@ pub const S2sDaemon = struct {
         if (self.outbound_gens[slot] == 0) self.outbound_gens[slot] = 1;
     }
 
+    /// Answer every stanza still owned by an outbound conn. The conn owns
+    /// and frees the stanza copies; this only emits their one terminal
+    /// notice while those slices are still valid.
+    fn failQueuedStanzas(self: *S2sDaemon, batch: *ChangeList, conn: *OutboundConnection, reason: []const u8) void {
+        for (conn.pending_stanzas.items) |*stanza| {
+            self.sendDeliveryFailed(batch, stanza.origin_worker, stanza.from_jid, stanza.to_jid, reason);
+        }
+    }
+
+    /// The one outbound teardown path. Every queued stanza is answered
+    /// exactly once, every pending dialback exchange receives a verdict,
+    /// resolver/timer state is disarmed, fd-keyed staged changes are purged
+    /// before close, and only then is the conn removed from the pool.
+    fn destroyOutbound(self: *S2sDaemon, batch: *ChangeList, conn: *OutboundConnection, stanza_reason: []const u8, db_verdict: DbVerdict) void {
+        self.cancelResolve(conn);
+        self.clearConnectDeadline(batch, conn);
+        self.clearRetryDeadline(batch, conn);
+        self.failQueuedStanzas(batch, conn, stanza_reason);
+        for (0..conn.db_pending.len) |idx| {
+            if (conn.db_pending[idx].in_use) handleDbVerifyResponse(self, batch, conn, idx, db_verdict);
+        }
+        if (self.findOutboundSlot(conn)) |_| {
+            self.releaseOutboundSlot(batch, conn);
+        } else if (conn.fd >= 0) {
+            batch.purgeFd(conn.fd);
+        }
+        log.info("closing outbound S2S to {s}", .{conn.remote_domain});
+        self.pool.remove(conn.remote_domain);
+    }
+
+    /// Close an outbound conn. A conn that carried no explicit failure
+    /// (EOF or peer stream close) reports unfinished stanzas as a timeout;
+    /// a conn that already failed keeps that reason.
+    fn closeOutboundConn(self: *S2sDaemon, batch: *ChangeList, conn: *OutboundConnection) void {
+        const reason = if (conn.error_msg.len > 0) conn.error_msg else "remote-server-timeout";
+        self.destroyOutbound(batch, conn, reason, .error_timeout);
+    }
+
     /// Close an outbound connection slot. Purges its staged kevent entries
     /// first: a same-iteration accept can reuse the fd number (T238/T277).
     /// Every exchange the conn still carries is answered before teardown,
@@ -879,17 +928,7 @@ pub const S2sDaemon = struct {
     fn closeOutbound(self: *S2sDaemon, batch: *ChangeList, slot: usize) void {
         if (slot >= MAX_OUTBOUND_CONNS) return;
         if (self.outbound[slot]) |conn| {
-            for (0..conn.db_pending.len) |idx| {
-                // A conn going away with exchanges in flight fails them
-                // like an error response (XEP-0220 2.1.2 note).
-                if (conn.db_pending[idx].in_use) handleDbVerifyResponse(self, batch, conn, idx, .error_timeout);
-            }
-            self.cancelResolve(conn);
-            self.clearConnectDeadline(batch, conn);
-            self.clearRetryDeadline(batch, conn);
-            self.releaseOutboundSlot(batch, conn);
-            log.info("closing outbound S2S to {s}", .{conn.remote_domain});
-            self.pool.remove(conn.remote_domain);
+            self.closeOutboundConn(batch, conn);
         } else if (self.outbound_readers[slot]) |reader| {
             reader.deinit();
             self.allocator.destroy(reader);
@@ -897,24 +936,24 @@ pub const S2sDaemon = struct {
         }
     }
 
+    /// Return a conn for `domain`, first tearing down a failed predecessor
+    /// through the shared path. ConnectionPool cannot answer queued stanzas
+    /// itself, so the daemon must reap before asking it for a replacement.
+    fn getOrCreateOutbound(self: *S2sDaemon, batch: *ChangeList, domain: []const u8) !*OutboundConnection {
+        if (self.pool.connections.get(domain)) |existing| {
+            if (existing.isFailed()) self.closeOutboundConn(batch, existing);
+        }
+        return self.pool.getOrCreate(self.local_domain, domain);
+    }
+
     /// Fail an outbound connection that never reached the wire. Every
     /// stanza queued on it is failed back to the core with `reason`, every
     /// pending db:verify is answered invalid, and the conn leaves the pool
     /// so the next delivery starts a fresh attempt.
     fn failOutboundInitiation(self: *S2sDaemon, batch: *ChangeList, conn: *OutboundConnection, reason: []const u8) void {
-        self.cancelResolve(conn);
-        self.clearConnectDeadline(batch, conn);
-        self.clearRetryDeadline(batch, conn);
         conn.fail(reason);
-        for (conn.pending_stanzas.items) |*stanza| {
-            self.sendDeliveryFailed(batch, stanza.origin_worker, stanza.from_jid, stanza.to_jid, reason);
-        }
-        for (0..conn.db_pending.len) |idx| {
-            const verdict: DbVerdict = if (std.mem.eql(u8, reason, "remote-server-not-found")) .error_not_found else .error_timeout;
-            if (conn.db_pending[idx].in_use) handleDbVerifyResponse(self, batch, conn, idx, verdict);
-        }
-        self.releaseOutboundSlot(batch, conn);
-        self.pool.remove(conn.remote_domain);
+        const verdict: DbVerdict = if (std.mem.eql(u8, reason, "remote-server-not-found")) .error_not_found else .error_timeout;
+        self.destroyOutbound(batch, conn, reason, verdict);
     }
 
     /// Return one outbound conn to the pre-connect baseline while preserving
@@ -2078,8 +2117,9 @@ fn initiateDialbackCallback(daemon: *S2sDaemon, batch: *ChangeList, session: *S2
     // Store the dialback state on the inbound session
     session.inbound_dialback.receiveResult(origin, stream_id, key);
 
-    // Get or create an outbound connection to the origin domain
-    const conn = daemon.pool.getOrCreate(daemon.local_domain, origin) catch {
+    // Get or create an outbound connection to the origin domain. A failed
+    // predecessor is torn down through the stanza-answering path first.
+    const conn = daemon.getOrCreateOutbound(batch, origin) catch {
         log.warn("dialback callback: failed to create outbound connection to {s}; answering type=invalid", .{origin});
         answerDbResultInvalid(daemon, batch, session, target, origin);
         return;
@@ -2514,7 +2554,10 @@ fn handleOutboundWritable(daemon: *S2sDaemon, batch: *ChangeList, slot: usize) v
                 // Wait for remote stream open + features
                 batch.addRead(conn.fd, OUTBOUND_UDATA_BASE + slot) catch {};
                 if (conn.hasPendingWrite()) {
-                    batch.addWriteOnce(conn.fd, OUTBOUND_UDATA_BASE + slot) catch {};
+                    batch.addWriteOnce(conn.fd, OUTBOUND_UDATA_BASE + slot) catch {
+                        failOutboundWritePath(daemon, batch, conn, "write-failed", "stream-open write arm");
+                        return;
+                    };
                 }
             }
         },
@@ -2544,7 +2587,10 @@ fn handleOutboundWritable(daemon: *S2sDaemon, batch: *ChangeList, slot: usize) v
                 daemon.flushOutboundStanzas(batch, conn);
             }
             if (conn.hasPendingWrite()) {
-                batch.addWriteOnce(conn.fd, OUTBOUND_UDATA_BASE + slot) catch {};
+                batch.addWriteOnce(conn.fd, OUTBOUND_UDATA_BASE + slot) catch {
+                    failOutboundWritePath(daemon, batch, conn, "write-failed", "writable re-arm");
+                    return;
+                };
             }
         },
     }
@@ -2619,8 +2665,20 @@ fn handleOutboundReadable(daemon: *S2sDaemon, batch: *ChangeList, slot: usize) v
 
     // Request write notification if there's data to flush
     if (conn.hasPendingWrite()) {
-        batch.addWriteOnce(conn.fd, OUTBOUND_UDATA_BASE + slot) catch {};
+        batch.addWriteOnce(conn.fd, OUTBOUND_UDATA_BASE + slot) catch {
+            failOutboundWritePath(daemon, batch, conn, "write-failed", "readable write arm");
+            return;
+        };
     }
+}
+
+/// Fail an outbound conn whose protocol write or write-arm cannot be
+/// completed. Without the writable edge the conn would otherwise look alive
+/// while every queued stanza stranded behind it.
+fn failOutboundWritePath(daemon: *S2sDaemon, batch: *ChangeList, conn: *OutboundConnection, reason: []const u8, op: []const u8) void {
+    log.warn("outbound {s}: {s} failed; closing the conn", .{ conn.remote_domain, op });
+    conn.fail(reason);
+    daemon.closeOutboundConn(batch, conn);
 }
 
 /// Process a single XML event from a remote server on an outbound connection.
@@ -2713,9 +2771,18 @@ fn processOutboundEvent(
                 // Stream restart after SASL — must open new stream
                 reader.reset();
                 var rst_buf: [2048]u8 = undefined;
-                const stream_open = conn.buildStreamOpen(&rst_buf) catch return;
-                conn.queueWrite(stream_open) catch return;
-                _ = conn.flushWrite() catch return;
+                const stream_open = conn.buildStreamOpen(&rst_buf) catch {
+                    failOutboundWritePath(daemon, batch, conn, "internal-error", "stream restart build");
+                    return;
+                };
+                conn.queueWrite(stream_open) catch {
+                    failOutboundWritePath(daemon, batch, conn, "write-failed", "stream restart queue");
+                    return;
+                };
+                _ = conn.flushWrite() catch {
+                    failOutboundWritePath(daemon, batch, conn, "write-failed", "stream restart write");
+                    return;
+                };
             } else if (std.mem.eql(u8, elem.local_name, "failure") and
                 std.mem.eql(u8, elem.namespace_uri, xml.ns.sasl))
             {
@@ -2887,16 +2954,34 @@ fn processOutboundEvent(
                 switch (action) {
                     .send_starttls => {
                         var act_buf: [256]u8 = undefined;
-                        const starttls = conn.buildStarttls(&act_buf) catch return;
-                        conn.queueWrite(starttls) catch return;
-                        _ = conn.flushWrite() catch return;
+                        const starttls = conn.buildStarttls(&act_buf) catch {
+                            failOutboundWritePath(daemon, batch, conn, "internal-error", "STARTTLS build");
+                            return;
+                        };
+                        conn.queueWrite(starttls) catch {
+                            failOutboundWritePath(daemon, batch, conn, "write-failed", "STARTTLS queue");
+                            return;
+                        };
+                        _ = conn.flushWrite() catch {
+                            failOutboundWritePath(daemon, batch, conn, "write-failed", "STARTTLS write");
+                            return;
+                        };
                     },
                     .send_sasl_external => {
                         var act_buf: [512]u8 = undefined;
-                        const ext = conn.buildSaslExternal(&act_buf) catch return;
-                        conn.queueWrite(ext) catch return;
+                        const ext = conn.buildSaslExternal(&act_buf) catch {
+                            failOutboundWritePath(daemon, batch, conn, "internal-error", "SASL EXTERNAL build");
+                            return;
+                        };
+                        conn.queueWrite(ext) catch {
+                            failOutboundWritePath(daemon, batch, conn, "write-failed", "SASL EXTERNAL queue");
+                            return;
+                        };
                         conn.sasl_auth_sent = true;
-                        _ = conn.flushWrite() catch return;
+                        _ = conn.flushWrite() catch {
+                            failOutboundWritePath(daemon, batch, conn, "write-failed", "SASL EXTERNAL write");
+                            return;
+                        };
                     },
                     .begin_dialback => {
                         // The dialback key is authentication material: it
@@ -2924,9 +3009,18 @@ fn processOutboundEvent(
                             conn.local_domain,
                             conn.remote_domain,
                             &key_hex,
-                        ) catch return;
-                        conn.queueWrite(db_result) catch return;
-                        _ = conn.flushWrite() catch return;
+                        ) catch {
+                            failOutboundWritePath(daemon, batch, conn, "internal-error", "dialback key build");
+                            return;
+                        };
+                        conn.queueWrite(db_result) catch {
+                            failOutboundWritePath(daemon, batch, conn, "write-failed", "dialback key queue");
+                            return;
+                        };
+                        _ = conn.flushWrite() catch {
+                            failOutboundWritePath(daemon, batch, conn, "write-failed", "dialback key write");
+                            return;
+                        };
                         conn.db_assertion_pending = true;
                         log.info("outbound dialback key sent to {s}", .{conn.remote_domain});
                     },
