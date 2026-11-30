@@ -88,6 +88,16 @@ writer thread (`archive_queue.zig`) owns all MAM writes: workers enqueue
 bounded deep-copy jobs so a compaction stall never blocks a loop.
 Per-worker counters dump on SIGUSR1.
 
+TLS uses one process-wide OpenSSL `SSL_CTX` and the bounded handshake
+pool in `lib/net/handshake_pool.zig` (F7). Worker loops never execute
+`SSL_do_handshake` in production: after `<proceed/>` drains, the fd and
+TLS object move to a pool job, one lane thread drives the handshake from
+fd readiness, and a completion returns both to the originating worker
+behind a generation-checked session token. `[tls] handshake_threads`,
+`handshake_concurrency`, `handshake_queue` and `handshake_timeout_ms`
+bound the pool; admission failure closes only the STARTTLS session.
+Successful completions log cipher and kTLS TX/RX engagement once.
+
 ### Module layout (ADR-12)
 
 ```
@@ -115,16 +125,44 @@ one pass at the end of the loop iteration (`flushDirtyOutboxes`). A
 stalled connection stops consuming reads (backpressure) instead of
 growing memory; a bounded queue protects the spill.
 
-### SessionMap and generational tokens
+### SessionMap v2 and generational tokens
 
-`src/core/session_map.zig` is the single JID-keyed routing table: full
-JID to `SessionEntry` (`worker_id`, `local_session_id`, `generation`),
-plus a bounded bare-JID index for multi-resource delivery. All locking
-is internal; a `multi_worker` flag removes lock cost in single-worker
-mode. The generation stamps every entry, and every cross-worker delivery
-carries the generation the producer saw: a delivery that arrives after
-disconnect and slot reuse is dropped, so a stale message can never reach
-the wrong session (ABA protection, ADR-4).
+`src/core/session_map.zig` is the single JID-keyed routing table. Keys
+are normalized once before locking: the domain is ASCII-lowercased and
+both full-JID and bare-JID hashes are precomputed. Each shard owns one
+full-JID map of `*SessionEntry` plus one bare-JID index of pointers to
+those same entries, so presence updates mutate one object and nothing is
+kept in sync by hand. Shard count scales with the worker count; a
+single-worker build has one shard and skips lock acquisition.
+
+Fan-out uses the copy-out API `collectBound`/`collectAvailable` with a
+caller buffer sized to `[core] max_resources_per_account`. The locked
+section only copies routing entries; serialization, delivery and logging
+run after release. `SessionEntry` carries the owning worker and a
+generational slot token. Every cross-worker delivery validates that token
+before dispatch, so a delivery that arrives after disconnect and slot
+reuse is dropped instead of reaching the wrong session (ABA protection,
+ADR-4). `Stream` caches its formatted bound full and bare JID strings at
+bind, so hot paths do not reformat them.
+
+### Stream management (XEP-0198)
+
+`src/core/c2s/sm*.zig` implements enable, ack, resume and cross-worker
+handoff. Unacked stanzas are refcounted `xworker` blob references rather
+than per-recipient copies. Transport references end with ring or mailbox
+delivery; SM retention is charged to the holding session's
+`[core] sm_max_unacked_bytes` bound (default 4 MiB) in addition to the
+256-entry count bound. A refused push fails only that session.
+
+Resume replays through the session Outbox without re-tracking stanzas.
+Detached sessions sit in a per-worker 512-slot timing wheel with one
+one-shot timer at the next deadline; there is no periodic scan. On
+teardown or expiry the unacked queue drains under the offline-or-bounce
+policy: eligible messages are offered to offline storage, errors/results
+and groupchat are counted drops, and other stanzas bounce
+`service-unavailable` to the sender. Offline writes run through the
+bounded `sm_drain_exec` writer thread; parked queues drain in bounded
+chunks and all outcomes are exported in the SIGUSR1 counters.
 
 ### Cross-worker delivery (xworker)
 
@@ -177,9 +215,17 @@ message interception; the OIDC daemon parks IdP-bound requests in
 permanent lockout), `crypto_pool.zig` (PBKDF2 derivation off the loop,
 default 4 threads), `handler.zig` and `user_store.zig`.
 `xmppd-auth-oidc` adds `oidc.zig`/`oidc_main.zig`: JWT validation against
-the IdP JWKS, an IdP exchange pool (threads/outstanding/timeout keys
-under `[oidc]`), and `(iss, sub)` account binding in
-`oidc_identity_store`.
+the IdP JWKS and `(iss, sub)` account binding in `oidc_identity_store`.
+PLAIN/OAUTHBEARER requests are admitted once, copied into a bounded
+pending table and queued to the IdP pool. The pool's worker kqueues are
+created and registered synchronously before threads spawn; each worker
+consumes one persistent pipe ticket per job, so a worker that has not yet
+entered `kevent` still sees readiness and shutdown is the pipe EOF. The
+blocking HTTP exchange runs only on pool workers. Completions wake the
+auth loop, which validates lane generations and replays the verdict
+through the handler. Pool threads, outstanding requests and deadlines are
+the `[oidc] idp_*` keys; per-account and per-IP in-flight caps refuse
+excess work with temporary-auth-failure.
 
 ## s2s and DANE-first TLS
 
@@ -194,6 +240,19 @@ a temporary failure of that target, retried with backoff (5/15/45 s,
 120 s queue lifetime) instead of bouncing queued stanzas. TLS context
 comes from `lib/tls` (`ssl.zig`/`tls.zig`), which probes and logs kTLS
 engagement after the handshake.
+
+## lib/xmppc
+
+`lib/xmppc` is the reusable client core used by the load driver and
+smoke client. One engine owns one kqueue loop and many sessions behind
+generational handles; callbacks and session state stay on the engine
+thread. Foreign threads use bounded command mailboxes (`startSession`,
+`postStanza`, `stopSession`) with separate data and control node budgets,
+so a data burst cannot consume teardown capacity. Session configuration,
+parser payloads, failure reasons and send buffers have explicit ownership
+rules; payload slices in events are callback-lifetime only. The public
+surface is `lib/xmppc/xmppc.zig`; server code does not import it and it
+does not import `src/`.
 
 ## Storage
 
