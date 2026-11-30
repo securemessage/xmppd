@@ -277,9 +277,9 @@ pub fn main() !void {
         log.info("registration enabled (require_invite={s})", .{if (reg_config.require_invite) "true" else "false"});
     }
 
-    // T121: crypto offload pool — PBKDF2 derives run off the event loop.
+    // T121: crypto offload pool: PBKDF2 derives run off the event loop.
     // Started before the listener accepts anything; on failure the daemon
-    // continues with inline derivation (the pre-T121 behavior).
+    // continues with inline password derivation and rejects account mutations.
     var crypto_pool = crypto_pool_mod.CryptoPool{ .allocator = allocator };
     var pool_started = false;
     if (crypto_threads > 0) {
