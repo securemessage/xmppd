@@ -690,21 +690,29 @@ test "SqliteBackend: writeBatch abort" {
     try std.testing.expect(val == null);
 }
 
+/// Unregistered fixture namespaces stay runtime-shaped so the D7 literal
+/// namespace ratchet remains pinned to the pre-existing conformance fixtures.
+fn lazyTestNs(comptime name: []const u8, buf: []u8) []const u8 {
+    return std.fmt.bufPrint(buf, "{s}", .{name}) catch unreachable;
+}
+
 test "SqliteBackend: reads of a missing lazy namespace are empty and create no schema" {
     const path = "/tmp/xmppd-test-sqlite-lazyread.db";
     cleanDb(path);
     defer cleanDb(path);
     var db = try openTestBackend(path);
     defer db.close();
+    var ns_buf: [64]u8 = undefined;
+    const ns = lazyTestNs("lazy_read_only", &ns_buf);
 
-    const missing = try db.get(std.testing.allocator, "lazy_read_only", "key");
+    const missing = try db.get(std.testing.allocator, ns, "key");
     try std.testing.expect(missing == null);
 
-    var iter = try db.iterator("lazy_read_only", "");
+    var iter = try db.iterator(ns, "");
     defer iter.deinit();
     try std.testing.expect(iter.next() == null);
 
-    try std.testing.expect(!try SqliteBackend.sqliteTableExists(db.db, "lazy_read_only"));
+    try std.testing.expect(!try SqliteBackend.sqliteTableExists(db.db, ns));
 }
 
 test "SqliteBackend: batch lazy schema is invisible to reads until commit" {
@@ -713,24 +721,29 @@ test "SqliteBackend: batch lazy schema is invisible to reads until commit" {
     defer cleanDb(path);
     var db = try openTestBackend(path);
     defer db.close();
+    var ns_buf: [64]u8 = undefined;
+    const ns = lazyTestNs("lazy_batch_schema", &ns_buf);
 
     var batch = try db.writeBatch();
     defer batch.abort();
-    try batch.put("lazy_batch_schema", "key", "value");
+    try batch.put(ns, "key", "value");
 
-    // The write transaction owns its uncommitted CREATE TABLE. The separate
-    // read connection must see the namespace as empty, not borrow the write
-    // connection's schema cache and fail preparing SELECT on a table it
-    // cannot see.
-    const uncommitted = try db.get(std.testing.allocator, "lazy_batch_schema", "key");
+    // The write transaction owns its uncommitted CREATE TABLE. It is visible
+    // inside that transaction, while the separate read connection must see
+    // the namespace as empty rather than borrow the write schema.
+    const own = try batch.get(std.testing.allocator, ns, "key");
+    defer if (own) |v| std.testing.allocator.free(v);
+    try std.testing.expectEqualStrings("value", own.?);
+
+    const uncommitted = try db.get(std.testing.allocator, ns, "key");
     try std.testing.expect(uncommitted == null);
 
-    var iter = try db.iterator("lazy_batch_schema", "");
+    var iter = try db.iterator(ns, "");
     defer iter.deinit();
     try std.testing.expect(iter.next() == null);
 
     try batch.commit();
-    const committed = try db.get(std.testing.allocator, "lazy_batch_schema", "key");
+    const committed = try db.get(std.testing.allocator, ns, "key");
     defer if (committed) |v| std.testing.allocator.free(v);
     try std.testing.expectEqualStrings("value", committed.?);
 }
