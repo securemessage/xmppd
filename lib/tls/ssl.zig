@@ -46,6 +46,7 @@ const c = @cImport({
 // every crossing between the two type worlds happens in this file.
 const dane = @import("dane");
 const dane_openssl = @import("dane-openssl");
+pub const x509_verify = @import("x509_verify.zig");
 
 /// Result of a non-blocking TLS handshake attempt.
 pub const HandshakeResult = enum {
@@ -203,20 +204,22 @@ pub const Usage = dane.Usage;
 pub const DanePrepared = dane_openssl.Prepared;
 
 /// Classification of OpenSSL's terminal certificate verification result.
-pub const CertificateVerification = enum {
-    /// X509_V_OK: verification did not reject the peer. This does not prove
-    /// verification ran; transport and protocol failures can also leave it zero.
-    not_rejected,
-    /// A nonzero result the shared DANE mapping recognizes as a peer chain,
-    /// certificate or TLSA rejection.
-    peer_rejected,
-    /// A nonzero result attributable to local verifier state or an internal/
-    /// inconclusive backend error. It is not positive evidence about the peer.
-    inconclusive,
-};
+/// The exhaustive table and its rationale live in `x509_verify.zig` so the
+/// pooled and direct handshake paths share one decision.
+pub const CertificateVerification = x509_verify.Class;
 
-/// OpenSSL verify-result constant exported for fault-injection tests.
+/// OpenSSL verify-result constants exported for fault-injection tests.
+pub const x509_v_err_unspecified = c.X509_V_ERR_UNSPECIFIED;
+pub const x509_v_err_unable_to_get_crl = c.X509_V_ERR_UNABLE_TO_GET_CRL;
+pub const x509_v_err_cert_has_expired = c.X509_V_ERR_CERT_HAS_EXPIRED;
 pub const x509_v_err_out_of_mem = c.X509_V_ERR_OUT_OF_MEM;
+pub const x509_v_err_unable_to_get_issuer_cert_locally = c.X509_V_ERR_UNABLE_TO_GET_ISSUER_CERT_LOCALLY;
+pub const x509_v_err_cert_revoked = c.X509_V_ERR_CERT_REVOKED;
+pub const x509_v_err_hostname_mismatch = c.X509_V_ERR_HOSTNAME_MISMATCH;
+pub const x509_v_err_dane_no_match = c.X509_V_ERR_DANE_NO_MATCH;
+pub const x509_v_err_invalid_call = c.X509_V_ERR_INVALID_CALL;
+pub const x509_v_err_store_lookup = c.X509_V_ERR_STORE_LOOKUP;
+pub const x509_v_err_ocsp_verify_failed = c.X509_V_ERR_OCSP_VERIFY_FAILED;
 
 /// An OpenSSL `SSL_CTX` wrapper. Create once at server startup, share across
 /// all connections. Thread-safe after initialization (OpenSSL 3.x guarantee).
@@ -528,22 +531,17 @@ pub const SslConn = struct {
         };
     }
 
+    /// Raw terminal verify result OpenSSL left on this connection.
+    pub fn verifyResult(self: *const SslConn) c_long {
+        return c.SSL_get_verify_result(self.ssl);
+    }
+
     /// Classify OpenSSL certificate verification after a failed handshake.
-    /// Only failure codes the shared DANE mapping recognizes as peer chain,
-    /// certificate or TLSA rejections are positive proof. Codes for local
-    /// verifier state, missing trust data and internal backend errors are
+    /// The shared table decides whether a nonzero result is positive peer or
+    /// proof rejection; local, unknown and backend-inconsistent states stay
     /// inconclusive even though `SSL_get_verify_result` is nonzero.
     pub fn certificateVerification(self: *const SslConn) CertificateVerification {
-        const raw = c.SSL_get_verify_result(self.ssl);
-        if (raw == c.X509_V_OK) return .not_rejected;
-        if (raw < 0 or raw > std.math.maxInt(u16)) return .inconclusive;
-        // The mode-dependent codes 19/20/21 are peer-chain failures under
-        // both labels (chain_incomplete and pkix_failed), so .dane is enough
-        // for this positive/inconclusive distinction.
-        return if (dane.failureFromOpensslCode(@intCast(raw), .dane) == .backend_error)
-            .inconclusive
-        else
-            .peer_rejected;
+        return x509_verify.classify(self.verifyResult());
     }
 
     /// Test seam: force the result `SSL_get_verify_result` reports. Never
@@ -793,17 +791,30 @@ test "SslConn: verification classification separates peer rejection from local v
 
     try std.testing.expectEqual(CertificateVerification.not_rejected, conn.certificateVerification());
 
-    conn.setVerifyResultForTest(c.X509_V_ERR_DANE_NO_MATCH);
-    try std.testing.expectEqual(CertificateVerification.peer_rejected, conn.certificateVerification());
+    const peer_codes = [_]c_long{
+        c.X509_V_ERR_DANE_NO_MATCH,
+        c.X509_V_ERR_CERT_HAS_EXPIRED,
+        c.X509_V_ERR_UNABLE_TO_GET_ISSUER_CERT_LOCALLY,
+        c.X509_V_ERR_CERT_REVOKED,
+        c.X509_V_ERR_HOSTNAME_MISMATCH,
+    };
+    for (peer_codes) |code| {
+        conn.setVerifyResultForTest(code);
+        try std.testing.expectEqual(CertificateVerification.peer_rejected, conn.certificateVerification());
+    }
 
-    conn.setVerifyResultForTest(c.X509_V_ERR_OUT_OF_MEM);
-    try std.testing.expectEqual(CertificateVerification.inconclusive, conn.certificateVerification());
-
-    conn.setVerifyResultForTest(c.X509_V_ERR_UNABLE_TO_GET_CRL);
-    try std.testing.expectEqual(CertificateVerification.inconclusive, conn.certificateVerification());
-
-    conn.setVerifyResultForTest(c.X509_V_ERR_INVALID_CALL);
-    try std.testing.expectEqual(CertificateVerification.inconclusive, conn.certificateVerification());
+    const inconclusive_codes = [_]c_long{
+        c.X509_V_ERR_UNSPECIFIED,
+        c.X509_V_ERR_OUT_OF_MEM,
+        c.X509_V_ERR_UNABLE_TO_GET_CRL,
+        c.X509_V_ERR_INVALID_CALL,
+        c.X509_V_ERR_STORE_LOOKUP,
+        c.X509_V_ERR_OCSP_VERIFY_FAILED,
+    };
+    for (inconclusive_codes) |code| {
+        conn.setVerifyResultForTest(code);
+        try std.testing.expectEqual(CertificateVerification.inconclusive, conn.certificateVerification());
+    }
 }
 
 test "HandshakeResult: enum values" {
