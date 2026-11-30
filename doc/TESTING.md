@@ -31,8 +31,8 @@ zig build
 #   user = <your-user>
 #   db_path = /tmp/xmppd-test-db
 #   [core]
-#   workers = 1          # IMPORTANT: single worker; 'auto' puts you on
-#                        # cross-worker paths (T154 still open)
+#   workers = 1          # simple single-worker lane; use run-multiworker.sh
+#                        # below for cross-worker coverage
 #   [muc]
 #   host = conference.localhost
 #   [tls]                # REQUIRED for e2e-sm-resume.py (it does STARTTLS)
