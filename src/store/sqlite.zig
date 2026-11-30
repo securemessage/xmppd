@@ -375,13 +375,32 @@ pub const SqliteBackend = struct {
 // Tests
 // ============================================================================
 
+/// Map the fixed test database names to process-local files. Concurrent
+/// suites otherwise open and delete the same paths, which is interference
+/// outside the behavior these tests exercise.
+fn testPhysicalPath(path: []const u8, buf: []u8) []const u8 {
+    const prefix = "/tmp/xmppd-test-sqlite-";
+    if (!std.mem.startsWith(u8, path, prefix)) return path;
+    return std.fmt.bufPrint(buf, "/tmp/xmppd-test-sqlite-{d}-{s}", .{
+        std.c.getpid(),
+        path[prefix.len..],
+    }) catch unreachable;
+}
+
+fn openTestBackend(path: []const u8) !SqliteBackend {
+    var phys_buf: [160]u8 = undefined;
+    return SqliteBackend.open(testPhysicalPath(path, &phys_buf), .{});
+}
+
 fn cleanDb(path: []const u8) void {
-    std.fs.cwd().deleteFile(path) catch {};
+    var phys_buf: [160]u8 = undefined;
+    const phys = testPhysicalPath(path, &phys_buf);
+    std.fs.cwd().deleteFile(phys) catch {};
     // WAL/SHM files may exist alongside the DB
     var wal_buf: [256]u8 = undefined;
     var shm_buf: [256]u8 = undefined;
-    const wal = std.fmt.bufPrint(&wal_buf, "{s}-wal", .{path}) catch return;
-    const shm = std.fmt.bufPrint(&shm_buf, "{s}-shm", .{path}) catch return;
+    const wal = std.fmt.bufPrint(&wal_buf, "{s}-wal", .{phys}) catch return;
+    const shm = std.fmt.bufPrint(&shm_buf, "{s}-shm", .{phys}) catch return;
     std.fs.cwd().deleteFile(wal) catch {};
     std.fs.cwd().deleteFile(shm) catch {};
 }
@@ -390,7 +409,7 @@ test "SqliteBackend: open and close" {
     const path = "/tmp/xmppd-test-sqlite-open.db";
     cleanDb(path);
     defer cleanDb(path);
-    var db = try SqliteBackend.open(path, .{});
+    var db = try openTestBackend(path);
     db.close();
 }
 
@@ -398,7 +417,7 @@ test "SqliteBackend: put and get" {
     const path = "/tmp/xmppd-test-sqlite-putget.db";
     cleanDb(path);
     defer cleanDb(path);
-    var db = try SqliteBackend.open(path, .{});
+    var db = try openTestBackend(path);
     defer db.close();
 
     try db.put("users", "alice", "creds_alice");
@@ -416,7 +435,7 @@ test "SqliteBackend: delete" {
     const path = "/tmp/xmppd-test-sqlite-delete.db";
     cleanDb(path);
     defer cleanDb(path);
-    var db = try SqliteBackend.open(path, .{});
+    var db = try openTestBackend(path);
     defer db.close();
 
     try db.put("users", "alice", "creds");
@@ -433,7 +452,7 @@ test "SqliteBackend: overwrite value" {
     const path = "/tmp/xmppd-test-sqlite-overwrite.db";
     cleanDb(path);
     defer cleanDb(path);
-    var db = try SqliteBackend.open(path, .{});
+    var db = try openTestBackend(path);
     defer db.close();
 
     try db.put("users", "alice", "old");
@@ -448,7 +467,7 @@ test "SqliteBackend: separate namespaces" {
     const path = "/tmp/xmppd-test-sqlite-ns.db";
     cleanDb(path);
     defer cleanDb(path);
-    var db = try SqliteBackend.open(path, .{});
+    var db = try openTestBackend(path);
     defer db.close();
 
     try db.put("users", "alice", "user_data");
@@ -467,7 +486,7 @@ test "SqliteBackend: iterator prefix-bounded" {
     const path = "/tmp/xmppd-test-sqlite-iter.db";
     cleanDb(path);
     defer cleanDb(path);
-    var db = try SqliteBackend.open(path, .{});
+    var db = try openTestBackend(path);
     defer db.close();
 
     try db.put("rosters", "alice\x00bob", "both");
@@ -489,7 +508,7 @@ test "SqliteBackend: iterator honors a prefix past 256 bytes and rejects over-ca
     const path = "/tmp/xmppd-test-sqlite-iterlong.db";
     cleanDb(path);
     defer cleanDb(path);
-    var db = try SqliteBackend.open(path, .{});
+    var db = try openTestBackend(path);
     defer db.close();
 
     // Two owners whose scan prefixes share the first 290 bytes: a lost
@@ -537,7 +556,7 @@ test "SqliteBackend: iterator returns key and value" {
     const path = "/tmp/xmppd-test-sqlite-iterval.db";
     cleanDb(path);
     defer cleanDb(path);
-    var db = try SqliteBackend.open(path, .{});
+    var db = try openTestBackend(path);
     defer db.close();
 
     try db.put("data", "key1", "value1");
@@ -554,7 +573,7 @@ test "SqliteBackend: writeBatch commit" {
     const path = "/tmp/xmppd-test-sqlite-batch.db";
     cleanDb(path);
     defer cleanDb(path);
-    var db = try SqliteBackend.open(path, .{});
+    var db = try openTestBackend(path);
     defer db.close();
 
     var batch = try db.writeBatch();
@@ -575,7 +594,7 @@ test "SqliteBackend: writeBatch abort" {
     const path = "/tmp/xmppd-test-sqlite-abort.db";
     cleanDb(path);
     defer cleanDb(path);
-    var db = try SqliteBackend.open(path, .{});
+    var db = try openTestBackend(path);
     defer db.close();
 
     var batch = try db.writeBatch();
@@ -590,7 +609,7 @@ test "SqliteBackend: a second batch cannot begin on a busy connection" {
     const path = "/tmp/xmppd-test-sqlite-batchbusy.db";
     cleanDb(path);
     defer cleanDb(path);
-    var db = try SqliteBackend.open(path, .{});
+    var db = try openTestBackend(path);
     defer db.close();
 
     var b1 = try db.writeBatch();
@@ -606,9 +625,9 @@ test "SqliteBackend: a second connection on a busy database reports SqliteBeginF
     cleanDb(path);
     defer cleanDb(path);
 
-    var a = try SqliteBackend.open(path, .{});
+    var a = try openTestBackend(path);
     defer a.close();
-    var b = try SqliteBackend.open(path, .{});
+    var b = try openTestBackend(path);
     defer b.close();
 
     // The open default is five seconds; keep the BUSY window short so the
@@ -634,7 +653,7 @@ test "SqliteBackend: a failed COMMIT ends the batch: a later abort is a no-op" {
     const path = "/tmp/xmppd-test-sqlite-commitfail.db";
     cleanDb(path);
     defer cleanDb(path);
-    var db = try SqliteBackend.open(path, .{});
+    var db = try openTestBackend(path);
     defer db.close();
 
     // Fault hook: every COMMIT fails while installed.
@@ -663,7 +682,7 @@ test "SqliteBackend: a failed COMMIT rolls back and resets the table cache" {
     const path = "/tmp/xmppd-test-sqlite-commitcache.db";
     cleanDb(path);
     defer cleanDb(path);
-    var db = try SqliteBackend.open(path, .{});
+    var db = try openTestBackend(path);
     defer db.close();
 
     _ = c.sqlite3_commit_hook(db.db, vetoCommit, null);
@@ -693,7 +712,7 @@ test "SqliteBackend: a failed COMMIT that leaves the txn open is rolled back" {
     const path = "/tmp/xmppd-test-sqlite-deferredfk.db";
     cleanDb(path);
     defer cleanDb(path);
-    var db = try SqliteBackend.open(path, .{});
+    var db = try openTestBackend(path);
     defer db.close();
 
     // A deferred foreign key violation fails COMMIT with the transaction
@@ -740,7 +759,7 @@ test "SqliteBackend: putIfAbsent conflicts on committed and same-batch keys" {
     cleanDb(path);
     defer cleanDb(path);
 
-    var db = try SqliteBackend.open(path, .{});
+    var db = try openTestBackend(path);
     defer db.close();
 
     var b1 = try db.writeBatch();
@@ -763,12 +782,12 @@ test "SqliteBackend: reopen preserves data" {
     cleanDb(path);
     defer cleanDb(path);
     {
-        var db = try SqliteBackend.open(path, .{});
+        var db = try openTestBackend(path);
         try db.put("users", "alice", "persisted");
         db.close();
     }
     {
-        var db = try SqliteBackend.open(path, .{});
+        var db = try openTestBackend(path);
         defer db.close();
         const val = try db.get(std.testing.allocator, "users", "alice");
         defer if (val) |v| std.testing.allocator.free(v);
@@ -791,7 +810,7 @@ test "SqliteBackend: iterator scan over 0xFF tails, empty prefix, a shared-head 
     const path = "/tmp/xmppd-test-sqlite-iteredge.db";
     cleanDb(path);
     defer cleanDb(path);
-    var db = try SqliteBackend.open(path, .{});
+    var db = try openTestBackend(path);
     defer db.close();
     const ns = comptime backend.registered("rosters");
 
