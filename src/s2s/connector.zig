@@ -297,6 +297,37 @@ pub const OutboundConnection = struct {
         self.dane_prepared = .dane;
     }
 
+    /// Reset every transport and stream artifact of one target attempt while
+    /// preserving domain-lifetime work: queued stanzas and registered
+    /// dialback exchanges survive, but wire-specific proof that a verify or
+    /// SASL request was sent does not.
+    pub fn resetAttemptState(self: *OutboundConnection) void {
+        std.debug.assert(!self.tls_pool_inflight);
+        if (self.tls_conn) |*tls| {
+            tls.shutdown();
+            tls.deinit();
+            self.tls_conn = null;
+        }
+        self.tls_state = null;
+        self.dropDaneState();
+        self.dane_status = .pending;
+        self.state = .connecting;
+        self.stream = S2sStream.init(.initiating, self.local_domain);
+        self.remote_stream_id_len = 0;
+        self.error_msg = "";
+        self.db_assertion_pending = false;
+        self.db_assertion_errored = false;
+        self.db_error_depth = 0;
+        self.db_error_cond_len = 0;
+        self.sasl_auth_sent = false;
+        for (&self.db_pending) |*p| p.verify_sent = false;
+        self.read_start = 0;
+        self.read_end = 0;
+        self.write_start = 0;
+        self.write_end = 0;
+        self.pinned_tls_len = 0;
+    }
+
     /// Hostname of the current target, for logs and TLSA owner names.
     /// Borrows from the adopted target list; "" before the first attempt.
     pub fn targetHost(self: *const OutboundConnection) []const u8 {

@@ -150,6 +150,9 @@ pub const S2sDaemon = struct {
     /// F7 outbound TLS handshake pool. Null only in unit rigs that use the
     /// test-only direct handshake driver; production main always configures it.
     handshake_pool: ?*handshake_pool_mod.Pool = null,
+    /// Owner kqueue while the production event loop is running. Used to make
+    /// TLS handoff detachment durable before another thread can own the fd.
+    event_loop: ?*EventLoop = null,
 
     /// Round-robin index for IPC inbound stanza delivery.
     next_ipc_rr: usize = 0,
@@ -605,6 +608,7 @@ pub const S2sDaemon = struct {
     /// connect error or the deadline advances to the next target, and an
     /// exhausted list fails the initiation as temporary.
     fn connectNextTarget(self: *S2sDaemon, batch: *ChangeList, conn: *OutboundConnection) void {
+        self.resetOutboundAttempt(conn);
         while (conn.next_idx < conn.targets.len) {
             const idx = conn.next_idx;
             const t = &conn.targets[idx];
@@ -693,7 +697,7 @@ pub const S2sDaemon = struct {
         self.batch = batch;
         for (&self.outbound) |*slot_conn| {
             const conn = slot_conn.* orelse continue;
-            if (conn.deadline_ident == ident and conn.state == .connecting and conn.fd >= 0) {
+            if (conn.deadline_ident == ident and conn.fd >= 0) {
                 conn.deadline_ident = 0;
                 log.warn("outbound connect deadline for {s}", .{conn.remote_domain});
                 self.abortConnectAttempt(batch, conn);
@@ -867,6 +871,16 @@ pub const S2sDaemon = struct {
         self.pool.remove(conn.remote_domain);
     }
 
+    /// Return one outbound conn to the pre-connect baseline while preserving
+    /// domain-lifetime queued work. The XML parser is slot-owned, so its
+    /// reset lives here rather than on the conn.
+    fn resetOutboundAttempt(self: *S2sDaemon, conn: *OutboundConnection) void {
+        conn.resetAttemptState();
+        if (self.findOutboundSlot(conn)) |slot| {
+            if (self.outbound_readers[slot]) |reader| reader.reset();
+        }
+    }
+
     /// A temporary failure of the initiation (ADR-13): the live attempt is
     /// torn down but the domain's queue survives, and a lifecycle deadline
     /// retries on the backoff schedule (5 s, 15 s, then 45 s). A queue that
@@ -877,26 +891,7 @@ pub const S2sDaemon = struct {
         if (conn.fd >= 0) self.abortConnectAttempt(batch, conn);
         self.clearConnectDeadline(batch, conn);
         self.clearRetryDeadline(batch, conn);
-        // A conn that failed after TCP connect carries no transport state
-        // into the retry: the TLS layer, stream FSM, parser and buffers go
-        // back to the .connecting baseline. All no-ops for the common case.
-        if (conn.tls_conn) |*tls| {
-            tls.shutdown();
-            tls.deinit();
-            conn.tls_conn = null;
-        }
-        conn.tls_state = null;
-        conn.dropDaneState();
-        conn.state = .connecting;
-        conn.stream = stream_mod.S2sStream.init(.initiating, conn.local_domain);
-        conn.read_start = 0;
-        conn.read_end = 0;
-        conn.write_start = 0;
-        conn.write_end = 0;
-        conn.pinned_tls_len = 0;
-        if (self.findOutboundSlot(conn)) |slot| {
-            if (self.outbound_readers[slot]) |reader| reader.reset();
-        }
+        self.resetOutboundAttempt(conn);
         const now = self.now_ms();
         // Callback-only conns carry no stanza: stamp the queue so its
         // lifetime is still bounded.
@@ -1303,6 +1298,8 @@ pub fn main() !void {
     // Initialize event loop
     var loop = try EventLoop.init(allocator, 64);
     defer loop.deinit();
+    daemon.event_loop = &loop;
+    defer daemon.event_loop = null;
 
     // Register inbound listener
     if (daemon.listener_fd >= 0) {
@@ -3083,20 +3080,33 @@ fn submitOutboundTls(daemon: *S2sDaemon, batch: *ChangeList, slot: usize, conn: 
         return;
     };
 
-    // Remove this daemon's knotes before another thread owns the fd. Existing
-    // staged registrations are dropped first; the DELETEs are then staged for
-    // the next submitAndPoll, before this loop can consume another event.
+    // Remove this daemon's knotes before another thread owns the fd. With the
+    // production loop present the deletes are committed now, not left staged
+    // where a same-batch completion close and fd reuse could retarget them.
     batch.purgeFd(conn.fd);
-    batch.removeRead(conn.fd) catch {
-        conn.fail("tls-detach-failed");
-        daemon.closeOutbound(batch, slot);
-        return;
-    };
-    batch.removeWrite(conn.fd) catch {
-        conn.fail("tls-detach-failed");
-        daemon.closeOutbound(batch, slot);
-        return;
-    };
+    if (daemon.event_loop) |loop| {
+        loop.removeFd(conn.fd, .read) catch {
+            conn.fail("tls-detach-failed");
+            daemon.closeOutbound(batch, slot);
+            return;
+        };
+        loop.removeFd(conn.fd, .write) catch {
+            conn.fail("tls-detach-failed");
+            daemon.closeOutbound(batch, slot);
+            return;
+        };
+    } else {
+        batch.removeRead(conn.fd) catch {
+            conn.fail("tls-detach-failed");
+            daemon.closeOutbound(batch, slot);
+            return;
+        };
+        batch.removeWrite(conn.fd) catch {
+            conn.fail("tls-detach-failed");
+            daemon.closeOutbound(batch, slot);
+            return;
+        };
+    }
 
     const released = conn.releaseTlsForPool() orelse {
         conn.fail("tls-pool-release-failed");
@@ -3127,7 +3137,8 @@ fn submitOutboundTls(daemon: *S2sDaemon, batch: *ChangeList, slot: usize, conn: 
     };
 }
 
-fn destroyOutboundHandshakeCompletion(comp: *handshake_pool_mod.Completion) void {
+fn destroyOutboundHandshakeCompletion(batch: *ChangeList, comp: *handshake_pool_mod.Completion) void {
+    if (comp.fd >= 0) batch.purgeFd(comp.fd);
     comp.tls.conn.deinit();
     if (comp.fd >= 0) posix.close(comp.fd);
     comp.fd = -1;
@@ -3149,34 +3160,42 @@ fn handleOutboundHandshakeCompletions(daemon: *S2sDaemon, batch: *ChangeList) vo
             daemon.outbound[decoded.slot] != null and
             daemon.outbound[decoded.slot].?.tls_pool_inflight;
         if (!live) {
-            destroyOutboundHandshakeCompletion(&comp);
+            destroyOutboundHandshakeCompletion(batch, &comp);
             continue;
         }
 
         const slot = decoded.slot;
         const conn = daemon.outbound[slot].?;
-        if (!comp.ok or comp.fd < 0) {
-            const timed_out = comp.timed_out;
-            if (!timed_out and conn.dane_state != null) logDaneHandshakeFailureTls(conn, &comp.tls.conn);
-            if (timed_out) {
-                log.warn("outbound TLS handshake timed out for {s}", .{conn.remote_domain});
-            } else {
-                log.err("outbound TLS handshake failed for {s}", .{conn.remote_domain});
+        const status: handshake_pool_mod.CompletionStatus = if (comp.fd < 0 and comp.status == .success) .local_failed else comp.status;
+        if (status != .success) {
+            if (status == .handshake_failed and conn.dane_state != null) logDaneHandshakeFailureTls(conn, &comp.tls.conn);
+            switch (status) {
+                .timed_out => log.warn("outbound TLS handshake timed out for {s}", .{conn.remote_domain}),
+                .local_failed => log.warn("outbound TLS handshake pool failed locally for {s}", .{conn.remote_domain}),
+                .handshake_failed => log.warn("outbound TLS handshake failed for {s}", .{conn.remote_domain}),
+                .success => unreachable,
             }
-            destroyOutboundHandshakeCompletion(&comp);
+            destroyOutboundHandshakeCompletion(batch, &comp);
             conn.failTlsPoolHandoff();
-            if (timed_out) {
-                // A stalled peer is this target's temporary failure, exactly
-                // like the connect deadline: try the next target before the
-                // domain enters backoff. Its DANE state belongs to the dead
-                // attempt and must not leak into that next target.
-                conn.dropDaneState();
-                daemon.advanceOrFailOutbound(batch, conn, "remote-server-timeout", .temporary);
-            } else if (conn.dane_state != null) {
-                daemon.failOutboundInitiation(batch, conn, "remote-server-not-found");
-            } else {
-                conn.fail("tls-handshake-failed");
-                daemon.closeOutbound(batch, slot);
+            switch (status) {
+                .timed_out => {
+                    // A stalled peer is this target's temporary failure, exactly
+                    // like the connect deadline: try the next target before the
+                    // domain enters backoff. Its DANE state belongs to the dead
+                    // attempt and must not leak into that next target.
+                    conn.dropDaneState();
+                    daemon.advanceOrFailOutbound(batch, conn, "remote-server-timeout", .temporary);
+                },
+                .local_failed => daemon.failOutboundAttempt(batch, conn, "internal-error"),
+                .handshake_failed => {
+                    if (conn.dane_state != null) {
+                        daemon.failOutboundInitiation(batch, conn, "remote-server-not-found");
+                    } else {
+                        conn.fail("tls-handshake-failed");
+                        daemon.closeOutbound(batch, slot);
+                    }
+                },
+                .success => unreachable,
             }
             continue;
         }
@@ -6615,6 +6634,297 @@ test "S2sDaemon: pooled outbound TLS timeout retries as a temporary target failu
 
     daemon.closeOutbound(&cl, slot);
     try std.testing.expect(daemon.outbound[slot] == null);
+}
+
+test "S2sDaemon: pooled TLS timeout resets transport state before the second target connects" {
+    const alloc = std.testing.allocator;
+    var daemon = try S2sDaemon.init(alloc, "us.example");
+    defer daemon.deinit();
+
+    var pool: handshake_pool_mod.Pool = undefined;
+    try pool.init(alloc, .{
+        .workers = 1,
+        .threads = 1,
+        .active_per_thread = 2,
+        .queue_per_thread = 4,
+        .timeout_ms = 20,
+    });
+    defer pool.deinit();
+    try pool.start();
+    daemon.handshake_pool = &pool;
+
+    var client_ctx = try SslContext.initClient();
+    defer client_ctx.deinit();
+    client_ctx.disableKtls();
+
+    const listener = try silentListener(false);
+    defer posix.close(listener.fd);
+
+    const first_fds = try makeS2sTestTcpPair();
+    defer posix.close(first_fds[1]);
+
+    const conn = try daemon.pool.getOrCreate("us.example", "them.example");
+    try conn.queueStanza(alloc, "juliet@us.example", "romeo@them.example", "<message><body>held</body></message>");
+    const targets = try alloc.alloc(dns_async.Target, 2);
+    targets[0] = .{
+        .addr = try std.net.Address.parseIp("127.0.0.1", 1),
+        .host = try alloc.dupe(u8, "first.example"),
+        .tlsa = &.{},
+        .tlsa_status = .absent,
+        .is_direct_tls = false,
+    };
+    targets[1] = .{
+        .addr = try std.net.Address.parseIp("127.0.0.1", listener.port),
+        .host = try alloc.dupe(u8, "second.example"),
+        .tlsa = &.{},
+        .tlsa_status = .absent,
+        .is_direct_tls = false,
+    };
+    conn.adoptTargets(targets);
+    conn.next_idx = 1;
+    conn.fd = first_fds[0];
+    conn.tls_conn = try SslConn.initClient(client_ctx, first_fds[0], "localhost");
+    conn.tls_state = .handshake_want_read;
+    conn.state = .tls_handshake;
+
+    const slot: usize = 8;
+    daemon.outbound[slot] = conn;
+    var scratch: [32]posix.Kevent = undefined;
+    var cl = ChangeList.init(&scratch);
+    submitOutboundTls(&daemon, &cl, slot, conn);
+    try std.testing.expect(conn.tls_pool_inflight);
+
+    // The first server end never answers the ClientHello. Once the real
+    // pooled timeout fires, the next target must start as a fresh TCP attempt.
+    try std.testing.expect(waitHandshakePoolCompletion(&pool, 2000));
+    handleOutboundHandshakeCompletions(&daemon, &cl);
+
+    try std.testing.expect(!conn.tls_pool_inflight);
+    try std.testing.expect(conn.state == .connecting);
+    try std.testing.expect(conn.tls_conn == null);
+    try std.testing.expect(conn.tls_state == null);
+    try std.testing.expect(conn.fd >= 0);
+    try std.testing.expectEqual(@as(usize, 2), conn.next_idx);
+    try std.testing.expectEqual(@as(u16, listener.port), conn.target_port);
+    try std.testing.expect(conn.retry_ident == 0);
+    try std.testing.expectEqual(@as(usize, 1), conn.pending_stanzas.items.len);
+
+    var pfd = [1]posix.pollfd{.{ .fd = conn.fd, .events = std.c.POLL.OUT, .revents = 0 }};
+    try std.testing.expect(try posix.poll(&pfd, 1000) > 0);
+    handleOutboundWritable(&daemon, &cl, slot);
+    try std.testing.expect(daemon.outbound[slot] == conn);
+    try std.testing.expect(conn.state == .stream_open);
+    try std.testing.expectEqual(@as(usize, 1), conn.pending_stanzas.items.len);
+
+    daemon.closeOutbound(&cl, slot);
+    try std.testing.expect(daemon.outbound[slot] == null);
+}
+
+test "S2sDaemon: F7 local failure with DANE armed retries as transient internal error" {
+    const alloc = std.testing.allocator;
+    var daemon = try S2sDaemon.init(alloc, "us.example");
+    defer daemon.deinit();
+
+    var pool: handshake_pool_mod.Pool = undefined;
+    try pool.init(alloc, .{
+        .workers = 1,
+        .threads = 1,
+        .active_per_thread = 1,
+        .queue_per_thread = 1,
+        .timeout_ms = 2000,
+    });
+    defer pool.deinit();
+    try pool.start();
+    daemon.handshake_pool = &pool;
+
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    try test_support.genSelfSigned(alloc, tmp.dir);
+    try initTestTlsContextsFrom(&daemon, tmp.dir);
+
+    var digest: [32]u8 = undefined;
+    std.crypto.hash.sha2.Sha256.hash("not-the-peer-cert", &digest, .{});
+    const records = [_]ssl.DaneRecord{.{
+        .usage = 3,
+        .selector = 0,
+        .matching_type = 1,
+        .data = &digest,
+    }};
+
+    const fds = try makeS2sTestTcpPair();
+    defer posix.close(fds[1]);
+    const conn = try daemon.pool.getOrCreate("us.example", "them.example");
+    try conn.queueStanza(alloc, "juliet@us.example", "romeo@them.example", "<message><body>held</body></message>");
+    conn.fd = fds[0];
+    conn.tls_conn = try SslConn.initClient(daemon.tls_client_ctx_dane.?, fds[0], "localhost");
+    conn.dane_state = try ssl.initDane(alloc, .{ .names = &.{"them.example"} }, &records);
+    conn.dane_prepared = try conn.tls_conn.?.prepareDane(&conn.dane_state.?);
+    conn.tls_state = .handshake_want_read;
+    conn.state = .tls_handshake;
+
+    const slot: usize = 9;
+    daemon.outbound[slot] = conn;
+    var scratch: [32]posix.Kevent = undefined;
+    var cl = ChangeList.init(&scratch);
+    submitOutboundTls(&daemon, &cl, slot, conn);
+    try std.testing.expect(conn.tls_pool_inflight);
+    try std.testing.expect(waitHandshakePoolActive(&pool, 1, 1000));
+
+    pool.lanes[0].test_wait_error.store(true, .release);
+    pool.lanes[0].loop.waker().notify() catch {};
+    try std.testing.expect(waitHandshakePoolCompletion(&pool, 2000));
+    handleOutboundHandshakeCompletions(&daemon, &cl);
+
+    try std.testing.expect(!conn.tls_pool_inflight);
+    try std.testing.expect(conn.state == .connecting);
+    try std.testing.expect(conn.retry_ident != 0);
+    try std.testing.expect(!conn.isFailed());
+    try std.testing.expect(daemon.outbound[slot] == conn);
+    try std.testing.expectEqual(@as(usize, 1), conn.pending_stanzas.items.len);
+    try std.testing.expectEqualStrings("<message><body>held</body></message>", conn.pending_stanzas.items[0].xml);
+
+    daemon.closeOutbound(&cl, slot);
+    try std.testing.expect(daemon.outbound[slot] == null);
+}
+
+test "S2sDaemon: pooled production-path DANE mismatch stays permanent" {
+    const alloc = std.testing.allocator;
+    var daemon = try S2sDaemon.init(alloc, "us.example");
+    defer daemon.deinit();
+
+    var pool: handshake_pool_mod.Pool = undefined;
+    try pool.init(alloc, .{
+        .workers = 1,
+        .threads = 1,
+        .active_per_thread = 1,
+        .queue_per_thread = 1,
+        .timeout_ms = 2000,
+    });
+    defer pool.deinit();
+    try pool.start();
+    daemon.handshake_pool = &pool;
+
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    try test_support.genSelfSigned(alloc, tmp.dir);
+    try initTestTlsContextsFrom(&daemon, tmp.dir);
+
+    var wrong_digest: [32]u8 = undefined;
+    std.crypto.hash.sha2.Sha256.hash("not-the-peer-cert", &wrong_digest, .{});
+    const records = [_]ssl.DaneRecord{.{
+        .usage = 3,
+        .selector = 0,
+        .matching_type = 1,
+        .data = &wrong_digest,
+    }};
+
+    const fds = try makeS2sTestTcpPair();
+    var peer = try SslConn.init(daemon.tls_ctx.?, fds[1]);
+    defer {
+        peer.shutdown();
+        peer.deinit();
+        posix.close(fds[1]);
+    }
+
+    const conn = try daemon.pool.getOrCreate("us.example", "them.example");
+    try conn.queueStanza(alloc, "juliet@us.example", "romeo@them.example", "<message><body>bounce</body></message>");
+    conn.fd = fds[0];
+    try adoptTestTarget(conn, &records);
+    conn.tls_conn = try SslConn.initClient(daemon.tls_client_ctx_dane.?, fds[0], "localhost");
+    conn.dane_state = try ssl.initDane(alloc, .{ .names = &.{"them.example"} }, &records);
+    conn.dane_prepared = try conn.tls_conn.?.prepareDane(&conn.dane_state.?);
+    conn.tls_state = .handshake_want_read;
+    conn.state = .tls_handshake;
+
+    const slot: usize = 10;
+    daemon.outbound[slot] = conn;
+    var scratch: [32]posix.Kevent = undefined;
+    var cl = ChangeList.init(&scratch);
+    submitOutboundTls(&daemon, &cl, slot, conn);
+    try std.testing.expect(conn.tls_pool_inflight);
+
+    var peer_done = false;
+    const deadline = std.time.milliTimestamp() + 5000;
+    while (!waitHandshakePoolCompletion(&pool, 1) and std.time.milliTimestamp() < deadline) {
+        if (!peer_done) {
+            peer_done = (peer.doHandshake() catch {
+                peer_done = true;
+                continue;
+            }) == .complete;
+        }
+        std.Thread.yield() catch {};
+    }
+    try std.testing.expect(waitHandshakePoolCompletion(&pool, 1000));
+    handleOutboundHandshakeCompletions(&daemon, &cl);
+
+    // A real OpenSSL/DANE rejection is permanent: the initiation and conn are
+    // retired rather than entering the transient retry path used for local F7 failure.
+    try std.testing.expect(daemon.outbound[slot] == null);
+    try std.testing.expectEqual(@as(usize, 0), handshakePoolCompletionLen(&pool));
+}
+
+test "S2sDaemon: owner-loop handoff survives failure completion fd reuse" {
+    const alloc = std.testing.allocator;
+    var daemon = try S2sDaemon.init(alloc, "us.example");
+    defer daemon.deinit();
+    var loop = try EventLoop.init(alloc, 16);
+    defer loop.deinit();
+    daemon.event_loop = &loop;
+
+    var pool: handshake_pool_mod.Pool = undefined;
+    try pool.init(alloc, .{
+        .workers = 1,
+        .threads = 1,
+        .active_per_thread = 1,
+        .queue_per_thread = 1,
+        .timeout_ms = 2000,
+    });
+    defer pool.deinit();
+    try pool.start();
+    daemon.handshake_pool = &pool;
+
+    var client_ctx = try SslContext.initClient();
+    defer client_ctx.deinit();
+    client_ctx.disableKtls();
+
+    const fds = try makeS2sTestTcpPair();
+    const old_fd = fds[0];
+    try loop.addFd(old_fd, .write, 1234);
+    const conn = try daemon.pool.getOrCreate("us.example", "them.example");
+    conn.fd = old_fd;
+    conn.tls_conn = try SslConn.initClient(client_ctx, old_fd, "localhost");
+    conn.tls_state = .handshake_want_read;
+    conn.state = .tls_handshake;
+    const slot: usize = 11;
+    daemon.outbound[slot] = conn;
+
+    var scratch: [32]posix.Kevent = undefined;
+    var cl = ChangeList.init(&scratch);
+    submitOutboundTls(&daemon, &cl, slot, conn);
+    try std.testing.expectEqual(@as(usize, 0), cl.slice().len);
+    try std.testing.expectEqual(@as(usize, 0), (try loop.submitAndPoll(&.{}, 10)).len);
+
+    posix.close(fds[1]);
+    try std.testing.expect(waitHandshakePoolCompletion(&pool, 2000));
+    handleOutboundHandshakeCompletions(&daemon, &cl);
+    try std.testing.expect(daemon.outbound[slot] == null);
+
+    const replacement = try makeS2sTestTcpPair();
+    defer posix.close(replacement[1]);
+    defer posix.close(replacement[0]);
+    try std.testing.expectEqual(old_fd, replacement[0]);
+    try loop.addFd(replacement[0], .read, 4321);
+    _ = try loop.submitAndPoll(cl.slice(), 0);
+    _ = try posix.write(replacement[1], "x");
+    const events = try loop.submitAndPoll(&.{}, 100);
+    var saw_replacement = false;
+    for (events) |ev| switch (ev) {
+        .fd_readable => |e| {
+            if (e.udata == 4321) saw_replacement = true;
+        },
+        else => {},
+    };
+    try std.testing.expect(saw_replacement);
 }
 
 test "S2sDaemon: stale pooled TLS completion cannot adopt a reused outbound slot" {

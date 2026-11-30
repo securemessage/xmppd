@@ -23,6 +23,7 @@ pub const Interest = loop_mod.Interest;
 pub const Event = loop_mod.Event;
 pub const Wake = @import("wake.zig").Wake;
 pub const TimerId = loop_mod.TimerId;
+pub const monotonicMs = loop_mod.monotonicMs;
 pub const SslError = ssl.SslError;
 
 /// Every error a transport read or write can surface: TLS-layer failures
