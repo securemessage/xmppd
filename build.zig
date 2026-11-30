@@ -1580,6 +1580,7 @@ pub fn build(b: *std.Build) void {
         .link_libc = true,
     });
     sqlite_backend_test_mod.addImport("backend", backend_test_mod);
+    sqlite_backend_test_mod.addImport("invite_store", invite_store_test_mod);
     sqlite_backend_test_mod.linkSystemLibrary("sqlite3", .{});
 
     const sqlite_backend_tests = b.addTest(.{
@@ -2425,6 +2426,7 @@ pub fn build(b: *std.Build) void {
     const test_auth_handler_step = b.step("test-auth-handler", "Run only the auth handler tests");
     const test_user_store_step = b.step("test-user-store", "Run only the generic user store tests");
     const test_invite_store_step = b.step("test-invite-store", "Run only the invite store tests");
+    const test_sqlite_backend_step = b.step("test-sqlite-backend", "Run only the SQLite backend tests");
     const test_auth_lanes_step = b.step("test-auth-lanes", "Run only the auth lane runner tests");
     const test_crypto_pool_step = b.step("test-crypto-pool", "Run only the auth crypto pool tests");
     const test_auth_oidc_step = b.step("test-auth-oidc", "Run only the OIDC auth daemon tests");
@@ -2436,6 +2438,7 @@ pub fn build(b: *std.Build) void {
     test_auth_handler_step.dependOn(&run_auth_handler_tests.step);
     test_user_store_step.dependOn(&run_generic_user_store_tests.step);
     test_invite_store_step.dependOn(&run_invite_store_tests.step);
+    test_sqlite_backend_step.dependOn(&run_sqlite_backend_tests.step);
     test_auth_lanes_step.dependOn(&run_auth_lane_runner_tests.step);
     test_crypto_pool_step.dependOn(&run_crypto_pool_tests.step);
     test_auth_oidc_step.dependOn(&run_oidc_store_tests.step);
