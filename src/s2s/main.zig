@@ -6052,7 +6052,13 @@ test "S2sDaemon: startOutboundTls arms DANE from the adopted target" {
             peer_done = (peer.doHandshake() catch break) == .complete;
         }
         if (conn.tls_state != .established and !conn.isFailed()) {
+            // Each continue is one simulated event-loop dispatch: the real
+            // loop submits the batch before the next event.
+            cl.reset();
             continueOutboundTls(&daemon, &cl, 0, conn);
+            // The dispatch can close and free the conn; the slot is the only
+            // safe proof of life before the next dereference.
+            try std.testing.expect(daemon.outbound[0] == conn);
         }
     }
     if (conn.isFailed()) std.debug.print("startOutboundTls rig failed: {s}\n", .{conn.error_msg});
