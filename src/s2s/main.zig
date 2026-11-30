@@ -3087,8 +3087,16 @@ fn submitOutboundTls(daemon: *S2sDaemon, batch: *ChangeList, slot: usize, conn: 
     // staged registrations are dropped first; the DELETEs are then staged for
     // the next submitAndPoll, before this loop can consume another event.
     batch.purgeFd(conn.fd);
-    batch.removeRead(conn.fd) catch {};
-    batch.removeWrite(conn.fd) catch {};
+    batch.removeRead(conn.fd) catch {
+        conn.fail("tls-detach-failed");
+        daemon.closeOutbound(batch, slot);
+        return;
+    };
+    batch.removeWrite(conn.fd) catch {
+        conn.fail("tls-detach-failed");
+        daemon.closeOutbound(batch, slot);
+        return;
+    };
 
     const released = conn.releaseTlsForPool() orelse {
         conn.fail("tls-pool-release-failed");
