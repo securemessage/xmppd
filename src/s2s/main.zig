@@ -492,7 +492,7 @@ pub const S2sDaemon = struct {
 
         if (conn.isEstablished()) {
             // Connection ready — flush queued stanzas
-            self.flushOutboundStanzas(batch, conn);
+            _ = self.flushOutboundStanzas(batch, conn);
         } else if (conn.isFailed()) {
             self.sendDeliveryFailed(batch, origin_worker, from, to, conn.error_msg);
         } else if (conn.state == .connecting and conn.fd < 0 and conn.dns_key == 0 and conn.retry_ident == 0) {
@@ -798,12 +798,12 @@ pub const S2sDaemon = struct {
     /// and would strand the tail until the next stanza (T275). A stanza
     /// that can never fit the write buffer is failed to the sender instead
     /// of wedging the queue.
-    fn flushOutboundStanzas(self: *S2sDaemon, batch: *ChangeList, conn: *OutboundConnection) void {
+    fn flushOutboundStanzas(self: *S2sDaemon, batch: *ChangeList, conn: *OutboundConnection) FlushOutboundResult {
         // Stanzas never travel before TLS. A conn in .established without a
         // TLS layer is a downgrade: keep the queue where it is.
         if (conn.tls_conn == null) {
             log.warn("outbound {s}: refusing to flush stanzas without TLS", .{conn.remote_domain});
-            return;
+            return .alive;
         }
         const items = conn.pending_stanzas.items;
         var i: usize = 0;
@@ -835,22 +835,23 @@ pub const S2sDaemon = struct {
         conn.pending_stanzas.items.len = kept;
         if (kept == 0) conn.queue_started_ms = 0;
         _ = conn.flushWrite() catch {
-            log.err("outbound write failed for {s}", .{conn.remote_domain});
+            log.warn("outbound write failed for {s}", .{conn.remote_domain});
             conn.fail("write-failed");
             self.closeOutboundConn(batch, conn);
-            return;
+            return .closed;
         };
         if (kept > 0 or conn.hasPendingWrite()) {
             if (self.findOutboundSlot(conn)) |slot| {
                 batch.addWriteOnce(conn.fd, OUTBOUND_UDATA_BASE + slot) catch {
                     // With no writable edge the kept tail can never resume.
-                    log.err("outbound write re-arm failed for {s}", .{conn.remote_domain});
+                    log.warn("outbound write re-arm failed for {s}", .{conn.remote_domain});
                     conn.fail("write-failed");
                     self.closeOutboundConn(batch, conn);
-                    return;
+                    return .closed;
                 };
             }
         }
+        return .alive;
     }
 
     /// Find the outbound slot for a given connection pointer.
@@ -2258,6 +2259,10 @@ fn failDbResultAnswer(daemon: *S2sDaemon, batch: *ChangeList, session: *S2sSessi
 /// maps to remote-server-timeout.
 const DbVerdict = enum { valid, invalid, error_not_found, error_timeout };
 
+/// flushOutboundStanzas can close its conn on a write or re-arm failure.
+/// Callers must treat .closed as terminal for that dispatch.
+const FlushOutboundResult = enum { alive, closed };
+
 /// Handle a db:verify verdict that matched a pending callback entry.
 /// Answers db:result on the original inbound session, addressed to the
 /// verified origin, and only while the slot still holds the session that
@@ -2587,7 +2592,7 @@ fn handleOutboundWritable(daemon: *S2sDaemon, batch: *ChangeList, slot: usize) v
             // T275: resume a kept stanza tail on the writable edge
             // even when no new stanza arrives; an idle link stranded it.
             if (conn.state == .established and !conn.hasPendingWrite() and conn.pendingCount() > 0) {
-                daemon.flushOutboundStanzas(batch, conn);
+                if (daemon.flushOutboundStanzas(batch, conn) == .closed) return;
             }
             if (conn.hasPendingWrite()) {
                 batch.addWriteOnce(conn.fd, OUTBOUND_UDATA_BASE + slot) catch {
@@ -2846,7 +2851,7 @@ fn processOutboundEvent(
                     if (std.mem.eql(u8, result_type, "valid")) {
                         log.info("outbound dialback verified by {s}", .{conn.remote_domain});
                         conn.handleAuthSuccess();
-                        daemon.flushOutboundStanzas(batch, conn);
+                        _ = daemon.flushOutboundStanzas(batch, conn);
                     } else if (is_error) {
                         // XEP-0220 2.5: non-fatal for the stream; only this
                         // domain pair's queued stanzas bounce, and the conn
@@ -2936,7 +2941,7 @@ fn processOutboundEvent(
                 // Post-auth features: connection is established, flush queued stanzas
                 if (conn.state == .established) {
                     log.info("outbound S2S to {s} fully established", .{conn.remote_domain});
-                    daemon.flushOutboundStanzas(batch, conn);
+                    _ = daemon.flushOutboundStanzas(batch, conn);
                     return;
                 }
 
@@ -4744,7 +4749,7 @@ test "S2sDaemon: flushOutboundStanzas frees from/to/xml and keeps the overflow t
 
     var scratch: [8]posix.Kevent = undefined;
     var cl = ChangeList.init(&scratch);
-    daemon.flushOutboundStanzas(&cl, conn);
+    _ = daemon.flushOutboundStanzas(&cl, conn);
     // One stanza must survive queued for the next flush, in order.
     try std.testing.expectEqual(@as(usize, 1), conn.pendingCount());
     try std.testing.expectEqualStrings("b@them.example", conn.pending_stanzas.items[0].to_jid);
@@ -4774,7 +4779,7 @@ test "S2sDaemon: a kept tail resumes on the writable edge of an idle link (T275)
 
     var scratch: [8]posix.Kevent = undefined;
     var cl = ChangeList.init(&scratch);
-    daemon.flushOutboundStanzas(&cl, conn);
+    _ = daemon.flushOutboundStanzas(&cl, conn);
     try std.testing.expectEqual(@as(usize, 1), conn.pendingCount()); // tail kept
 
     // The drained socket left hasPendingWrite() false, so the kept tail
@@ -4826,7 +4831,7 @@ test "S2sDaemon: an oversize stanza is delivery-failed instead of wedging the qu
 
     var scratch: [8]posix.Kevent = undefined;
     var cl = ChangeList.init(&scratch);
-    daemon.flushOutboundStanzas(&cl, conn);
+    _ = daemon.flushOutboundStanzas(&cl, conn);
 
     // The queue drains: oversize failed to the sender, the follower went out.
     try std.testing.expectEqual(@as(usize, 0), conn.pendingCount());
@@ -5115,6 +5120,43 @@ test "S2sDaemon: outbound teardown answers queued stanzas on their origin lanes"
     const notice1 = try protocol.decode(frame1.payload);
     try std.testing.expectEqualStrings("remote-server-timeout", notice1.s2s_delivery_failed.error_type);
     try std.testing.expectEqualStrings("c@us.example", notice1.s2s_delivery_failed.from_jid);
+}
+
+test "S2sDaemon: writable tail teardown is terminal for writable dispatch" {
+    const alloc = std.testing.allocator;
+    var daemon = try S2sDaemon.init(alloc, "us.example");
+    defer daemon.deinit();
+
+    var link = try makeTestTlsLink(&daemon, "them.example");
+    defer link.deinit();
+    const conn = link.conn;
+    conn.handleAuthSuccess();
+    daemon.outbound[0] = conn;
+
+    // A small kernel send buffer makes the first TLS flush stall with bytes
+    // still in the userspace write buffer; the oversized tail then requires
+    // the writable re-arm inside flushOutboundStanzas.
+    const sndbuf: c_int = 1024;
+    try posix.setsockopt(conn.fd, posix.SOL.SOCKET, posix.SO.SNDBUF, std.mem.asBytes(&sndbuf));
+    const pad = try alloc.alloc(u8, 9000);
+    defer alloc.free(pad);
+    @memset(pad, 'x');
+    const big = try std.fmt.allocPrint(alloc, "<message to='b@them.example'><body>{s}</body></message>", .{pad});
+    defer alloc.free(big);
+    try conn.queueStanza(alloc, 0, "a@us.example", "b@them.example", "<message><body>small</body></message>");
+    try conn.queueStanza(alloc, 0, "a@us.example", "b@them.example", big);
+    try conn.queueStanza(alloc, 0, "a@us.example", "b@them.example", big);
+
+    // The full changelist rejects the re-arm. Closing the conn must be the
+    // terminal operation: the writable dispatcher may not even ask the old
+    // pointer whether bytes remain (observed here as a closed-fd stage).
+    var scratch: [0]posix.Kevent = undefined;
+    var cl = ChangeList.init(&scratch);
+    handleOutboundWritable(&daemon, &cl, 0);
+
+    try std.testing.expect(daemon.outbound[0] == null);
+    try std.testing.expect(daemon.pool.connections.get("them.example") == null);
+    try std.testing.expectEqual(@as(u64, 0), cl.closed_fd_skips);
 }
 
 test "S2sDaemon: a failed conn is answered before a replacement is created" {
@@ -8209,7 +8251,7 @@ test "S2sDaemon: stanzas are never flushed on a cleartext outbound conn" {
 
     var scratch: [8]posix.Kevent = undefined;
     var cl = ChangeList.init(&scratch);
-    daemon.flushOutboundStanzas(&cl, t.conn);
+    _ = daemon.flushOutboundStanzas(&cl, t.conn);
 
     try std.testing.expectEqual(@as(usize, 1), t.conn.pendingCount());
     var wire: [256]u8 = undefined;
