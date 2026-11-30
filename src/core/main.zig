@@ -27,6 +27,7 @@ const root_allocator = @import("root_allocator");
 pub const std_options = xmppd_log.std_options;
 
 const Server = @import("worker/worker.zig").Server;
+const Listener = @import("listener.zig").Listener;
 const conf = @import("conf");
 const schema = @import("schema");
 const generic_roster = @import("roster_store");
@@ -57,6 +58,8 @@ const SessionMap = session_map_mod.SessionMap;
 const delivery_queue_mod = @import("delivery_queue");
 const DeliverySystem = delivery_queue_mod.DeliverySystem;
 const metrics = @import("worker/metrics.zig");
+const ssl = @import("ssl");
+const handshake_pool_mod = @import("handshake_pool");
 
 const log = std.log.scoped(.@"xmppd-core");
 
@@ -108,6 +111,11 @@ pub fn main() !void {
         try printUsage(allocator);
         return;
     }
+
+    schema.validateTlsHandshakePool(&cfg.loader, schema.configPathArg(argv.items), &cfg.diag) catch |err| {
+        log.err("{f}", .{&cfg.diag});
+        return err;
+    };
 
     const host = v.server.hostname;
     const address = v.server.bind_address;
@@ -269,6 +277,37 @@ pub fn main() !void {
     }
     defer if (delivery_sys) |*ds| ds.deinit();
 
+    // F7: exactly one OpenSSL SSL_CTX exists in this process. Workers adopt
+    // wrapper copies naming this object; main owns its lifetime.
+    var shared_ssl_ctx: ?ssl.SslContext = null;
+    if (cert_path) |cert| {
+        const key = key_path orelse return error.InvalidArgs;
+        shared_ssl_ctx = ssl.SslContext.initServer(cert, key) catch |err| {
+            log.err("TLS configuration failed: {s}", .{@errorName(err)});
+            return error.TlsConfigFailed;
+        };
+    }
+    defer if (shared_ssl_ctx) |*tls_ctx| tls_ctx.deinit();
+
+    var handshake_pool: handshake_pool_mod.Pool = undefined;
+    var handshake_pool_enabled = false;
+    defer if (handshake_pool_enabled) handshake_pool.deinit();
+    if (!skip_tls and shared_ssl_ctx != null) {
+        const lane_count = resolveHandshakeThreads(v);
+        try handshake_pool.init(allocator, .{
+            .workers = worker_count,
+            .threads = lane_count,
+            .active_per_thread = v.tls.handshake_concurrency,
+            .queue_per_thread = v.tls.handshake_queue,
+            .timeout_ms = v.tls.handshake_timeout_ms,
+        });
+        handshake_pool_enabled = true;
+        try handshake_pool.start();
+        log.info("TLS handshake pool: {d} lanes, {d} active + {d} queued per lane, timeout {d} ms", .{
+            lane_count, v.tls.handshake_concurrency, v.tls.handshake_queue, v.tls.handshake_timeout_ms,
+        });
+    }
+
     // Worker context shared across threads
     var ctx = WorkerCtx{
         .host = host,
@@ -294,6 +333,9 @@ pub fn main() !void {
         .delivery_system = if (delivery_sys) |*ds| ds else null,
         .oidc_import_avatar = oidc_import_avatar,
         .scram_exchange_slots = v.core.scram_exchange_slots,
+        .shared_ssl_ctx = shared_ssl_ctx,
+        .handshake_pool = if (handshake_pool_enabled) &handshake_pool else null,
+        .shutdown = std.atomic.Value(bool).init(false),
         .allocator = allocator,
     };
 
@@ -320,15 +362,26 @@ pub fn main() !void {
     var worker_args: [MAX_LISTEN_FDS]WorkerArgs = undefined;
 
     var spawned: usize = 0;
+    var workers_joined = false;
+    errdefer {
+        if (!workers_joined) {
+            requestWorkerShutdown(&ctx);
+            for (threads[0..spawned]) |thread| thread.join();
+        }
+    }
+
+    var spawn_failed = false;
     var i: usize = 0;
     while (i < listen_fd_count - 1) : (i += 1) {
         worker_args[i] = .{ .fd = listen_fds[i], .worker_id = i, .ctx = &ctx };
         threads[i] = std.Thread.spawn(.{}, workerThread, .{&worker_args[i]}) catch |err| {
             log.err("failed to spawn worker thread {d}: {}", .{ i, err });
+            spawn_failed = true;
             break;
         };
         spawned += 1;
     }
+    if (spawn_failed) return error.SystemResources;
 
     // Main thread runs the last worker
     log.info("main thread running worker {d}", .{listen_fd_count - 1});
@@ -338,15 +391,9 @@ pub fn main() !void {
         server.fanout_queue.batch_size = fan_out_batch_size;
         defer server.deinit();
         try configureServer(&server, &ctx, @intCast(listen_fd_count - 1));
-        server.run() catch |err| {
-            log.err("main worker error: {}", .{err});
-        };
-    }
-
-    // Join all spawned threads
-    i = 0;
-    while (i < spawned) : (i += 1) {
-        threads[i].join();
+        const run_result = runMainWorkerAndJoin(&server, &ctx, threads[0..spawned]);
+        workers_joined = true;
+        try run_result;
     }
 
     log.info("shutdown complete ({d} workers)", .{worker_count});
@@ -376,6 +423,18 @@ const TlsConfig = struct {
     key: ?[:0]const u8,
     skip_tls: bool,
 };
+
+/// Resolve `[tls] handshake_threads`: auto is CPU-aware but bounded because
+/// handshake lanes share the host with the established-session workers.
+fn resolveHandshakeThreads(v: *const schema.Sections) usize {
+    switch (v.tls.handshake_threads) {
+        .num => |n| return @max(@as(usize, n), 1),
+        .kw => {
+            const cpus = std.Thread.getCpuCount() catch 1;
+            return @min(@max((cpus + 3) / 4, 1), 8);
+        },
+    }
+}
 
 fn resolveTls(arena: std.mem.Allocator, v: *const schema.Sections) error{ OutOfMemory, TlsIncomplete }!TlsConfig {
     if ((v.tls.cert.len == 0) != (v.tls.key.len == 0)) return error.TlsIncomplete;
@@ -426,6 +485,9 @@ const WorkerCtx = struct {
     delivery_system: ?*DeliverySystem,
     oidc_import_avatar: bool,
     scram_exchange_slots: usize,
+    shared_ssl_ctx: ?ssl.SslContext,
+    handshake_pool: ?*handshake_pool_mod.Pool,
+    shutdown: std.atomic.Value(bool),
     allocator: std.mem.Allocator,
 };
 
@@ -446,9 +508,151 @@ fn archiveWriterMain(queue: *ArchiveWriteQueue, store: *archive_store_mod.Archiv
     log.info("archive writer thread exiting", .{});
 }
 
+/// Stop every worker loop after a partial multi-worker startup failure.
+/// The atomic covers workers that have not entered run() yet; pipe wakes
+/// cover workers already blocked in kevent.
+fn requestWorkerShutdown(ctx: *WorkerCtx) void {
+    ctx.shutdown.store(true, .release);
+    if (ctx.delivery_system) |ds| {
+        var worker_id: u16 = 0;
+        while (worker_id < ds.worker_count) : (worker_id += 1) {
+            ds.wakeWorker(worker_id);
+        }
+    }
+}
+
+fn runMainWorkerAndJoin(server: *Server, ctx: *WorkerCtx, threads: []const std.Thread) !void {
+    var run_error: ?anyerror = null;
+    server.run() catch |err| {
+        log.warn("main worker error: {}", .{err});
+        requestWorkerShutdown(ctx);
+        run_error = err;
+    };
+    for (threads) |thread| thread.join();
+    if (run_error) |err| return err;
+}
+
+test "core worker shutdown request sets the latch and wakes every endpoint" {
+    var ds = try DeliverySystem.init(testing.allocator, 2);
+    defer ds.deinit();
+    var ctx: WorkerCtx = undefined;
+    ctx.shutdown = std.atomic.Value(bool).init(false);
+    ctx.delivery_system = &ds;
+
+    requestWorkerShutdown(&ctx);
+
+    try testing.expect(ctx.shutdown.load(.acquire));
+    try testing.expect(ds.getState(0).wake_pending.load(.seq_cst));
+    try testing.expect(ds.getState(1).wake_pending.load(.seq_cst));
+}
+
+test "core main worker run failure wakes and joins a peer before returning" {
+    const allocator = testing.allocator;
+    var tmp = testing.tmpDir(.{});
+    defer tmp.cleanup();
+    try tmp.dir.makePath("op");
+    const op_path = try tmp.dir.realpathAlloc(allocator, "op");
+    defer allocator.free(op_path);
+    var op_db = try OpBackendMod.Backend.open(op_path, .{});
+    defer op_db.close();
+    var offline_store = GenericOfflineStore(OpBackendType).init(&op_db, allocator);
+
+    var session_map = try SessionMap.init(allocator, 2, 0);
+    defer session_map.deinit();
+    var ds = try DeliverySystem.init(allocator, 2);
+    defer ds.deinit();
+
+    var ctx = WorkerCtx{
+        .host = "localhost",
+        .cert_path = null,
+        .key_path = null,
+        .auth_socket = null,
+        .s2s_socket = null,
+        .per_worker_sessions = 8,
+        .fan_out_batch_size = 1,
+        .sm_max_unacked_bytes = 4096,
+        .skip_tls = true,
+        .roster = null,
+        .offline = null,
+        .archive = null,
+        .archive_queue = null,
+        .vcard = null,
+        .muc_enabled = false,
+        .room_store = null,
+        .block_store = null,
+        .pep_store = null,
+        .muc_host = null,
+        .session_map = &session_map,
+        .delivery_system = &ds,
+        .oidc_import_avatar = false,
+        .scram_exchange_slots = 1,
+        .shared_ssl_ctx = null,
+        .handshake_pool = null,
+        .shutdown = std.atomic.Value(bool).init(false),
+        .allocator = allocator,
+    };
+
+    const PeerRun = struct {
+        args: WorkerArgs,
+        stopped: std.atomic.Value(bool) = std.atomic.Value(bool).init(false),
+
+        fn run(self: *@This()) void {
+            workerThread(&self.args);
+            self.stopped.store(true, .release);
+        }
+    };
+
+    const peer_listener = try Listener.init("127.0.0.1", 0, false, 16);
+    const main_listener = Listener.init("127.0.0.1", 0, false, 16) catch |err| {
+        std.posix.close(peer_listener.fd);
+        return err;
+    };
+    var peer_run = PeerRun{
+        .args = .{ .fd = peer_listener.fd, .worker_id = 0, .ctx = &ctx },
+    };
+    const peer_thread = std.Thread.spawn(.{}, PeerRun.run, .{&peer_run}) catch |err| {
+        std.posix.close(peer_listener.fd);
+        std.posix.close(main_listener.fd);
+        return err;
+    };
+    var peer_joined = false;
+    defer {
+        if (!peer_joined) {
+            requestWorkerShutdown(&ctx);
+            peer_thread.join();
+        }
+    }
+
+    var spins: usize = 0;
+    while (!ds.getState(0).isActive() and spins < 100_000) : (spins += 1) {
+        std.Thread.yield() catch {};
+    }
+    try testing.expect(ds.getState(0).isActive());
+
+    var server: Server = undefined;
+    server.initFromFdOpts("localhost", main_listener.fd, allocator, 8, true) catch |err| {
+        std.posix.close(main_listener.fd);
+        return err;
+    };
+    defer server.deinit();
+    server.fanout_queue.batch_size = 1;
+    try configureServer(&server, &ctx, 1);
+    server.offline = &offline_store;
+    server.sm_drain_exec.test_fail_start = true;
+
+    const threads = [_]std.Thread{peer_thread};
+    const run_result = runMainWorkerAndJoin(&server, &ctx, &threads);
+    peer_joined = true;
+
+    try testing.expectError(error.SystemResources, run_result);
+    try testing.expect(ctx.shutdown.load(.acquire));
+    try testing.expect(peer_run.stopped.load(.acquire));
+}
+
 /// Configure a Server instance with TLS, auth, S2S, roster, offline, archive, vcard, MUC, and session map.
 fn configureServer(server: *Server, ctx: *WorkerCtx, worker_id: u16) !void {
     server.worker_id = worker_id;
+    server.shared_shutdown = &ctx.shutdown;
     try server.configureSessionMap(ctx.session_map);
     server.sm_max_unacked_bytes = ctx.sm_max_unacked_bytes;
     const caps = @import("worker/worker.zig").caps_mod;
@@ -456,15 +660,13 @@ fn configureServer(server: *Server, ctx: *WorkerCtx, worker_id: u16) !void {
     if (ctx.delivery_system) |ds| {
         server.delivery_system = ds;
     }
-    if (ctx.cert_path) |cert| {
-        const key = ctx.key_path orelse {
-            log.err("--cert requires --key", .{});
-            return;
+    if (ctx.shared_ssl_ctx) |shared_ctx| {
+        server.adoptSharedTls(shared_ctx);
+        const pool = ctx.handshake_pool orelse {
+            log.err("TLS is enabled without the F7 handshake pool", .{});
+            return error.TlsConfigFailed;
         };
-        server.configureTls(cert, key) catch {
-            log.err("TLS configuration failed", .{});
-            return;
-        };
+        try server.configureHandshakePool(pool);
     }
 
     if (ctx.auth_socket) |socket_path| {

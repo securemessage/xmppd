@@ -53,6 +53,14 @@ pub const Sections = struct {
         cert: []const u8 = "",
         key: []const u8 = "",
         enabled: bool = true,
+        /// F7 pool lanes. `auto` derives a bounded count from host CPUs.
+        handshake_threads: conf.IntOr(enum { auto }, u16) = .{ .kw = .auto },
+        /// Active handshakes one pool lane may drive at once.
+        handshake_concurrency: u16 = 32,
+        /// Queued handoffs one pool lane may hold behind its active bound.
+        handshake_queue: u16 = 128,
+        /// Lifecycle deadline for one pooled handshake.
+        handshake_timeout_ms: u32 = 10_000,
     } = .{},
     auth: struct {
         socket: []const u8 = "/var/run/xmppd/auth.sock",
@@ -177,6 +185,14 @@ pub const file_spec = [_]conf.FieldSpec{
         .doc = "TLS private key path (PEM)" },
     .{ .section = "tls", .field = "enabled", .help = "enable STARTTLS", .used_by = "core, s2s",
         .doc = "Enable TLS (C2S STARTTLS and s2s)" },
+    .{ .section = "tls", .field = "handshake_threads", .help = "TLS handshake pool lanes", .used_by = "core",
+        .doc = "TLS handshake pool lane count (`auto`: ceil(CPU count / 4), clamped to 1..8)" },
+    .{ .section = "tls", .field = "handshake_concurrency", .help = "active handshakes per lane", .used_by = "core",
+        .doc = "Concurrent TLS handshakes one pool lane may drive" },
+    .{ .section = "tls", .field = "handshake_queue", .help = "queued handoffs per lane", .used_by = "core",
+        .doc = "Queued TLS handoffs one pool lane may hold behind its active bound" },
+    .{ .section = "tls", .field = "handshake_timeout_ms", .help = "handshake deadline", .used_by = "core",
+        .doc = "Lifecycle deadline for one pooled TLS handshake in milliseconds" },
     .{ .section = "auth", .field = "socket", .help = "auth IPC socket", .used_by = "master, core, auth, oidc, ctl",
         .doc = "Auth daemon IPC socket; also the default for `oidc.socket`" },
     .{ .section = "auth", .field = "max_per_account", .aliases = &.{"rate_max_per_account"}, .help = "auth attempts per account per window", .used_by = "auth, oidc",
@@ -494,6 +510,25 @@ pub fn failField(
 fn validateRateMax(loader: anytype, path: ?[]const u8, diag: *conf.Diag, comptime section: []const u8, comptime field: []const u8) error{BadValue}!void {
     if (@field(@field(loader.values, section), field) > std.math.maxInt(u16)) {
         return failField(loader, path, diag, section, field, "rate maximum exceeds 65535");
+    }
+}
+
+/// Validates the F7 handshake-pool bounds. The queue minimum is structural:
+/// submission uses one queue slot as the cross-thread ownership handoff even
+/// when an active slot is free, so zero would start a pool that admits nothing.
+pub fn validateTlsHandshakePool(loader: anytype, path: ?[]const u8, diag: *conf.Diag) error{BadValue}!void {
+    switch (loader.values.tls.handshake_threads) {
+        .num => |n| if (n == 0) return failField(loader, path, diag, "tls", "handshake_threads", "handshake lanes must be at least one"),
+        .kw => {},
+    }
+    if (loader.values.tls.handshake_concurrency == 0) {
+        return failField(loader, path, diag, "tls", "handshake_concurrency", "active handshakes per lane must be at least one");
+    }
+    if (loader.values.tls.handshake_queue == 0) {
+        return failField(loader, path, diag, "tls", "handshake_queue", "queued handoffs per lane must be at least one");
+    }
+    if (loader.values.tls.handshake_timeout_ms == 0) {
+        return failField(loader, path, diag, "tls", "handshake_timeout_ms", "handshake deadline must be at least one millisecond");
     }
 }
 
@@ -821,4 +856,18 @@ test "semantic rate and map-size errors keep their file location" {
     defer map.deinit();
     try testing.expectError(error.BadValue, mapSizeBytes(&map, map_path, &diag));
     try testing.expectEqual(@as(u32, 2), diag.line);
+}
+
+test "TLS handshake pool rejects a zero handoff queue with its file location" {
+    var tmp = testing.tmpDir(.{});
+    defer tmp.cleanup();
+    var path_buf: [4096]u8 = undefined;
+    const path = try writeTempConfig(&tmp.dir, "bad-pool.ini", "[tls]\nhandshake_queue = 0\n", &path_buf);
+    var diag: conf.Diag = .{};
+    var l = try CoreLoader.load(testing.allocator, .{ .path = path }, &diag);
+    defer l.deinit();
+
+    try testing.expectError(error.BadValue, validateTlsHandshakePool(&l, path, &diag));
+    try testing.expectEqual(@as(u32, 2), diag.line);
+    try testing.expectEqualStrings("handshake_queue", diag.key);
 }
