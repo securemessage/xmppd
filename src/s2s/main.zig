@@ -3175,6 +3175,7 @@ fn handleOutboundHandshakeCompletions(daemon: *S2sDaemon, batch: *ChangeList) vo
                 .local_failed => log.warn("outbound TLS handshake pool failed locally for {s}", .{conn.remote_domain}),
                 .handshake_failed => log.warn("outbound TLS handshake failed for {s}", .{conn.remote_domain}),
                 .verification_failed => log.warn("outbound TLS certificate verification failed for {s}", .{conn.remote_domain}),
+                .verification_inconclusive => log.warn("outbound TLS certificate verification inconclusive for {s}", .{conn.remote_domain}),
                 .success => unreachable,
             }
             destroyOutboundHandshakeCompletion(batch, &comp);
@@ -3189,16 +3190,16 @@ fn handleOutboundHandshakeCompletions(daemon: *S2sDaemon, batch: *ChangeList) vo
                     daemon.advanceOrFailOutbound(batch, conn, "remote-server-timeout", .temporary);
                 },
                 .local_failed => daemon.failOutboundAttempt(batch, conn, "internal-error"),
-                .handshake_failed, .verification_failed => {
+                .handshake_failed, .verification_failed, .verification_inconclusive => {
                     if (dane_rejected) {
-                        // Verification ran and rejected the TLSA-armed peer:
-                        // permanent (ADR-13), so queued stanzas bounce at once.
+                        // Verification ran and positively rejected the TLSA-armed
+                        // peer: permanent (ADR-13), so queued stanzas bounce at once.
                         daemon.failOutboundInitiation(batch, conn, "remote-server-not-found");
                     } else {
-                        // EOF, alerts and protocol/network failures prove nothing
-                        // about DANE. Try the next target, or back off when the
-                        // target list is exhausted, without delivering on the
-                        // unverified connection.
+                        // EOF, alerts, protocol/network failures and local or
+                        // inconclusive verifier errors prove nothing about DANE.
+                        // Try the next target, or back off when the target list
+                        // is exhausted, without delivering on the unverified conn.
                         conn.dropDaneState();
                         daemon.advanceOrFailOutbound(batch, conn, "remote-server-timeout", .temporary);
                     }
@@ -3301,14 +3302,16 @@ fn completeOutboundTls(daemon: *S2sDaemon, batch: *ChangeList, slot: usize, conn
     }
 }
 
-/// Whether certificate verification actually ran and rejected a handshake
-/// that had usable TLSA records armed. EOF, peer alerts and protocol/network
-/// failures leave OpenSSL's verify result at X509_V_OK and are not DANE
-/// rejections even when DANE state exists.
-fn confirmedOutboundDaneRejection(conn: *const OutboundConnection, tls: *const SslConn) bool {
-    return conn.dane_state != null and
-        conn.dane_prepared == .dane and
-        tls.certificateVerificationRejected();
+/// Whether certificate verification positively rejected a handshake that had
+/// usable TLSA records armed. Local verifier state, missing trust data and
+/// internal backend errors map to `backend_error`; they are inconclusive and
+/// must stay on the retry path rather than bounce as a DANE mismatch.
+fn confirmedOutboundDaneRejection(conn: *const OutboundConnection, tls: *SslConn) bool {
+    if (conn.dane_state == null or conn.dane_prepared != .dane) return false;
+    const v = tls.daneVerdict(conn.dane_prepared, &conn.dane_state.?);
+    return v.outcome == .failed and
+        v.failure != null and
+        v.failure.? != .backend_error;
 }
 
 /// Log why a DANE handshake was rejected. OpenSSL leaves the verification
@@ -6887,6 +6890,95 @@ test "S2sDaemon: pooled DANE-armed TLS EOF retries without bouncing" {
     posix.close(attempt.fds[1]);
     try std.testing.expect(waitHandshakePoolCompletion(&pool, 2000));
     handleOutboundHandshakeCompletions(&daemon, &cl);
+
+    try expectPooledDaneTransportBackoff(&daemon, conn, slot, stanza_xml);
+    daemon.closeOutbound(&cl, slot);
+    try std.testing.expect(daemon.outbound[slot] == null);
+}
+
+test "S2sDaemon: pooled DANE-armed local verifier error retries without bouncing" {
+    const alloc = std.testing.allocator;
+    var daemon = try S2sDaemon.init(alloc, "us.example");
+    defer daemon.deinit();
+
+    var pool: handshake_pool_mod.Pool = undefined;
+    try pool.init(alloc, .{
+        .workers = 1,
+        .threads = 1,
+        .active_per_thread = 1,
+        .queue_per_thread = 1,
+        .timeout_ms = 2000,
+    });
+    defer pool.deinit();
+    try pool.start();
+    daemon.handshake_pool = &pool;
+
+    var dane_ctx = try SslContext.initClientDane();
+    dane_ctx.disableKtls();
+    daemon.tls_client_ctx_dane = dane_ctx;
+    makeBufferOnlyClient(&daemon, alloc);
+
+    var wrong_digest: [32]u8 = undefined;
+    std.crypto.hash.sha2.Sha256.hash("not-the-peer-cert", &wrong_digest, .{});
+    const records = [_]ssl.DaneRecord{.{
+        .usage = 3,
+        .selector = 0,
+        .matching_type = 1,
+        .data = &wrong_digest,
+    }};
+    const stanza_xml = "<message><body>held-local-verify</body></message>";
+    const attempt = try makePooledDaneAttempt(&daemon, &records, stanza_xml);
+    const conn = attempt.conn;
+    conn.tls_conn.?.setVerifyResultForTest(ssl.x509_v_err_out_of_mem);
+
+    const slot: usize = 14;
+    daemon.outbound[slot] = conn;
+    var scratch: [32]posix.Kevent = undefined;
+    var cl = ChangeList.init(&scratch);
+    submitOutboundTls(&daemon, &cl, slot, conn);
+    try std.testing.expect(conn.tls_pool_inflight);
+
+    // EOF ends the handshake, but the forced nonzero result models OpenSSL
+    // copying a local verifier error (here allocation failure) onto the SSL.
+    // That state is not evidence of a TLSA mismatch, so the stanza is held.
+    posix.close(attempt.fds[1]);
+    try std.testing.expect(waitHandshakePoolCompletion(&pool, 2000));
+    handleOutboundHandshakeCompletions(&daemon, &cl);
+
+    try expectPooledDaneTransportBackoff(&daemon, conn, slot, stanza_xml);
+    daemon.closeOutbound(&cl, slot);
+    try std.testing.expect(daemon.outbound[slot] == null);
+}
+
+test "S2sDaemon: direct DANE-armed local verifier error retries without bouncing" {
+    const alloc = std.testing.allocator;
+    var daemon = try S2sDaemon.init(alloc, "us.example");
+    defer daemon.deinit();
+
+    var dane_ctx = try SslContext.initClientDane();
+    dane_ctx.disableKtls();
+    daemon.tls_client_ctx_dane = dane_ctx;
+    makeBufferOnlyClient(&daemon, alloc);
+
+    var wrong_digest: [32]u8 = undefined;
+    std.crypto.hash.sha2.Sha256.hash("not-the-peer-cert", &wrong_digest, .{});
+    const records = [_]ssl.DaneRecord{.{
+        .usage = 3,
+        .selector = 0,
+        .matching_type = 1,
+        .data = &wrong_digest,
+    }};
+    const stanza_xml = "<message><body>held-direct-local-verify</body></message>";
+    const attempt = try makePooledDaneAttempt(&daemon, &records, stanza_xml);
+    const conn = attempt.conn;
+    conn.tls_conn.?.setVerifyResultForTest(ssl.x509_v_err_out_of_mem);
+
+    const slot: usize = 15;
+    daemon.outbound[slot] = conn;
+    var scratch: [32]posix.Kevent = undefined;
+    var cl = ChangeList.init(&scratch);
+    posix.close(attempt.fds[1]);
+    continueOutboundTls(&daemon, &cl, slot, conn);
 
     try expectPooledDaneTransportBackoff(&daemon, conn, slot, stanza_xml);
     daemon.closeOutbound(&cl, slot);

@@ -51,10 +51,15 @@ pub const CompletionStatus = enum {
     /// protocol reason: EOF, a peer alert, a network failure or malformed
     /// TLS. Certificate verification either did not run or did not reject.
     handshake_failed,
-    /// OpenSSL certificate verification ran and rejected the peer chain.
-    /// This is distinct from transport/protocol failure: the caller may
-    /// treat a DANE rejection as permanent while retrying the rest.
+    /// OpenSSL certificate verification produced positive proof of a peer
+    /// chain, certificate or TLSA rejection. This is distinct from transport/
+    /// protocol failure: the caller may treat a DANE rejection as permanent
+    /// while retrying the rest.
     verification_failed,
+    /// OpenSSL reported a nonzero verify result attributable to local verifier
+    /// state or an internal/inconclusive backend error. It is not positive
+    /// evidence about the peer and belongs on the caller's retry path.
+    verification_inconclusive,
     timed_out,
     /// The local pool could not run or detach the job. OpenSSL may never
     /// have run, so this carries no information about the peer.
@@ -590,7 +595,11 @@ fn stepActive(lane: *Lane, idx: usize) void {
     const a = &lane.active[idx];
     if (!a.used) return;
     const result = a.job.tls.conn.doHandshake() catch {
-        const status: CompletionStatus = if (a.job.tls.conn.certificateVerificationRejected()) .verification_failed else .handshake_failed;
+        const status: CompletionStatus = switch (a.job.tls.conn.certificateVerification()) {
+            .peer_rejected => .verification_failed,
+            .inconclusive => .verification_inconclusive,
+            .not_rejected => .handshake_failed,
+        };
         finishActive(lane, idx, status);
         return;
     };
@@ -643,7 +652,7 @@ fn finishActive(lane: *Lane, idx: usize, outcome: ?CompletionStatus) void {
                 _ = lane.pool.counters.timed_out.fetchAdd(1, .monotonic);
                 _ = lane.pool.counters.failed.fetchAdd(1, .monotonic);
             },
-            .handshake_failed, .verification_failed, .local_failed => _ = lane.pool.counters.failed.fetchAdd(1, .monotonic),
+            .handshake_failed, .verification_failed, .verification_inconclusive, .local_failed => _ = lane.pool.counters.failed.fetchAdd(1, .monotonic),
         }
         lane.pool.pushCompletion(completion);
     } else {

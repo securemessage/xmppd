@@ -34,6 +34,7 @@
 //! ```
 
 const std = @import("std");
+const builtin = @import("builtin");
 
 const c = @cImport({
     @cInclude("openssl/ssl.h");
@@ -200,6 +201,22 @@ pub const Outcome = dane.Outcome;
 pub const Failure = dane.Failure;
 pub const Usage = dane.Usage;
 pub const DanePrepared = dane_openssl.Prepared;
+
+/// Classification of OpenSSL's terminal certificate verification result.
+pub const CertificateVerification = enum {
+    /// X509_V_OK: verification did not reject the peer. This does not prove
+    /// verification ran; transport and protocol failures can also leave it zero.
+    not_rejected,
+    /// A nonzero result the shared DANE mapping recognizes as a peer chain,
+    /// certificate or TLSA rejection.
+    peer_rejected,
+    /// A nonzero result attributable to local verifier state or an internal/
+    /// inconclusive backend error. It is not positive evidence about the peer.
+    inconclusive,
+};
+
+/// OpenSSL verify-result constant exported for fault-injection tests.
+pub const x509_v_err_out_of_mem = c.X509_V_ERR_OUT_OF_MEM;
 
 /// An OpenSSL `SSL_CTX` wrapper. Create once at server startup, share across
 /// all connections. Thread-safe after initialization (OpenSSL 3.x guarantee).
@@ -511,12 +528,29 @@ pub const SslConn = struct {
         };
     }
 
-    /// Whether OpenSSL certificate verification ran and rejected the peer
-    /// chain. The verify result survives a failed handshake; X509_V_OK also
-    /// covers EOF, peer alerts and protocol failures before verification, so
-    /// a false result is not proof that verification succeeded.
-    pub fn certificateVerificationRejected(self: *const SslConn) bool {
-        return c.SSL_get_verify_result(self.ssl) != 0;
+    /// Classify OpenSSL certificate verification after a failed handshake.
+    /// Only failure codes the shared DANE mapping recognizes as peer chain,
+    /// certificate or TLSA rejections are positive proof. Codes for local
+    /// verifier state, missing trust data and internal backend errors are
+    /// inconclusive even though `SSL_get_verify_result` is nonzero.
+    pub fn certificateVerification(self: *const SslConn) CertificateVerification {
+        const raw = c.SSL_get_verify_result(self.ssl);
+        if (raw == c.X509_V_OK) return .not_rejected;
+        if (raw < 0 or raw > std.math.maxInt(u16)) return .inconclusive;
+        // The mode-dependent codes 19/20/21 are peer-chain failures under
+        // both labels (chain_incomplete and pkix_failed), so .dane is enough
+        // for this positive/inconclusive distinction.
+        return if (dane.failureFromOpensslCode(@intCast(raw), .dane) == .backend_error)
+            .inconclusive
+        else
+            .peer_rejected;
+    }
+
+    /// Test seam: force the result `SSL_get_verify_result` reports. Never
+    /// call outside a test build; production verification state is OpenSSL's.
+    pub fn setVerifyResultForTest(self: *SslConn, result: c_long) void {
+        if (!builtin.is_test) @compileError("setVerifyResultForTest is test-only");
+        c.SSL_set_verify_result(self.ssl, result);
     }
 
     /// Arm DANE on this connection before the handshake runs. Must be called
@@ -743,6 +777,33 @@ test "SslContext: disableKtls is accepted on a fresh context" {
     // Clearing the option the initializer set must not disturb the context.
     ctx.disableKtls();
     ctx.disableKtls(); // idempotent
+}
+
+test "SslConn: verification classification separates peer rejection from local verifier errors" {
+    var ctx = try SslContext.initClient();
+    defer ctx.deinit();
+
+    var fds: [2]c_int = undefined;
+    try std.testing.expectEqual(@as(c_int, 0), std.c.socketpair(std.c.AF.UNIX, std.c.SOCK.STREAM, 0, &fds));
+    defer std.posix.close(fds[0]);
+    defer std.posix.close(fds[1]);
+
+    var conn = try SslConn.initClient(ctx, fds[0], null);
+    defer conn.deinit();
+
+    try std.testing.expectEqual(CertificateVerification.not_rejected, conn.certificateVerification());
+
+    conn.setVerifyResultForTest(c.X509_V_ERR_DANE_NO_MATCH);
+    try std.testing.expectEqual(CertificateVerification.peer_rejected, conn.certificateVerification());
+
+    conn.setVerifyResultForTest(c.X509_V_ERR_OUT_OF_MEM);
+    try std.testing.expectEqual(CertificateVerification.inconclusive, conn.certificateVerification());
+
+    conn.setVerifyResultForTest(c.X509_V_ERR_UNABLE_TO_GET_CRL);
+    try std.testing.expectEqual(CertificateVerification.inconclusive, conn.certificateVerification());
+
+    conn.setVerifyResultForTest(c.X509_V_ERR_INVALID_CALL);
+    try std.testing.expectEqual(CertificateVerification.inconclusive, conn.certificateVerification());
 }
 
 test "HandshakeResult: enum values" {
