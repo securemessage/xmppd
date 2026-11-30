@@ -511,6 +511,14 @@ pub const SslConn = struct {
         };
     }
 
+    /// Whether OpenSSL certificate verification ran and rejected the peer
+    /// chain. The verify result survives a failed handshake; X509_V_OK also
+    /// covers EOF, peer alerts and protocol failures before verification, so
+    /// a false result is not proof that verification succeeded.
+    pub fn certificateVerificationRejected(self: *const SslConn) bool {
+        return c.SSL_get_verify_result(self.ssl) != 0;
+    }
+
     /// Arm DANE on this connection before the handshake runs. Must be called
     /// after `initClient` and before the first `doHandshake`.
     ///

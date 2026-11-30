@@ -47,9 +47,14 @@ pub const Job = struct {
 
 pub const CompletionStatus = enum {
     success,
-    /// OpenSSL ran and the handshake did not complete: a peer alert, EOF or
-    /// certificate verification rejection.
+    /// OpenSSL ran and the handshake did not complete for a transport or
+    /// protocol reason: EOF, a peer alert, a network failure or malformed
+    /// TLS. Certificate verification either did not run or did not reject.
     handshake_failed,
+    /// OpenSSL certificate verification ran and rejected the peer chain.
+    /// This is distinct from transport/protocol failure: the caller may
+    /// treat a DANE rejection as permanent while retrying the rest.
+    verification_failed,
     timed_out,
     /// The local pool could not run or detach the job. OpenSSL may never
     /// have run, so this carries no information about the peer.
@@ -215,15 +220,17 @@ pub const Pool = struct {
             lane.thread = spawnLaneThread(lane, i) catch return error.SystemResources;
             spawned = i + 1;
         }
-        var spins: usize = 0;
+        // Thread startup latency is scheduler-dependent; an iteration count
+        // is meaningless when a loaded test binary is running many pools in
+        // parallel. Bound startup by wall clock instead.
+        const deadline_ms = net.monotonicMs() + 10_000;
         while (true) {
             var ready_count: usize = 0;
             for (self.lanes) |*lane| {
                 if (lane.ready.load(.acquire)) ready_count += 1;
             }
             if (ready_count == self.lanes.len) break;
-            spins += 1;
-            if (spins > 100_000) return error.SystemResources;
+            if (net.monotonicMs() >= deadline_ms) return error.SystemResources;
             std.Thread.yield() catch {};
         }
         self.started = true;
@@ -583,7 +590,8 @@ fn stepActive(lane: *Lane, idx: usize) void {
     const a = &lane.active[idx];
     if (!a.used) return;
     const result = a.job.tls.conn.doHandshake() catch {
-        finishActive(lane, idx, .handshake_failed);
+        const status: CompletionStatus = if (a.job.tls.conn.certificateVerificationRejected()) .verification_failed else .handshake_failed;
+        finishActive(lane, idx, status);
         return;
     };
     switch (result) {
@@ -635,7 +643,7 @@ fn finishActive(lane: *Lane, idx: usize, outcome: ?CompletionStatus) void {
                 _ = lane.pool.counters.timed_out.fetchAdd(1, .monotonic);
                 _ = lane.pool.counters.failed.fetchAdd(1, .monotonic);
             },
-            .handshake_failed, .local_failed => _ = lane.pool.counters.failed.fetchAdd(1, .monotonic),
+            .handshake_failed, .verification_failed, .local_failed => _ = lane.pool.counters.failed.fetchAdd(1, .monotonic),
         }
         lane.pool.pushCompletion(completion);
     } else {

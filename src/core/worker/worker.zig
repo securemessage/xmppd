@@ -1447,6 +1447,7 @@ pub const Server = struct {
                     .timed_out => log.info("connection {d} TLS handshake timed out", .{id}),
                     .local_failed => log.info("connection {d} TLS handshake pool failed locally", .{id}),
                     .handshake_failed => log.info("connection {d} TLS handshake failed", .{id}),
+                    .verification_failed => log.info("connection {d} TLS certificate verification failed", .{id}),
                     .success => log.info("connection {d} TLS handshake detach failed", .{id}),
                 }
                 destroyHandshakeCompletion(&comp);
