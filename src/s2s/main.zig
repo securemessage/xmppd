@@ -2579,8 +2579,13 @@ fn handleOutboundWritable(daemon: *S2sDaemon, batch: *ChangeList, slot: usize) v
                     daemon.closeOutbound(batch, slot);
                     return;
                 };
-                // Wait for remote stream open + features
-                batch.addRead(conn.fd, OUTBOUND_UDATA_BASE + slot) catch {};
+                // Wait for remote stream open + features. The connect
+                // deadline is already gone, so losing this arm strands the
+                // conn and every stanza queued behind the stream restart.
+                batch.addRead(conn.fd, OUTBOUND_UDATA_BASE + slot) catch {
+                    failOutboundReadPath(daemon, batch, conn, "stream-open read arm");
+                    return;
+                };
                 if (conn.hasPendingWrite()) {
                     batch.addWriteOnce(conn.fd, OUTBOUND_UDATA_BASE + slot) catch {
                         failOutboundWritePath(daemon, batch, conn, "write-failed", "stream-open write arm");
@@ -2706,6 +2711,15 @@ fn handleOutboundReadable(daemon: *S2sDaemon, batch: *ChangeList, slot: usize) v
 fn failOutboundWritePath(daemon: *S2sDaemon, batch: *ChangeList, conn: *OutboundConnection, reason: []const u8, op: []const u8) void {
     log.warn("outbound {s}: {s} failed; closing the conn", .{ conn.remote_domain, op });
     conn.fail(reason);
+    daemon.closeOutboundConn(batch, conn);
+}
+
+/// A lost read arm is terminal in the same way as a lost write arm: no
+/// later event can restart the stream exchange, so close while the conn's
+/// queued and half-written stanzas can still be answered.
+fn failOutboundReadPath(daemon: *S2sDaemon, batch: *ChangeList, conn: *OutboundConnection, op: []const u8) void {
+    log.warn("outbound {s}: {s} failed; closing the conn", .{ conn.remote_domain, op });
+    conn.fail("read-failed");
     daemon.closeOutboundConn(batch, conn);
 }
 
@@ -3486,8 +3500,13 @@ fn completeOutboundTls(daemon: *S2sDaemon, batch: *ChangeList, slot: usize, conn
         return;
     };
 
-    // Wait for remote stream open + features.
-    batch.addRead(conn.fd, OUTBOUND_UDATA_BASE + slot) catch {};
+    // Wait for remote stream open + features. The pooled handshake path
+    // explicitly removed this read filter before another thread owned the
+    // fd, so failing to restore it here must be terminal for the conn.
+    batch.addRead(conn.fd, OUTBOUND_UDATA_BASE + slot) catch {
+        failOutboundReadPath(daemon, batch, conn, "post-TLS stream-open read arm");
+        return;
+    };
     if (conn.hasPendingWrite()) {
         batch.addWriteOnce(conn.fd, OUTBOUND_UDATA_BASE + slot) catch {
             failOutboundWritePath(daemon, batch, conn, "write-failed", "post-TLS stream-open write arm");
@@ -5246,6 +5265,46 @@ test "S2sDaemon: teardown reports only stanzas the write cursor did not finish" 
         "unsent1@us.example",
         "b@them.example",
     );
+}
+
+test "S2sDaemon: initial stream-open read-arm failure closes the outbound conn" {
+    const alloc = std.testing.allocator;
+    var daemon = try S2sDaemon.init(alloc, "us.example");
+    defer daemon.deinit();
+
+    const t = try makeTestCleartextConn(&daemon, "them.example");
+    defer posix.close(t.peer_fd);
+    daemon.outbound[0] = t.conn;
+
+    // The stream-open write drains, then the first read arm has no slot in
+    // the changelist. The connect deadline was already cleared, so losing
+    // this arm would strand the conn permanently.
+    var scratch: [0]posix.Kevent = undefined;
+    var cl = ChangeList.init(&scratch);
+    handleOutboundWritable(&daemon, &cl, 0);
+
+    try std.testing.expect(daemon.outbound[0] == null);
+    try std.testing.expect(daemon.pool.connections.get("them.example") == null);
+}
+
+test "S2sDaemon: post-TLS stream-open read-arm failure closes the outbound conn" {
+    const alloc = std.testing.allocator;
+    var daemon = try S2sDaemon.init(alloc, "us.example");
+    defer daemon.deinit();
+
+    var link = try makeTestTlsLink(&daemon, "them.example");
+    defer link.deinit();
+    daemon.outbound[0] = link.conn;
+
+    // completeOutboundTls is also the pooled-handshake completion path. Its
+    // read arm is mandatory because the pool handoff explicitly removed the
+    // filter while another thread owned the fd.
+    var scratch: [0]posix.Kevent = undefined;
+    var cl = ChangeList.init(&scratch);
+    completeOutboundTls(&daemon, &cl, 0, link.conn);
+
+    try std.testing.expect(daemon.outbound[0] == null);
+    try std.testing.expect(daemon.pool.connections.get("them.example") == null);
 }
 
 test "S2sDaemon: a failed conn is answered before a replacement is created" {
