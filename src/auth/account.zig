@@ -353,6 +353,10 @@ fn testInviteValidator(ctx: *TestInviteCtx) InviteValidator {
     return .{ .ctx = ctx, .validateFn = testInviteValidate };
 }
 
+fn putHeldPoolJob(pool: *testkit.TestCryptoPool, password: []const u8) !u64 {
+    return pool.put(password, @splat(2), 1, @splat(3));
+}
+
 test "AuthHandler: denied registrations do not count as auth failures" {
     const allocator = std.testing.allocator;
 
@@ -821,7 +825,7 @@ test "AuthHandler: a rejected account admission leaves the invite untouched" {
     var pool = testkit.TestCryptoPool{ .allocator = allocator };
     defer pool.stop();
     for (0..crypto_pool_mod.MAX_JOBS) |_| {
-        _ = try pool.put("held", @splat(2), 1, @splat(3));
+        _ = try putHeldPoolJob(&pool, "held");
     }
     handler.enableCryptoPool(&pool);
 
