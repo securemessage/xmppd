@@ -169,9 +169,9 @@ pub const SqliteBackend = struct {
     }
 
     /// Conditional insert: plain INSERT, so a duplicate primary key reports
-    /// error.Conflict at insert time. Called from WriteBatch.putIfAbsent,
-    /// which runs inside the batch's IMMEDIATE transaction: the write lock
-    /// is already held, so the check is atomic across processes.
+    /// error.Conflict at insert time. The single statement is atomic with
+    /// respect to other writers; batch callers use the same INSERT inside
+    /// their IMMEDIATE transaction.
     pub fn putIfAbsent(self: *SqliteBackend, ns: []const u8, key: []const u8, value: []const u8) !void {
         self.write_mutex.lock();
         defer self.write_mutex.unlock();
