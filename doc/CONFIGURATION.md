@@ -52,7 +52,7 @@ listed under the daemon that accepts them.
 | `ip_lockout_threshold` | `20` | auth, oidc | Consecutive IP failures before that address is temporarily locked |
 | `users_scan_limit` | `100000` | auth | Startup users scan bound |
 | `rate_limit` | `true` | auth, oidc | Rate limiting master switch; `false` disables it entirely (testing/benchmarks only) |
-| `crypto_threads` | `4` | auth | Password hash threads (`0` disables the pool and derives inline) |
+| `crypto_threads` | `4` | auth | Password hash threads (`0` derives inline and rejects account mutations) |
 | `lane_threads` | `0` | auth | Auth IPC/event lane threads; `0` follows `core.workers` |
 | `registration` | `false` | auth | In-band registration (XEP-0077) |
 | `require_invite` | `true` | auth | Require invitation code for registration |
