@@ -27,6 +27,7 @@ const root_allocator = @import("root_allocator");
 pub const std_options = xmppd_log.std_options;
 
 const Server = @import("worker/worker.zig").Server;
+const Listener = @import("listener.zig").Listener;
 const conf = @import("conf");
 const schema = @import("schema");
 const generic_roster = @import("roster_store");
@@ -361,9 +362,12 @@ pub fn main() !void {
     var worker_args: [MAX_LISTEN_FDS]WorkerArgs = undefined;
 
     var spawned: usize = 0;
+    var workers_joined = false;
     errdefer {
-        requestWorkerShutdown(&ctx);
-        for (threads[0..spawned]) |thread| thread.join();
+        if (!workers_joined) {
+            requestWorkerShutdown(&ctx);
+            for (threads[0..spawned]) |thread| thread.join();
+        }
     }
 
     var spawn_failed = false;
@@ -387,15 +391,9 @@ pub fn main() !void {
         server.fanout_queue.batch_size = fan_out_batch_size;
         defer server.deinit();
         try configureServer(&server, &ctx, @intCast(listen_fd_count - 1));
-        server.run() catch |err| {
-            log.err("main worker error: {}", .{err});
-        };
-    }
-
-    // Join all spawned threads
-    i = 0;
-    while (i < spawned) : (i += 1) {
-        threads[i].join();
+        const run_result = runMainWorkerAndJoin(&server, &ctx, threads[0..spawned]);
+        workers_joined = true;
+        try run_result;
     }
 
     log.info("shutdown complete ({d} workers)", .{worker_count});
@@ -523,6 +521,17 @@ fn requestWorkerShutdown(ctx: *WorkerCtx) void {
     }
 }
 
+fn runMainWorkerAndJoin(server: *Server, ctx: *WorkerCtx, threads: []const std.Thread) !void {
+    var run_error: ?anyerror = null;
+    server.run() catch |err| {
+        log.warn("main worker error: {}", .{err});
+        requestWorkerShutdown(ctx);
+        run_error = err;
+    };
+    for (threads) |thread| thread.join();
+    if (run_error) |err| return err;
+}
+
 test "core worker shutdown request sets the latch and wakes every endpoint" {
     var ds = try DeliverySystem.init(testing.allocator, 2);
     defer ds.deinit();
@@ -535,6 +544,109 @@ test "core worker shutdown request sets the latch and wakes every endpoint" {
     try testing.expect(ctx.shutdown.load(.acquire));
     try testing.expect(ds.getState(0).wake_pending.load(.seq_cst));
     try testing.expect(ds.getState(1).wake_pending.load(.seq_cst));
+}
+
+test "core main worker run failure wakes and joins a peer before returning" {
+    const allocator = testing.allocator;
+    var tmp = testing.tmpDir(.{});
+    defer tmp.cleanup();
+    try tmp.dir.makePath("op");
+    const op_path = try tmp.dir.realpathAlloc(allocator, "op");
+    defer allocator.free(op_path);
+    var op_db = try OpBackendMod.Backend.open(op_path, .{});
+    defer op_db.close();
+    var offline_store = GenericOfflineStore(OpBackendType).init(&op_db, allocator);
+
+    var session_map = try SessionMap.init(allocator, 2, 0);
+    defer session_map.deinit();
+    var ds = try DeliverySystem.init(allocator, 2);
+    defer ds.deinit();
+
+    var ctx = WorkerCtx{
+        .host = "localhost",
+        .cert_path = null,
+        .key_path = null,
+        .auth_socket = null,
+        .s2s_socket = null,
+        .per_worker_sessions = 8,
+        .fan_out_batch_size = 1,
+        .sm_max_unacked_bytes = 4096,
+        .skip_tls = true,
+        .roster = null,
+        .offline = null,
+        .archive = null,
+        .archive_queue = null,
+        .vcard = null,
+        .muc_enabled = false,
+        .room_store = null,
+        .block_store = null,
+        .pep_store = null,
+        .muc_host = null,
+        .session_map = &session_map,
+        .delivery_system = &ds,
+        .oidc_import_avatar = false,
+        .scram_exchange_slots = 1,
+        .shared_ssl_ctx = null,
+        .handshake_pool = null,
+        .shutdown = std.atomic.Value(bool).init(false),
+        .allocator = allocator,
+    };
+
+    const PeerRun = struct {
+        args: WorkerArgs,
+        stopped: std.atomic.Value(bool) = std.atomic.Value(bool).init(false),
+
+        fn run(self: *@This()) void {
+            workerThread(&self.args);
+            self.stopped.store(true, .release);
+        }
+    };
+
+    const peer_listener = try Listener.init("127.0.0.1", 0, false, 16);
+    const main_listener = Listener.init("127.0.0.1", 0, false, 16) catch |err| {
+        std.posix.close(peer_listener.fd);
+        return err;
+    };
+    var peer_run = PeerRun{
+        .args = .{ .fd = peer_listener.fd, .worker_id = 0, .ctx = &ctx },
+    };
+    const peer_thread = std.Thread.spawn(.{}, PeerRun.run, .{&peer_run}) catch |err| {
+        std.posix.close(peer_listener.fd);
+        std.posix.close(main_listener.fd);
+        return err;
+    };
+    var peer_joined = false;
+    defer {
+        if (!peer_joined) {
+            requestWorkerShutdown(&ctx);
+            peer_thread.join();
+        }
+    }
+
+    var spins: usize = 0;
+    while (!ds.getState(0).isActive() and spins < 100_000) : (spins += 1) {
+        std.Thread.yield() catch {};
+    }
+    try testing.expect(ds.getState(0).isActive());
+
+    var server: Server = undefined;
+    server.initFromFdOpts("localhost", main_listener.fd, allocator, 8, true) catch |err| {
+        std.posix.close(main_listener.fd);
+        return err;
+    };
+    defer server.deinit();
+    server.fanout_queue.batch_size = 1;
+    try configureServer(&server, &ctx, 1);
+    server.offline = &offline_store;
+    server.sm_drain_exec.test_fail_start = true;
+
+    const threads = [_]std.Thread{peer_thread};
+    const run_result = runMainWorkerAndJoin(&server, &ctx, &threads);
+    peer_joined = true;
+
+    try testing.expectError(error.SystemResources, run_result);
+    try testing.expect(ctx.shutdown.load(.acquire));
+    try testing.expect(peer_run.stopped.load(.acquire));
 }
 
 /// Configure a Server instance with TLS, auth, S2S, roster, offline, archive, vcard, MUC, and session map.

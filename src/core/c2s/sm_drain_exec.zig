@@ -21,8 +21,12 @@
 //! loop's memory can go away.
 
 const std = @import("std");
+const builtin = @import("builtin");
 const posix = std.posix;
 const log = std.log.scoped(.sm_drain_exec);
+
+const TestFailStart = if (builtin.is_test) bool else void;
+const test_fail_start_zero: TestFailStart = if (builtin.is_test) false else {};
 
 const Blob = @import("delivery_queue").Blob;
 const router = @import("../routing/router.zig");
@@ -121,6 +125,7 @@ pub const Executor = struct {
     /// start/submit; never written cross-thread.
     test_after_publish: ?*const fn (ctx: ?*anyopaque) void = null,
     test_after_publish_ctx: ?*anyopaque = null,
+    test_fail_start: TestFailStart = test_fail_start_zero,
 
     /// Queue a store job. Non-blocking: fails with error.Full when the
     /// ring is at MAX_JOBS or the job allocation fails, so the caller
@@ -208,6 +213,10 @@ pub const Executor = struct {
     /// `pumpStore` steps the queue synchronously.
     pub fn start(self: *Executor) !void {
         std.debug.assert(!self.started);
+        if (builtin.is_test and self.test_fail_start) {
+            self.test_fail_start = false;
+            return error.SystemResources;
+        }
         const fds = try posix.pipe();
         _ = std.c.fcntl(fds[0], std.c.F.SETFL, @as(c_int, @bitCast(std.c.O{ .NONBLOCK = true })));
         _ = std.c.fcntl(fds[1], std.c.F.SETFL, @as(c_int, @bitCast(std.c.O{ .NONBLOCK = true })));

@@ -429,16 +429,13 @@ fn laneMain(lane: *Lane) void {
 
     var runtime_wait_failure = false;
     while (!lane.stopping.load(.acquire) or lane.active_count.load(.acquire) != 0 or queuedLen(lane) != 0) {
-        if (lane.test_wait_error.swap(false, .acq_rel)) {
-            runtime_wait_failure = !lane.stopping.load(.acquire);
-            lane.failed.store(true, .release);
-            log.warn("handshake lane wait failed: injected test fault", .{});
-            break;
+        if (builtin.is_test and lane.test_wait_error.swap(false, .acq_rel)) {
+            lane.loop.internal_failure = .timer;
         }
         lane.loop.wait() catch |err| {
             runtime_wait_failure = !lane.stopping.load(.acquire);
             lane.failed.store(true, .release);
-            log.err("handshake lane wait failed: {s}", .{@errorName(err)});
+            log.warn("handshake lane wait failed: {s}", .{@errorName(err)});
             break;
         };
         while (lane.loop.next()) |ev| {

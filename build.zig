@@ -1791,6 +1791,10 @@ pub fn build(b: *std.Build) void {
     core_mod.addImport("room_mailbox", server_room_mailbox_mod);
     core_mod.addImport("block_store", server_block_store_mod);
     core_mod.addImport("pep_store", server_pep_store_mod);
+    core_mod.addImport("user_store", server_user_store_mod);
+    core_mod.addImport("lock_store", server_lock_store_mod);
+    core_mod.addImport("invite_store", server_invite_store_mod);
+    core_mod.addImport("oidc_identity_store", server_oidc_identity_mod);
     core_mod.addImport("conf", conf_mod);
     core_mod.addImport("schema", schema_mod);
     core_mod.addImport("xmppd_log", xmppd_log_mod);
