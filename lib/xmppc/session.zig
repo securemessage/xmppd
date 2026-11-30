@@ -1318,6 +1318,27 @@ pub const Session = struct {
         self.writeAfter(self.engine);
     }
 
+    /// Queue one owned application-stanza allocation for delivery. This
+    /// always consumes `stanza`: when SM is enabled the allocation becomes
+    /// the SM queue entry itself, and otherwise it is freed after the bytes
+    /// have been copied into the session write queue (including error paths).
+    /// Engine thread only; postStanza uses this to avoid a second heap copy.
+    pub fn sendStanzaOwned(self: *Session, stanza: []u8) !void {
+        var sm_owned = false;
+        defer if (!sm_owned) self.engine.allocator.free(stanza);
+
+        if (self.phase != .established) return error.NotEstablished;
+        if (self.sm_enabled) {
+            const depth = try self.engine.smTrackSendOwned(self.sm_id, stanza);
+            sm_owned = true;
+            // Nudge the server for an ack every 16 unacked stanzas so the
+            // queue can't grow silently on a quiet peer.
+            if (depth % 16 == 0) try self.queue("<r xmlns='urn:xmpp:sm:3'/>");
+        }
+        try self.queue(stanza);
+        self.writeAfter(self.engine);
+    }
+
     /// Test seam (socketpair harness): queue raw bytes through the same path
     /// the FSM actions use — respects overflow ordering and the TLS pinned
     /// buffer, flushes immediately, re-arms write interest when pending.
