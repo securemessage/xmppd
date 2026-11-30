@@ -135,5 +135,6 @@ file keys are errors too. Existing `[oidc] rate_max_per_account` and
 Both `--help` outputs are generated from the schema and include every
 accepted CLI spelling and the actual defaults. The shared storage default
 stays `/var/db/xmppd`, and `auth.crypto_threads` defaults to `4` (`0`
-disables the pool). An unset `[oidc] socket` inherits `[auth] socket`;
+derives passwords inline and rejects account mutations). An unset
+`[oidc] socket` inherits `[auth] socket`;
 an explicit OIDC socket or child `--socket` overrides it.
