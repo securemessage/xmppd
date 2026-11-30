@@ -51,10 +51,16 @@ pub fn InviteStore(comptime Backend: type) type {
             log.info("invite created: {s} (max_uses={d}, expires={d})", .{ code, max_uses, expires_epoch });
         }
 
-        /// Validate and consume an invitation code.
+        /// Validate and consume an invitation code. The read, expiry/use
+        /// checks and increment commit in one write transaction, so lanes
+        /// cannot both consume the same final use.
         /// Returns true if the code is valid and was consumed, false otherwise.
         pub fn validate(self: *Self, allocator: std.mem.Allocator, code: []const u8) !bool {
-            const raw = self.backend.get(allocator, NAMESPACE, code) catch return false;
+            var batch = try self.backend.writeBatch();
+            var ended = false;
+            defer if (!ended) batch.abort();
+
+            const raw = batch.get(allocator, NAMESPACE, code) catch return false;
             const data = raw orelse return false;
             defer allocator.free(data);
 
@@ -78,7 +84,9 @@ pub fn InviteStore(comptime Backend: type) type {
             // Consume one use
             record.current_uses += 1;
             const updated = serialize(record);
-            try self.backend.put(NAMESPACE, code, &updated);
+            try batch.put(NAMESPACE, code, &updated);
+            try batch.commit();
+            ended = true;
 
             log.info("invite consumed: {s} ({d}/{d})", .{ code, record.current_uses, record.max_uses });
             return true;
@@ -241,4 +249,44 @@ test "generateCode: produces 16-char code" {
     const code = generateCode(&buf);
     try std.testing.expectEqual(@as(usize, 16), code.len);
     try std.testing.expectEqualStrings("INV-", code[0..4]);
+}
+
+test "InviteStore: concurrent lanes consume a one-use invite exactly once" {
+    const MemoryBackend = backend_mod.MemoryBackend;
+    const Store = InviteStore(MemoryBackend);
+
+    var db = try MemoryBackend.open("", .{});
+    defer db.close();
+    var store = Store.init(&db);
+    try store.create("INV-race", 1, 0);
+
+    const N = 8;
+    var arrived: std.atomic.Value(u32) = .init(0);
+    var go: std.atomic.Value(u32) = .init(0);
+    var results: [N]bool = .{false} ** N;
+    var threads: [N]std.Thread = undefined;
+
+    const Worker = struct {
+        fn run(s: *Store, arrivals: *std.atomic.Value(u32), flag: *std.atomic.Value(u32), out: *bool) void {
+            _ = arrivals.fetchAdd(1, .acq_rel);
+            while (flag.load(.acquire) == 0) std.atomic.spinLoopHint();
+            out.* = s.validate(std.heap.c_allocator, "INV-race") catch false;
+        }
+    };
+
+    for (0..N) |i| {
+        threads[i] = try std.Thread.spawn(.{}, Worker.run, .{ &store, &arrived, &go, &results[i] });
+    }
+    while (arrived.load(.acquire) != N) std.atomic.spinLoopHint();
+    go.store(1, .release);
+    for (&threads) |t| t.join();
+
+    var successes: usize = 0;
+    for (results) |result| {
+        if (result) successes += 1;
+    }
+    try std.testing.expectEqual(@as(usize, 1), successes);
+
+    const record = (try store.get(std.testing.allocator, "INV-race")).?;
+    try std.testing.expectEqual(@as(u16, 1), record.current_uses);
 }

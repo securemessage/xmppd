@@ -45,7 +45,7 @@ pub const PendingAccount = struct {
 fn resultReason(op: crypto_pool_mod.AccountOp, result: crypto_pool_mod.AccountResult) []const u8 {
     if (result == .success) return "";
     return switch (op) {
-        .register_user => if (result == .conflict) "conflict" else "internal-server-error",
+        .register_user => if (result == .conflict) "conflict" else if (result == .not_allowed) "not-allowed" else "internal-server-error",
         .password_change => if (result == .item_not_found) "item-not-found" else "internal-server-error",
         .account_delete => "internal-server-error",
     };
@@ -74,9 +74,19 @@ fn immediateResult(op: crypto_pool_mod.AccountOp, conn_id: u32, reason: []const 
 /// a pool job is available and on the lane only for the explicit no-pool
 /// compatibility path (OIDC/tests). Logging is outside the credential-cache
 /// mutex in both cases.
-fn executeAccountOperation(comptime Store: type, self: *handler_mod.AuthHandler(Store), op: crypto_pool_mod.AccountOp, username: []const u8, password: []const u8) crypto_pool_mod.AccountResult {
+fn executeAccountOperation(comptime Store: type, self: *handler_mod.AuthHandler(Store), op: crypto_pool_mod.AccountOp, username: []const u8, password: []const u8, invite_code: []const u8, consume_invite: bool) crypto_pool_mod.AccountResult {
     switch (op) {
         .register_user => {
+            if (consume_invite) {
+                const validator = self.invite_validator orelse {
+                    log.info("registration rejected: invite validator unavailable for '{s}'", .{username});
+                    return .not_allowed;
+                };
+                if (!validator.validate(invite_code)) {
+                    log.info("registration rejected: invalid invite code for '{s}'", .{username});
+                    return .not_allowed;
+                }
+            }
             self.store.addUser(self.allocator, username, password) catch |err| {
                 const result: crypto_pool_mod.AccountResult = if (err == error.UserExists or err == error.OidcBound) .conflict else .internal_error;
                 log.info("registration failed for '{s}': {s}", .{ username, resultReason(op, result) });
@@ -117,7 +127,7 @@ pub fn accountExecutor(comptime Store: type) crypto_pool_mod.AccountExecuteFn {
     return struct {
         fn run(ctx: *anyopaque, job: *const crypto_pool_mod.Job) crypto_pool_mod.AccountResult {
             const self: *handler_mod.AuthHandler(Store) = @ptrCast(@alignCast(ctx));
-            return executeAccountOperation(Store, self, job.account_op, job.accountUsername(), job.accountPassword());
+            return executeAccountOperation(Store, self, job.account_op, job.accountUsername(), job.accountPassword(), job.accountInvite(), job.account_consume_invite);
         }
     }.run;
 }
@@ -127,7 +137,7 @@ pub fn accountExecutor(comptime Store: type) crypto_pool_mod.AccountExecuteFn {
 /// routed to the owning lane blocks on the same mutex rather than observing
 /// a half-published job. The table is fixed at MAX_JOBS, so the scan cannot
 /// fail independently of the pool's own outstanding-job bound.
-fn enqueueAccountJob(comptime Store: type, self: *handler_mod.AuthHandler(Store), op: crypto_pool_mod.AccountOp, username: []const u8, password: []const u8, conn_id: u32, slot: u32, slot_gen: u32) !void {
+fn enqueueAccountJob(comptime Store: type, self: *handler_mod.AuthHandler(Store), op: crypto_pool_mod.AccountOp, username: []const u8, password: []const u8, invite_code: []const u8, consume_invite: bool, conn_id: u32, slot: u32, slot_gen: u32) !void {
     const pool = self.crypto_pool orelse return error.NoWorkerPool;
     self.pending_account_mutex.lock();
     defer self.pending_account_mutex.unlock();
@@ -145,6 +155,8 @@ fn enqueueAccountJob(comptime Store: type, self: *handler_mod.AuthHandler(Store)
         op,
         username,
         password,
+        invite_code,
+        consume_invite,
         self,
         accountExecutor(Store),
     ) catch |err| return err;
@@ -158,15 +170,15 @@ fn enqueueAccountJob(comptime Store: type, self: *handler_mod.AuthHandler(Store)
     };
 }
 
-fn deferredOrInline(comptime Store: type, self: *handler_mod.AuthHandler(Store), op: crypto_pool_mod.AccountOp, username: []const u8, password: []const u8, conn_id: u32, slot: u32, slot_gen: u32) handler_mod.HandleResult {
+fn deferredOrInline(comptime Store: type, self: *handler_mod.AuthHandler(Store), op: crypto_pool_mod.AccountOp, username: []const u8, password: []const u8, invite_code: []const u8, consume_invite: bool, conn_id: u32, slot: u32, slot_gen: u32) handler_mod.HandleResult {
     if (self.crypto_pool != null) {
-        enqueueAccountJob(Store, self, op, username, password, conn_id, slot, slot_gen) catch |err| {
+        enqueueAccountJob(Store, self, op, username, password, invite_code, consume_invite, conn_id, slot, slot_gen) catch |err| {
             const reason: []const u8 = if (err == error.QueueFull) "resource-constraint" else "internal-server-error";
             return immediateResult(op, conn_id, reason);
         };
         return .deferred;
     }
-    const result = executeAccountOperation(Store, self, op, username, password);
+    const result = executeAccountOperation(Store, self, op, username, password, invite_code, consume_invite);
     return .{ .reply = resultMessage(op, conn_id, result) };
 }
 
@@ -215,7 +227,7 @@ pub fn handlePasswordChange(comptime Store: type, self: *handler_mod.AuthHandler
         return immediateResult(.password_change, req.conn_id, "not-acceptable");
     };
 
-    return deferredOrInline(Store, self, .password_change, account_username, req.new_password, req.conn_id, slot, slot_gen);
+    return deferredOrInline(Store, self, .password_change, account_username, req.new_password, "", false, req.conn_id, slot, slot_gen);
 }
 
 pub fn handleAccountDelete(comptime Store: type, self: *handler_mod.AuthHandler(Store), req: protocol.AccountDeleteRequest, slot: u32, slot_gen: u32) handler_mod.HandleResult {
@@ -238,7 +250,7 @@ pub fn handleAccountDelete(comptime Store: type, self: *handler_mod.AuthHandler(
 
     // Lock rows are intentionally left to xmppctl unlock/expiry; the worker
     // removes only the credential row and invalidates the auth cache.
-    return deferredOrInline(Store, self, .account_delete, account_username, "", req.conn_id, slot, slot_gen);
+    return deferredOrInline(Store, self, .account_delete, account_username, "", "", false, req.conn_id, slot, slot_gen);
 }
 
 pub fn handleRegisterRequest(comptime Store: type, self: *handler_mod.AuthHandler(Store), req: protocol.RegisterRequest, slot: u32, slot_gen: u32) handler_mod.HandleResult {
@@ -287,23 +299,24 @@ pub fn handleRegisterRequest(comptime Store: type, self: *handler_mod.AuthHandle
         return immediateResult(.register_user, req.conn_id, "not-acceptable");
     };
 
-    // Validate invitation code if required (skip for admin)
+    // Invitation consumption is part of the account job: it must happen
+    // only after the pool reservation succeeds, never before admission on
+    // this lane. Presence and shape checks remain here so malformed requests
+    // do not consume worker capacity.
+    var invite_code: []const u8 = "";
+    var consume_invite = false;
     if (!is_admin and self.reg_config.require_invite) {
-        if (req.invite_code.len == 0) {
+        if (req.invite_code.len == 0 or req.invite_code.len > crypto_pool_mod.ACCOUNT_INVITE_LEN_MAX) {
             return immediateResult(.register_user, req.conn_id, "not-allowed");
         }
-        if (self.invite_validator) |validator| {
-            if (!validator.validate(req.invite_code)) {
-                log.info("registration rejected: invalid invite code for '{s}'", .{req.username});
-                return immediateResult(.register_user, req.conn_id, "not-allowed");
-            }
-        } else {
-            // No validator configured but invites required: reject
+        if (self.invite_validator == null) {
             return immediateResult(.register_user, req.conn_id, "not-allowed");
         }
+        invite_code = req.invite_code;
+        consume_invite = true;
     }
 
-    return deferredOrInline(Store, self, .register_user, canon_username, req.password, req.conn_id, slot, slot_gen);
+    return deferredOrInline(Store, self, .register_user, canon_username, req.password, invite_code, consume_invite, req.conn_id, slot, slot_gen);
 }
 
 // ============================================================================
@@ -314,13 +327,32 @@ const testkit = @import("testkit.zig");
 const backend_mod = @import("backend");
 const oidc_ids = @import("oidc_identity_store");
 const user_store_mod = @import("user_store");
+const invite_store_mod = @import("invite_store");
 const MemoryBackend = backend_mod.MemoryBackend;
 const TestUserStore = user_store_mod.UserStore(MemoryBackend);
+const TestInviteStore = invite_store_mod.InviteStore(MemoryBackend);
 const TestHandler = handler_mod.AuthHandler(TestUserStore);
 const handleSync = testkit.handleSync;
 const plainPayload = testkit.plainPayload;
 const plainRequest = testkit.plainRequest;
 const RateLimiter = @import("rate_limiter").RateLimiter;
+
+const TestInviteCtx = struct {
+    store: *TestInviteStore,
+    allocator: std.mem.Allocator,
+    calls: u32 = 0,
+};
+
+fn testInviteValidate(raw_ctx: *anyopaque, code: []const u8) bool {
+    const ctx: *TestInviteCtx = @ptrCast(@alignCast(raw_ctx));
+    ctx.calls += 1;
+    return ctx.store.validate(ctx.allocator, code) catch false;
+}
+
+fn testInviteValidator(ctx: *TestInviteCtx) InviteValidator {
+    return .{ .ctx = ctx, .validateFn = testInviteValidate };
+}
+
 test "AuthHandler: denied registrations do not count as auth failures" {
     const allocator = std.testing.allocator;
 
@@ -710,6 +742,103 @@ test "AuthHandler: account mutations defer through the crypto pool" {
     try std.testing.expect(delete_reply.msg == .account_delete_result);
     try std.testing.expect(delete_reply.msg.account_delete_result.success);
     try std.testing.expect((try store.lookup(allocator, "alice")) == null);
+}
+
+test "AuthHandler: deferred registration consumes the invite in the account job" {
+    const allocator = std.testing.allocator;
+
+    var db = try MemoryBackend.open("", .{});
+    defer db.close();
+    var store = TestUserStore.init(&db);
+    var invites = TestInviteStore.init(&db);
+    try invites.create("INV-one", 1, 0);
+
+    var handler = try TestHandler.init(allocator, &store, .{});
+    defer handler.deinit();
+    handler.reg_config = .{ .enabled = true, .require_invite = true };
+    var invite_ctx = TestInviteCtx{ .store = &invites, .allocator = allocator };
+    handler.invite_validator = testInviteValidator(&invite_ctx);
+
+    var pool = testkit.TestCryptoPool{ .allocator = allocator };
+    try pool.start(1);
+    defer pool.stop();
+    handler.enableCryptoPool(&pool);
+
+    const initial = handler.handleMessage(.{ .register_request = .{
+        .conn_id = 720,
+        .username = "alice",
+        .password = "pw",
+        .invite_code = "INV-one",
+        .client_ip = "10.0.0.40",
+    } }, 10, 6);
+    try std.testing.expect(initial == .deferred);
+
+    try testkit.waitForPoolWake(&pool);
+    const completion = pool.popCompletion() orelse return error.NoCompletion;
+    var reply = handler.takeCryptoReply(completion) orelse return error.NoPendingReply;
+    defer reply.deinit(allocator);
+    try std.testing.expect(reply.msg == .register_result);
+    try std.testing.expect(reply.msg.register_result.success);
+    try std.testing.expect((try store.lookup(allocator, "alice")) != null);
+    try std.testing.expectEqual(@as(u32, 1), invite_ctx.calls);
+    const consumed = (try invites.get(allocator, "INV-one")).?;
+    try std.testing.expectEqual(@as(u16, 1), consumed.current_uses);
+
+    const exhausted_initial = handler.handleMessage(.{ .register_request = .{
+        .conn_id = 721,
+        .username = "bob",
+        .password = "pw",
+        .invite_code = "INV-one",
+        .client_ip = "10.0.0.41",
+    } }, 11, 7);
+    try std.testing.expect(exhausted_initial == .deferred);
+    try testkit.waitForPoolWake(&pool);
+    const exhausted_completion = pool.popCompletion() orelse return error.NoCompletion;
+    var exhausted_reply = handler.takeCryptoReply(exhausted_completion) orelse return error.NoPendingReply;
+    defer exhausted_reply.deinit(allocator);
+    try std.testing.expect(exhausted_reply.msg == .register_result);
+    try std.testing.expect(!exhausted_reply.msg.register_result.success);
+    try std.testing.expectEqualStrings("not-allowed", exhausted_reply.msg.register_result.reason);
+    try std.testing.expect((try store.lookup(allocator, "bob")) == null);
+    try std.testing.expectEqual(@as(u32, 2), invite_ctx.calls);
+}
+
+test "AuthHandler: a rejected account admission leaves the invite untouched" {
+    const allocator = std.testing.allocator;
+
+    var db = try MemoryBackend.open("", .{});
+    defer db.close();
+    var store = TestUserStore.init(&db);
+    var invites = TestInviteStore.init(&db);
+    try invites.create("INV-unused", 1, 0);
+
+    var handler = try TestHandler.init(allocator, &store, .{});
+    defer handler.deinit();
+    handler.reg_config = .{ .enabled = true, .require_invite = true };
+    var invite_ctx = TestInviteCtx{ .store = &invites, .allocator = allocator };
+    handler.invite_validator = testInviteValidator(&invite_ctx);
+
+    var pool = testkit.TestCryptoPool{ .allocator = allocator };
+    defer pool.stop();
+    for (0..crypto_pool_mod.MAX_JOBS) |_| {
+        _ = try pool.put("held", @splat(2), 1, @splat(3));
+    }
+    handler.enableCryptoPool(&pool);
+
+    const reply = handleSync(&handler, .{ .register_request = .{
+        .conn_id = 722,
+        .username = "carol",
+        .password = "pw",
+        .invite_code = "INV-unused",
+        .client_ip = "10.0.0.42",
+    } }) orelse return error.NoResponse;
+    try std.testing.expect(reply == .register_result);
+    try std.testing.expect(!reply.register_result.success);
+    try std.testing.expectEqualStrings("resource-constraint", reply.register_result.reason);
+    try std.testing.expectEqual(@as(u32, 0), invite_ctx.calls);
+    const record = (try invites.get(allocator, "INV-unused")).?;
+    try std.testing.expectEqual(@as(u16, 0), record.current_uses);
+    try std.testing.expect((try store.lookup(allocator, "carol")) == null);
 }
 
 test "AuthHandler: registration rejects PRECIS-invalid names with not-acceptable" {

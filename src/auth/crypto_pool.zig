@@ -58,6 +58,11 @@ comptime {
 /// the RFC 7622 UsernameCaseMapped octet bound (1023).
 pub const ACCOUNT_USERNAME_LEN_MAX: usize = 1023;
 
+/// Largest invite code carried by a registration job. This matches the
+/// core registration form buffer, larger than the generated INV-xxxxxxxxxxxx
+/// shape but still bounded for fixed job slots.
+pub const ACCOUNT_INVITE_LEN_MAX: usize = 256;
+
 pub const JobKind = enum {
     password_verify,
     account,
@@ -73,6 +78,7 @@ pub const AccountResult = enum {
     success,
     conflict,
     item_not_found,
+    not_allowed,
     internal_error,
 };
 
@@ -107,8 +113,11 @@ pub const Job = struct {
     account_op: AccountOp,
     account_username_len: u16,
     account_password_len: u16,
+    account_invite_len: u16,
+    account_consume_invite: bool,
     account_username: [ACCOUNT_USERNAME_LEN_MAX]u8,
     account_password: [PASSWORD_LEN_MAX]u8,
+    account_invite: [ACCOUNT_INVITE_LEN_MAX]u8,
     account_ctx: ?*anyopaque,
     account_execute: ?AccountExecuteFn,
 
@@ -118,6 +127,10 @@ pub const Job = struct {
 
     pub fn accountPassword(self: *const Job) []const u8 {
         return self.account_password[0..self.account_password_len];
+    }
+
+    pub fn accountInvite(self: *const Job) []const u8 {
+        return self.account_invite[0..self.account_invite_len];
     }
 };
 
@@ -228,8 +241,11 @@ pub const CryptoPool = struct {
             .account_op = .register_user,
             .account_username_len = 0,
             .account_password_len = 0,
+            .account_invite_len = 0,
+            .account_consume_invite = false,
             .account_username = undefined,
             .account_password = undefined,
+            .account_invite = undefined,
             .account_ctx = null,
             .account_execute = null,
         };
@@ -241,21 +257,25 @@ pub const CryptoPool = struct {
     }
 
     /// Queue an account mutation for the Store-specialized executor. The
-    /// inputs are canonical already; validation, admission and invite policy
-    /// stay on the calling lane, while the KDF/store mutation runs here off
-    /// the event loop. The same outstanding-job reservation bound as put()
-    /// applies, so every accepted account job owns exactly one completion.
+    /// inputs are canonical already; policy admission stays on the calling
+    /// lane, while invite consumption, the KDF and the store mutation run
+    /// here off the event loop after the job reservation succeeds. The same
+    /// outstanding-job reservation bound as put() applies, so every accepted
+    /// account job owns exactly one completion.
     pub fn putAccountLane(
         self: *CryptoPool,
         lane: u16,
         op: AccountOp,
         username: []const u8,
         password: []const u8,
+        invite_code: []const u8,
+        consume_invite: bool,
         ctx: *anyopaque,
         execute: AccountExecuteFn,
     ) !u64 {
         if (username.len == 0 or username.len > ACCOUNT_USERNAME_LEN_MAX) return error.InvalidAccountJob;
         if (password.len > PASSWORD_LEN_MAX) return error.InvalidAccountJob;
+        if (invite_code.len > ACCOUNT_INVITE_LEN_MAX) return error.InvalidAccountJob;
 
         self.job_mutex.lock();
         defer self.job_mutex.unlock();
@@ -285,13 +305,17 @@ pub const CryptoPool = struct {
             .account_op = op,
             .account_username_len = @intCast(username.len),
             .account_password_len = @intCast(password.len),
+            .account_invite_len = @intCast(invite_code.len),
+            .account_consume_invite = consume_invite,
             .account_username = undefined,
             .account_password = undefined,
+            .account_invite = undefined,
             .account_ctx = ctx,
             .account_execute = execute,
         };
         @memcpy(slot.account_username[0..username.len], username);
         @memcpy(slot.account_password[0..password.len], password);
+        @memcpy(slot.account_invite[0..invite_code.len], invite_code);
         self.job_tail += 1;
         metrics.poolQueued(self.job_tail - self.job_head);
         self.job_cond.signal();
@@ -380,7 +404,10 @@ pub const CryptoPool = struct {
             const slot = &self.job_slots[self.job_head % MAX_JOBS];
             switch (slot.kind) {
                 .password_verify => std.crypto.secureZero(u8, &slot.password),
-                .account => std.crypto.secureZero(u8, &slot.account_password),
+                .account => {
+                    std.crypto.secureZero(u8, &slot.account_password);
+                    std.crypto.secureZero(u8, &slot.account_invite);
+                },
             }
             self.job_head += 1;
         }
@@ -535,11 +562,15 @@ pub const CryptoPool = struct {
                         job.account_op = slot.account_op;
                         job.account_username_len = slot.account_username_len;
                         job.account_password_len = slot.account_password_len;
+                        job.account_invite_len = slot.account_invite_len;
+                        job.account_consume_invite = slot.account_consume_invite;
                         job.account_ctx = slot.account_ctx;
                         job.account_execute = slot.account_execute;
                         @memcpy(job.account_username[0..slot.account_username_len], slot.account_username[0..slot.account_username_len]);
                         @memcpy(job.account_password[0..slot.account_password_len], slot.account_password[0..slot.account_password_len]);
+                        @memcpy(job.account_invite[0..slot.account_invite_len], slot.account_invite[0..slot.account_invite_len]);
                         std.crypto.secureZero(u8, &slot.account_password);
+                        std.crypto.secureZero(u8, &slot.account_invite);
                     },
                 }
                 self.job_head += 1;
@@ -573,6 +604,7 @@ pub const CryptoPool = struct {
                 },
                 .account => {
                     defer std.crypto.secureZero(u8, &job.account_password);
+                    defer std.crypto.secureZero(u8, &job.account_invite);
                     const result = if (job.account_execute) |execute|
                         execute(job.account_ctx.?, &job)
                     else
