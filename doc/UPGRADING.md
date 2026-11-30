@@ -1,5 +1,36 @@
 # Upgrading
 
+## 0.9.0 -> 0.9.1: stateless SCRAM, SM drain and core TLS handshakes
+
+No operator migration is required for these changes.
+
+- SCRAM-SHA-256 authentication is now a stateless exchange. On a core
+  cache hit the core sends one `scram_verify` IPC request to `xmppd-auth`;
+  on a miss it first requests the public `(salt, iteration count)` with
+  `scram_params_request`. `xmppd-auth` creates `{db}/auth/scram_secret`
+  on first start if the file does not exist. Protect that file with the
+  same permissions and backup policy as the auth database: it keys
+  replay-detection tags and deterministic unknown-user credentials. It
+  does not key or MAC server nonces. The core mints each server nonce as
+  an issue timestamp plus random bytes, and the client proof covers that
+  timestamp because the nonce is inside server-first. If the file cannot
+  be loaded or created the daemon logs the error and uses a random
+  per-boot key; a corrupt published file refuses startup. Existing user
+  credentials remain valid.
+- Stream management now enforces `[core] sm_max_unacked_bytes` (default
+  4 MiB per session) in addition to the 256-entry count bound. On teardown
+  or the 300 second detached-session expiry, eligible messages are offered
+  to offline storage and other unacked stanzas are bounced or counted
+  according to type instead of silently disappearing.
+- Core C2S STARTTLS handshakes run in the bounded pool governed by `[tls]
+  handshake_threads`, `handshake_concurrency`, `handshake_queue` and
+  `handshake_timeout_ms`. These keys are used only by `xmppd-core`. In
+  this release `xmppd-s2s` still drives inbound and outbound TLS
+  handshakes inline on its own loop. The defaults require no
+  configuration. Raising the queue or concurrency increases worst-case
+  handshake memory and CPU; lowering them increases admission refusals
+  during reconnect storms.
+
 ## 0.9.0 -> 0.9.1: OIDC account binding
 
 v0.9.1 changes how `xmppd-auth-oidc` maps IdP identities to XMPP

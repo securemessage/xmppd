@@ -16,8 +16,8 @@ polymorphism for performance at scale.
 - **Hybrid process model** - master daemon supervises isolated components
 - **Async I/O** - kqueue/kevent event loop handles millions of concurrent connections
 - **DANE-first** - TLSA certificate validation as primary trust path for S2S federation
-- **Pluggable storage** - RocksDB (default), PostgreSQL, MariaDB, LDAP
-- **Pluggable auth** - internal, LDAP, OIDC, PAM
+- **Pluggable storage** - LMDB, RocksDB, SQLite selected at build time
+- **Pluggable auth** - internal SCRAM/PLAIN or OIDC OAUTHBEARER/PLAIN daemon
 - **Postfix admin UX** - one package, one config, one service
 
 ### Target Platforms
@@ -45,7 +45,7 @@ polymorphism for performance at scale.
 | XEP-0163 | Personal Eventing Protocol | Partial³ | E2E |
 | XEP-0184 | Message Delivery Receipts | Pass-through | E2E |
 | XEP-0191 | Blocking Command | Full | E2E, Unit |
-| XEP-0198 | Stream Management | Full | Interop, E2E, Unit |
+| XEP-0198 | Stream Management | Full⁴ | Interop, E2E, Unit |
 | XEP-0199 | XMPP Ping | Full | Interop |
 | XEP-0203 | Delayed Delivery | Full⁶ | E2E |
 | XEP-0220 | Server Dialback | Partial⁷ | E2E |
@@ -61,7 +61,7 @@ polymorphism for performance at scale.
 
 **Interop** = automated [smack-sint-server-extensions](https://github.com/XMPP-Interop-Testing/smack-sint-server-extensions) v1.7.2 (495 tests available),
 **E2E** = verified with Gajim, Conversations, and/or Dino,
-**Unit** = Zig unit tests (809 tests),
+**Unit** = Zig unit tests,
 **Pass-through** = server forwards stanzas without interpretation; no server-side logic required.
 
 ¹ Multi-resource routing (§8.5) implemented: priority-based delivery, full JID forwarding,
@@ -81,8 +81,9 @@ subscribe/unsubscribe elements are handled). Not a full XEP-0060 PubSub service.
 
 ⁴ SM supports enable, ack requests (`<r/>`), ack responses (`<a/>`), and full session
 resume: sessions detach on abnormal disconnect and resume on reconnect without
-re-authentication, replaying unacked stanzas from a bounded queue. Detached sessions
-expire after 300s. Shipped in v0.6.0; hardened in v0.8.6 (T152/T153).
+re-authentication, replaying unacked stanzas from refcounted bounded queues.
+Detached sessions expire after 300s; expiry drains eligible messages offline and
+bounces other stanzas where a sender is routable.
 
 ⁵ Last Activity (XEP-0012 §2): domain queries return server uptime; bare-JID
 queries answer 0 while the account is online and seconds since its last session
@@ -122,12 +123,14 @@ zig build test
 ## Project Structure
 
 ```
-lib/          XMPP protocol library (reusable)
+lib/          Shared libraries
   xml/        Streaming XML parser (XMPP subset)
   xmpp/       Stanza types, JID, protocol state machine
   sasl/       SASL mechanisms (SCRAM-SHA-256, PLAIN, EXTERNAL)
   tls/        STARTTLS + DANE/TLSA
   dns/        SRV, TLSA record resolution
+  net/        kqueue loop, transport, IPC framing, TLS handshake pool
+  xmppc/      Reusable XMPP client core and load-driver substrate
 src/          Server daemons
   master/     Master process supervisor
   core/       C2S listener, stanza router, presence engine
