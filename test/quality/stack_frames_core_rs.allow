@@ -33,7 +33,10 @@
 #     dispatchEvents at 39576 while the quality lane was not running, so
 #     most of that row's excess over the stale cap predates C11. Caps move
 #     to the measured -Dcpu=baseline values; further growth is still flagged.
-main.main	1300776
+#   A7 respin on df52d5c: the final -Dcpu=baseline measurement is 1309384.
+#     The growth is in long-lived startup state for the two inline Server
+#     instances, not per-connection stack use; further growth is still flagged.
+main.main	1309384
 muc.fanout.longestEncodedRealJid	210536
 muc.handler.handleMucDiscoItems	175928
 worker.worker.Server.dispatchEvents	39592

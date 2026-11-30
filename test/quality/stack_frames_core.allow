@@ -47,10 +47,13 @@
 #     growing main.workerThread from the pre-C11 baseline measurement of
 #     355648 to 362000. The +6352 is intentional worker-local state layout,
 #     so the cap moves to the measured value; further growth is still flagged.
+#   A7 respin on df52d5c: the final -Dcpu=baseline measurement is 1314920.
+#     The growth is in long-lived startup state for the two inline Server
+#     instances, not per-connection stack use; further growth is still flagged.
 archive_queue.ArchiveWriteQueue.init	186000
 c2s.lifecycle.acceptConnections	17312
 listener.Listener.accept	25952
-main.main	1301992
+main.main	1314920
 main.workerThread	362000
 muc.fanout.longestEncodedRealJid	212224
 muc.handler.handleMucDiscoItems	179040
