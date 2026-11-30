@@ -38,10 +38,10 @@ listed under the daemon that accepts them.
 | `cert` | (none) | core, s2s | TLS certificate path (PEM, full chain) |
 | `key` | (none) | core, s2s | TLS private key path (PEM) |
 | `enabled` | `true` | core, s2s | Enable TLS (C2S STARTTLS and s2s) |
-| `handshake_threads` | `auto` | core | TLS handshake pool lane count (`auto`: ceil(CPU count / 4), clamped to 1..8) |
-| `handshake_concurrency` | `32` | core | Concurrent TLS handshakes one pool lane may drive |
-| `handshake_queue` | `128` | core | Queued TLS handoffs one pool lane may hold behind its active bound |
-| `handshake_timeout_ms` | `10000` | core | Lifecycle deadline for one pooled TLS handshake in milliseconds |
+| `handshake_threads` | `auto` | core, s2s | TLS handshake pool lane count (`auto`: ceil(CPU count / 4), clamped to 1..8) |
+| `handshake_concurrency` | `32` | core, s2s | Concurrent TLS handshakes one pool lane may drive |
+| `handshake_queue` | `128` | core, s2s | Queued TLS handoffs one pool lane may hold behind its active bound |
+| `handshake_timeout_ms` | `10000` | core, s2s | Lifecycle deadline for one pooled TLS handshake in milliseconds |
 
 ### [auth]
 

@@ -34,6 +34,7 @@
 //! ```
 
 const std = @import("std");
+const builtin = @import("builtin");
 
 const c = @cImport({
     @cInclude("openssl/ssl.h");
@@ -45,6 +46,7 @@ const c = @cImport({
 // every crossing between the two type worlds happens in this file.
 const dane = @import("dane");
 const dane_openssl = @import("dane-openssl");
+pub const x509_verify = @import("x509_verify.zig");
 
 /// Result of a non-blocking TLS handshake attempt.
 pub const HandshakeResult = enum {
@@ -200,6 +202,24 @@ pub const Outcome = dane.Outcome;
 pub const Failure = dane.Failure;
 pub const Usage = dane.Usage;
 pub const DanePrepared = dane_openssl.Prepared;
+
+/// Classification of OpenSSL's terminal certificate verification result.
+/// The exhaustive table and its rationale live in `x509_verify.zig` so the
+/// pooled and direct handshake paths share one decision.
+pub const CertificateVerification = x509_verify.Class;
+
+/// OpenSSL verify-result constants exported for fault-injection tests.
+pub const x509_v_err_unspecified = c.X509_V_ERR_UNSPECIFIED;
+pub const x509_v_err_unable_to_get_crl = c.X509_V_ERR_UNABLE_TO_GET_CRL;
+pub const x509_v_err_cert_has_expired = c.X509_V_ERR_CERT_HAS_EXPIRED;
+pub const x509_v_err_out_of_mem = c.X509_V_ERR_OUT_OF_MEM;
+pub const x509_v_err_unable_to_get_issuer_cert_locally = c.X509_V_ERR_UNABLE_TO_GET_ISSUER_CERT_LOCALLY;
+pub const x509_v_err_cert_revoked = c.X509_V_ERR_CERT_REVOKED;
+pub const x509_v_err_hostname_mismatch = c.X509_V_ERR_HOSTNAME_MISMATCH;
+pub const x509_v_err_dane_no_match = c.X509_V_ERR_DANE_NO_MATCH;
+pub const x509_v_err_invalid_call = c.X509_V_ERR_INVALID_CALL;
+pub const x509_v_err_store_lookup = c.X509_V_ERR_STORE_LOOKUP;
+pub const x509_v_err_ocsp_verify_failed = c.X509_V_ERR_OCSP_VERIFY_FAILED;
 
 /// An OpenSSL `SSL_CTX` wrapper. Create once at server startup, share across
 /// all connections. Thread-safe after initialization (OpenSSL 3.x guarantee).
@@ -511,6 +531,26 @@ pub const SslConn = struct {
         };
     }
 
+    /// Raw terminal verify result OpenSSL left on this connection.
+    pub fn verifyResult(self: *const SslConn) c_long {
+        return c.SSL_get_verify_result(self.ssl);
+    }
+
+    /// Classify OpenSSL certificate verification after a failed handshake.
+    /// The shared table decides whether a nonzero result is positive peer or
+    /// proof rejection; local, unknown and backend-inconsistent states stay
+    /// inconclusive even though `SSL_get_verify_result` is nonzero.
+    pub fn certificateVerification(self: *const SslConn) CertificateVerification {
+        return x509_verify.classify(self.verifyResult());
+    }
+
+    /// Test seam: force the result `SSL_get_verify_result` reports. Never
+    /// call outside a test build; production verification state is OpenSSL's.
+    pub fn setVerifyResultForTest(self: *SslConn, result: c_long) void {
+        if (!builtin.is_test) @compileError("setVerifyResultForTest is test-only");
+        c.SSL_set_verify_result(self.ssl, result);
+    }
+
     /// Arm DANE on this connection before the handshake runs. Must be called
     /// after `initClient` and before the first `doHandshake`.
     ///
@@ -735,6 +775,46 @@ test "SslContext: disableKtls is accepted on a fresh context" {
     // Clearing the option the initializer set must not disturb the context.
     ctx.disableKtls();
     ctx.disableKtls(); // idempotent
+}
+
+test "SslConn: verification classification separates peer rejection from local verifier errors" {
+    var ctx = try SslContext.initClient();
+    defer ctx.deinit();
+
+    var fds: [2]c_int = undefined;
+    try std.testing.expectEqual(@as(c_int, 0), std.c.socketpair(std.c.AF.UNIX, std.c.SOCK.STREAM, 0, &fds));
+    defer std.posix.close(fds[0]);
+    defer std.posix.close(fds[1]);
+
+    var conn = try SslConn.initClient(ctx, fds[0], null);
+    defer conn.deinit();
+
+    try std.testing.expectEqual(CertificateVerification.not_rejected, conn.certificateVerification());
+
+    const peer_codes = [_]c_long{
+        c.X509_V_ERR_DANE_NO_MATCH,
+        c.X509_V_ERR_CERT_HAS_EXPIRED,
+        c.X509_V_ERR_UNABLE_TO_GET_ISSUER_CERT_LOCALLY,
+        c.X509_V_ERR_CERT_REVOKED,
+        c.X509_V_ERR_HOSTNAME_MISMATCH,
+    };
+    for (peer_codes) |code| {
+        conn.setVerifyResultForTest(code);
+        try std.testing.expectEqual(CertificateVerification.peer_rejected, conn.certificateVerification());
+    }
+
+    const inconclusive_codes = [_]c_long{
+        c.X509_V_ERR_UNSPECIFIED,
+        c.X509_V_ERR_OUT_OF_MEM,
+        c.X509_V_ERR_UNABLE_TO_GET_CRL,
+        c.X509_V_ERR_INVALID_CALL,
+        c.X509_V_ERR_STORE_LOOKUP,
+        c.X509_V_ERR_OCSP_VERIFY_FAILED,
+    };
+    for (inconclusive_codes) |code| {
+        conn.setVerifyResultForTest(code);
+        try std.testing.expectEqual(CertificateVerification.inconclusive, conn.certificateVerification());
+    }
 }
 
 test "HandshakeResult: enum values" {

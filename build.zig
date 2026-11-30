@@ -1163,6 +1163,7 @@ pub fn build(b: *std.Build) void {
     s2s_connector_test_mod.addImport("dns", dns_mod);
     s2s_connector_test_mod.addImport("dns_async", dns_async_mod);
     s2s_connector_test_mod.addImport("xmpp", xmpp_mod);
+    s2s_connector_test_mod.addImport("net", net_conn_mod);
     s2s_connector_test_mod.linkSystemLibrary("ssl", .{});
     s2s_connector_test_mod.linkSystemLibrary("crypto", .{});
 
@@ -1246,6 +1247,8 @@ pub fn build(b: *std.Build) void {
     s2s_main_test_mod.addImport("wire", wire_mod);
     s2s_main_test_mod.addImport("dns_async", dns_async_mod);
     s2s_main_test_mod.addImport("xmpp", xmpp_mod);
+    s2s_main_test_mod.addImport("net", net_conn_mod);
+    s2s_main_test_mod.addImport("handshake_pool", handshake_pool_mod);
     s2s_main_test_mod.addImport("test_support", test_support_mod);
     s2s_main_test_mod.addImport("root_allocator", root_allocator_mod);
     s2s_main_test_mod.addImport("conf", conf_mod);
@@ -2168,6 +2171,8 @@ pub fn build(b: *std.Build) void {
     s2s_main_mod.addImport("dns", dns_mod);
     s2s_main_mod.addImport("dns_async", dns_async_mod);
     s2s_main_mod.addImport("xmpp", xmpp_mod);
+    s2s_main_mod.addImport("net", net_conn_mod);
+    s2s_main_mod.addImport("handshake_pool", handshake_pool_mod);
     s2s_main_mod.addImport("xmppd_log", xmppd_log_mod);
     s2s_main_mod.addImport("root_allocator", root_allocator_mod);
     s2s_main_mod.addImport("conf", conf_mod);

@@ -28,6 +28,7 @@ const session_mod = @import("session.zig");
 const TlsState = session_mod.TlsState;
 const dns_async = @import("dns_async");
 const dns_mod = @import("dns");
+const net = @import("net");
 
 /// Outbound connection establishment state.
 pub const OutboundState = enum {
@@ -167,6 +168,10 @@ pub const OutboundConnection = struct {
     tls_conn: ?SslConn = null,
     /// TLS handshake state for kqueue integration.
     tls_state: ?TlsState = null,
+    /// The fd and TLS object are owned by an F7 handshake-pool job. While
+    /// set, this connection must not close either object or drive the
+    /// handshake itself; completion routing is slot-generation checked.
+    tls_pool_inflight: bool = false,
     /// DANE state armed before the handshake. Present only when the TLSA
     /// lookup found usable records, in which case the handshake itself
     /// fails unless a record matches; null means the dialback fallback.
@@ -292,6 +297,37 @@ pub const OutboundConnection = struct {
         self.dane_prepared = .dane;
     }
 
+    /// Reset every transport and stream artifact of one target attempt while
+    /// preserving domain-lifetime work: queued stanzas and registered
+    /// dialback exchanges survive, but wire-specific proof that a verify or
+    /// SASL request was sent does not.
+    pub fn resetAttemptState(self: *OutboundConnection) void {
+        std.debug.assert(!self.tls_pool_inflight);
+        if (self.tls_conn) |*tls| {
+            tls.shutdown();
+            tls.deinit();
+            self.tls_conn = null;
+        }
+        self.tls_state = null;
+        self.dropDaneState();
+        self.dane_status = .pending;
+        self.state = .connecting;
+        self.stream = S2sStream.init(.initiating, self.local_domain);
+        self.remote_stream_id_len = 0;
+        self.error_msg = "";
+        self.db_assertion_pending = false;
+        self.db_assertion_errored = false;
+        self.db_error_depth = 0;
+        self.db_error_cond_len = 0;
+        self.sasl_auth_sent = false;
+        for (&self.db_pending) |*p| p.verify_sent = false;
+        self.read_start = 0;
+        self.read_end = 0;
+        self.write_start = 0;
+        self.write_end = 0;
+        self.pinned_tls_len = 0;
+    }
+
     /// Hostname of the current target, for logs and TLSA owner names.
     /// Borrows from the adopted target list; "" before the first attempt.
     pub fn targetHost(self: *const OutboundConnection) []const u8 {
@@ -319,6 +355,46 @@ pub const OutboundConnection = struct {
 
         self.tls_conn = SslConn.initClient(ctx, self.fd, &hostname_buf) catch return error.TlsInitFailed;
         self.tls_state = .handshake_want_read;
+    }
+
+    /// Move fd and TLS ownership into a handshake-pool job. The connection
+    /// keeps tls_state as handshaking, but its fd is the -1 sentinel and
+    /// tls_conn is null until completion adopts or destroys them.
+    pub fn releaseTlsForPool(self: *OutboundConnection) ?struct { fd: posix.fd_t, tls: net.Tls } {
+        if (self.tls_pool_inflight) return null;
+        const sc = self.tls_conn orelse return null;
+        const fd = self.fd;
+        self.tls_conn = null;
+        self.fd = -1;
+        self.tls_pool_inflight = true;
+        return .{ .fd = fd, .tls = .{ .conn = sc } };
+    }
+
+    /// Put back a handoff the pool refused before taking ownership.
+    pub fn restoreTlsFromPool(self: *OutboundConnection, fd: posix.fd_t, tls: net.Tls) void {
+        std.debug.assert(self.tls_pool_inflight);
+        std.debug.assert(self.tls_conn == null);
+        self.fd = fd;
+        self.tls_conn = tls.conn;
+        self.tls_state = .handshake_want_read;
+        self.tls_pool_inflight = false;
+    }
+
+    /// Adopt the fd and TLS object returned after a successful pooled handshake.
+    pub fn adoptTlsFromPool(self: *OutboundConnection, fd: posix.fd_t, tls: net.Tls) void {
+        std.debug.assert(self.tls_pool_inflight);
+        std.debug.assert(self.tls_conn == null);
+        self.fd = fd;
+        self.tls_conn = tls.conn;
+        self.tls_state = .established;
+        self.tls_pool_inflight = false;
+    }
+
+    /// Abandon a failed pool handoff after the caller destroyed its objects.
+    pub fn failTlsPoolHandoff(self: *OutboundConnection) void {
+        std.debug.assert(self.tls_pool_inflight);
+        self.tls_pool_inflight = false;
+        self.tls_state = null;
     }
 
     /// Continue a non-blocking TLS handshake.

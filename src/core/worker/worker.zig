@@ -1442,11 +1442,14 @@ pub const Server = struct {
 
             const id: usize = token.index;
             const session = self.sessions[token.index].?;
-            if (!comp.ok or comp.fd < 0) {
-                if (comp.timed_out) {
-                    log.info("connection {d} TLS handshake timed out", .{id});
-                } else {
-                    log.info("connection {d} TLS handshake failed", .{id});
+            if (comp.status != .success or comp.fd < 0) {
+                switch (comp.status) {
+                    .timed_out => log.info("connection {d} TLS handshake timed out", .{id}),
+                    .local_failed => log.info("connection {d} TLS handshake pool failed locally", .{id}),
+                    .handshake_failed => log.info("connection {d} TLS handshake failed", .{id}),
+                    .verification_failed => log.info("connection {d} TLS certificate verification failed", .{id}),
+                    .verification_inconclusive => log.info("connection {d} TLS certificate verification inconclusive", .{id}),
+                    .success => log.info("connection {d} TLS handshake detach failed", .{id}),
                 }
                 destroyHandshakeCompletion(&comp);
                 session.conn.failTlsPoolHandoff();
@@ -6110,7 +6113,8 @@ fn poolEndpointState(pool: *handshake_pool_mod.Pool, worker_id: u16) PoolEndpoin
 }
 
 fn waitPoolEndpointLen(pool: *handshake_pool_mod.Pool, worker_id: u16, want: usize) !void {
-    for (0..100_000) |_| {
+    const deadline = std.time.milliTimestamp() + 5_000;
+    while (std.time.milliTimestamp() < deadline) {
         if (poolEndpointState(pool, worker_id).len == want) return;
         std.Thread.yield() catch {};
     }
@@ -6118,7 +6122,8 @@ fn waitPoolEndpointLen(pool: *handshake_pool_mod.Pool, worker_id: u16, want: usi
 }
 
 fn waitPoolCompletion(pool: *handshake_pool_mod.Pool, worker_id: u16) !handshake_pool_mod.Completion {
-    for (0..100_000) |_| {
+    const deadline = std.time.milliTimestamp() + 5_000;
+    while (std.time.milliTimestamp() < deadline) {
         if (pool.popCompletion(worker_id)) |comp| return comp;
         std.Thread.yield() catch {};
     }
@@ -6126,7 +6131,8 @@ fn waitPoolCompletion(pool: *handshake_pool_mod.Pool, worker_id: u16) !handshake
 }
 
 fn waitLaneOccupancy(pool: *handshake_pool_mod.Pool, lane_index: usize, active: usize, queued: usize) !void {
-    for (0..100_000) |_| {
+    const deadline = std.time.milliTimestamp() + 5_000;
+    while (std.time.milliTimestamp() < deadline) {
         const lane = &pool.lanes[lane_index];
         lane.mutex.lock();
         const got_active = lane.active_count.load(.acquire);
@@ -6205,7 +6211,7 @@ test "F7 handshake pool completion credit backpressures an undrained worker" {
 
     for (0..2) |_| {
         var comp = try waitPoolCompletion(&pool, 0);
-        try std.testing.expect(!comp.ok);
+        try std.testing.expect(comp.status != .success);
         destroyPoolTestCompletion(&comp);
     }
     try std.testing.expectEqual(PoolEndpointState{ .len = 0, .reserved = 0 }, poolEndpointState(&pool, 0));
@@ -6214,7 +6220,7 @@ test "F7 handshake pool completion credit backpressures an undrained worker" {
     // a terminal failure completion instead of being dropped at a full ring.
     _ = try submitPoolServerHandshake(&pool, server_ctx, 3, true);
     var comp = try waitPoolCompletion(&pool, 0);
-    try std.testing.expect(!comp.ok);
+    try std.testing.expect(comp.status != .success);
     try std.testing.expectEqual(Token.init(3, 1, token_kinds.session).toUdata(), comp.token_udata);
     destroyPoolTestCompletion(&comp);
     try std.testing.expectEqual(@as(u64, 0), pool.counters.completion_ring_full.load(.monotonic));
@@ -6242,6 +6248,7 @@ test "F7 handshake pool lane wait failure returns terminal failure completions" 
 
     const peer1 = try submitPoolServerHandshake(&pool, server_ctx, 1, false);
     defer posix.close(peer1);
+    try waitLaneOccupancy(&pool, 0, 1, 0);
     const peer2 = try submitPoolServerHandshake(&pool, server_ctx, 2, false);
     defer posix.close(peer2);
     try waitLaneOccupancy(&pool, 0, 1, 1);
@@ -6253,7 +6260,7 @@ test "F7 handshake pool lane wait failure returns terminal failure completions" 
     var saw2 = false;
     for (0..2) |_| {
         var comp = try waitPoolCompletion(&pool, 0);
-        try std.testing.expect(!comp.ok);
+        try std.testing.expect(comp.status == .local_failed);
         const token = Token.fromUdata(comp.token_udata);
         if (token.index == 1) saw1 = true;
         if (token.index == 2) saw2 = true;
@@ -6267,6 +6274,53 @@ test "F7 handshake pool lane wait failure returns terminal failure completions" 
     // The dead lane is removed from admission instead of accepting jobs it
     // can never drain.
     try std.testing.expectError(error.PoolStopped, submitPoolServerHandshake(&pool, server_ctx, 3, true));
+}
+
+test "F7 handshake pool queue time spends the admission deadline" {
+    const allocator = std.testing.allocator;
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const pem_path = try connection_mod.makeTestPem(allocator, tmp.dir);
+    defer allocator.free(pem_path);
+    var server_ctx = try ssl.SslContext.initServer(pem_path, pem_path);
+    defer server_ctx.deinit();
+
+    var pool: handshake_pool_mod.Pool = undefined;
+    try pool.init(allocator, .{
+        .workers = 1,
+        .threads = 1,
+        .active_per_thread = 1,
+        .queue_per_thread = 1,
+        .timeout_ms = 50,
+    });
+    defer pool.deinit();
+    try pool.start();
+
+    const peer1 = try submitPoolServerHandshake(&pool, server_ctx, 1, false);
+    defer posix.close(peer1);
+    try waitLaneOccupancy(&pool, 0, 1, 0);
+    const peer2 = try submitPoolServerHandshake(&pool, server_ctx, 2, true);
+    _ = peer2;
+    try waitLaneOccupancy(&pool, 0, 1, 1);
+    pool.lanes[0].mutex.lock();
+    pool.lanes[0].queue[pool.lanes[0].qhead].deadline_ms = 1;
+    pool.lanes[0].mutex.unlock();
+
+    // The active silent peer consumes its own deadline. When it finishes,
+    // promotion sees the queued job's admission deadline already expired and
+    // reports a timeout without ever running OpenSSL for that queued job.
+    var saw1 = false;
+    var saw2 = false;
+    for (0..2) |_| {
+        var comp = try waitPoolCompletion(&pool, 0);
+        try std.testing.expect(comp.status == .timed_out);
+        const token = Token.fromUdata(comp.token_udata);
+        if (token.index == 1) saw1 = true;
+        if (token.index == 2) saw2 = true;
+        destroyPoolTestCompletion(&comp);
+    }
+    try std.testing.expect(saw1 and saw2);
+    try std.testing.expect(pool.counters.timed_out.load(.monotonic) >= 2);
 }
 
 test "F7 handshake pool partial lane allocation rolls back the current lane" {
@@ -6374,7 +6428,7 @@ test "F7 handshake pool completes a server handshake off the caller thread" {
     }
     try std.testing.expect(client_done);
     var comp = completion orelse return error.TestUnexpectedResult;
-    try std.testing.expect(comp.ok);
+    try std.testing.expect(comp.status == .success);
     try std.testing.expectEqual(fds[0], comp.fd);
     try std.testing.expectEqual(token.toUdata(), comp.token_udata);
     try std.testing.expect(comp.tls.conn.cipherName().len > 0);

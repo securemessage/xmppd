@@ -39,6 +39,31 @@ pub const Job = struct {
     token_udata: usize,
     fd: posix.fd_t,
     tls: net.Tls,
+    /// Absolute CLOCK_MONOTONIC deadline stamped at admission. Queue time
+    /// spends the same budget as handshake time; the pool overwrites this
+    /// field when the job is accepted.
+    deadline_ms: u64 = 0,
+};
+
+pub const CompletionStatus = enum {
+    success,
+    /// OpenSSL ran and the handshake did not complete for a transport or
+    /// protocol reason: EOF, a peer alert, a network failure or malformed
+    /// TLS. Certificate verification either did not run or did not reject.
+    handshake_failed,
+    /// OpenSSL certificate verification produced positive proof of a peer
+    /// chain, certificate or TLSA rejection. This is distinct from transport/
+    /// protocol failure: the caller may treat a DANE rejection as permanent
+    /// while retrying the rest.
+    verification_failed,
+    /// OpenSSL reported a nonzero verify result attributable to local verifier
+    /// state or an internal/inconclusive backend error. It is not positive
+    /// evidence about the peer and belongs on the caller's retry path.
+    verification_inconclusive,
+    timed_out,
+    /// The local pool could not run or detach the job. OpenSSL may never
+    /// have run, so this carries no information about the peer.
+    local_failed,
 };
 
 pub const Completion = struct {
@@ -46,8 +71,7 @@ pub const Completion = struct {
     token_udata: usize,
     fd: posix.fd_t,
     tls: net.Tls,
-    ok: bool,
-    timed_out: bool,
+    status: CompletionStatus,
 };
 
 pub const Counters = struct {
@@ -68,7 +92,6 @@ const Active = struct {
     job: Job = undefined,
     handle: net.Handle = net.Token.none,
     timer: ?net.TimerId = null,
-    timed_out: bool = false,
 };
 
 const Lane = struct {
@@ -202,15 +225,17 @@ pub const Pool = struct {
             lane.thread = spawnLaneThread(lane, i) catch return error.SystemResources;
             spawned = i + 1;
         }
-        var spins: usize = 0;
+        // Thread startup latency is scheduler-dependent; an iteration count
+        // is meaningless when a loaded test binary is running many pools in
+        // parallel. Bound startup by wall clock instead.
+        const deadline_ms = net.monotonicMs() + 10_000;
         while (true) {
             var ready_count: usize = 0;
             for (self.lanes) |*lane| {
                 if (lane.ready.load(.acquire)) ready_count += 1;
             }
             if (ready_count == self.lanes.len) break;
-            spins += 1;
-            if (spins > 100_000) return error.SystemResources;
+            if (net.monotonicMs() >= deadline_ms) return error.SystemResources;
             std.Thread.yield() catch {};
         }
         self.started = true;
@@ -270,6 +295,8 @@ pub const Pool = struct {
             _ = self.counters.refused.fetchAdd(1, .monotonic);
             return error.Unexpected;
         }
+        var accepted = job;
+        accepted.deadline_ms = net.monotonicMs() +| self.options.timeout_ms;
         if (!self.reserveCompletionCredit(job.worker_id)) {
             _ = self.counters.refused.fetchAdd(1, .monotonic);
             return error.PoolBusy;
@@ -286,7 +313,7 @@ pub const Pool = struct {
             const occupied = lane.active_count.load(.acquire) + lane.qlen;
             if (!lane_failed and occupied < cap and lane.qlen < lane.queue.len) {
                 const at = (lane.qhead + lane.qlen) % lane.queue.len;
-                lane.queue[at] = job;
+                lane.queue[at] = accepted;
                 lane.qlen += 1;
                 const notify_result = lane.wakePtr().notify();
                 if (notify_result) |_| {
@@ -393,15 +420,15 @@ fn destroyAcceptedJob(lane: *Lane, job: Job) void {
     lane.pool.releaseCompletionCredit(job.worker_id);
 }
 
-fn failQueuedJob(lane: *Lane, job: Job) void {
-    _ = lane.pool.counters.failed.fetchAdd(1, .monotonic);
+fn completeQueuedJob(lane: *Lane, job: Job, status: CompletionStatus) void {
+    if (status == .timed_out) _ = lane.pool.counters.timed_out.fetchAdd(1, .monotonic);
+    if (status != .success) _ = lane.pool.counters.failed.fetchAdd(1, .monotonic);
     lane.pool.pushCompletion(.{
         .worker_id = job.worker_id,
         .token_udata = job.token_udata,
         .fd = job.fd,
         .tls = job.tls,
-        .ok = false,
-        .timed_out = false,
+        .status = status,
     });
 }
 
@@ -456,11 +483,11 @@ fn laneMain(lane: *Lane) void {
     // already stopped and cannot consume completions.
     for (lane.active, 0..) |*a, idx| {
         if (!a.used) continue;
-        finishActive(lane, idx, if (runtime_wait_failure) false else null);
+        finishActive(lane, idx, if (runtime_wait_failure) .local_failed else null);
     }
     while (popQueued(lane)) |job| {
         if (runtime_wait_failure) {
-            failQueuedJob(lane, job);
+            completeQueuedJob(lane, job, .local_failed);
         } else {
             destroyAcceptedJob(lane, job);
         }
@@ -485,14 +512,12 @@ fn stepToken(lane: *Lane, token: net.Token) void {
 
 fn failToken(lane: *Lane, token: net.Token) void {
     const idx = validActive(lane, token) orelse return;
-    finishActive(lane, idx, false);
+    finishActive(lane, idx, .local_failed);
 }
 
 fn timeoutToken(lane: *Lane, token: net.Token) void {
     const idx = validActive(lane, token) orelse return;
-    lane.active[idx].timed_out = true;
-    _ = lane.pool.counters.timed_out.fetchAdd(1, .monotonic);
-    finishActive(lane, idx, false);
+    finishActive(lane, idx, .timed_out);
 }
 
 fn queuedLen(lane: *Lane) usize {
@@ -525,9 +550,18 @@ fn popQueuedForActivation(lane: *Lane) ?Job {
     return job;
 }
 
+fn releaseActivationCredit(lane: *Lane) void {
+    lane.active_count.store(lane.active_count.load(.acquire) - 1, .release);
+}
+
 fn promoteQueued(lane: *Lane) void {
     while (lane.active_count.load(.acquire) < lane.active.len) {
         const job = popQueuedForActivation(lane) orelse break;
+        if (net.monotonicMs() >= job.deadline_ms) {
+            releaseActivationCredit(lane);
+            completeQueuedJob(lane, job, .timed_out);
+            continue;
+        }
         var idx: ?usize = null;
         for (lane.active, 0..) |*a, i| {
             if (!a.used) {
@@ -536,7 +570,7 @@ fn promoteQueued(lane: *Lane) void {
             }
         }
         const i = idx orelse {
-            lane.active_count.store(lane.active_count.load(.acquire) - 1, .release);
+            releaseActivationCredit(lane);
             destroyAcceptedJob(lane, job);
             continue;
         };
@@ -544,13 +578,15 @@ fn promoteQueued(lane: *Lane) void {
         a.job = job;
         a.used = true;
         a.timer = null;
-        a.timed_out = false;
         const ctx = laneToken(i, a.gen);
         a.handle = lane.loop.attach(job.fd, ctx, .{ .read = true, .write = true }) catch {
-            finishActive(lane, i, false);
+            finishActive(lane, i, .local_failed);
             continue;
         };
-        a.timer = lane.loop.scheduleIn(lane.timeout_ms, ctx) catch null;
+        a.timer = lane.loop.scheduleAt(job.deadline_ms, ctx) catch {
+            finishActive(lane, i, .local_failed);
+            continue;
+        };
         stepActive(lane, i);
     }
 }
@@ -559,28 +595,32 @@ fn stepActive(lane: *Lane, idx: usize) void {
     const a = &lane.active[idx];
     if (!a.used) return;
     const result = a.job.tls.conn.doHandshake() catch {
-        finishActive(lane, idx, false);
+        const status: CompletionStatus = switch (a.job.tls.conn.certificateVerification()) {
+            .peer_rejected => .verification_failed,
+            .inconclusive => .verification_inconclusive,
+            .not_rejected => .handshake_failed,
+        };
+        finishActive(lane, idx, status);
         return;
     };
     switch (result) {
-        .complete => finishActive(lane, idx, true),
-        .want_read => lane.loop.setInterest(a.handle, .{ .read = true }) catch finishActive(lane, idx, false),
-        .want_write => lane.loop.setInterest(a.handle, .{ .read = true, .write = true }) catch finishActive(lane, idx, false),
+        .complete => finishActive(lane, idx, .success),
+        .want_read => lane.loop.setInterest(a.handle, .{ .read = true }) catch finishActive(lane, idx, .local_failed),
+        .want_write => lane.loop.setInterest(a.handle, .{ .read = true, .write = true }) catch finishActive(lane, idx, .local_failed),
     }
 }
 
-/// Finish one active job. `ok == null` means shutdown destruction: the fd and
-/// TLS object are destroyed locally and no completion is posted.
-fn finishActive(lane: *Lane, idx: usize, ok: ?bool) void {
+/// Finish one active job. A null outcome means shutdown destruction: the fd
+/// and TLS object are destroyed locally and no completion is posted.
+fn finishActive(lane: *Lane, idx: usize, outcome: ?CompletionStatus) void {
     const a = &lane.active[idx];
     if (!a.used) return;
     var job = a.job;
-    const was_timed_out = a.timed_out;
     if (a.timer) |timer| _ = lane.loop.cancelTimer(timer);
 
     var fd: posix.fd_t = -1;
     var detached = false;
-    if (ok != null) {
+    if (outcome != null) {
         fd = lane.loop.detach(a.handle) catch -1;
         detached = fd >= 0;
     } else {
@@ -592,10 +632,10 @@ fn finishActive(lane: *Lane, idx: usize, ok: ?bool) void {
     if (a.gen == 0) a.gen = 1;
     lane.active_count.store(lane.active_count.load(.acquire) - 1, .release);
 
-    if (ok) |initial_success| {
-        var success = initial_success;
-        if (!detached) success = false;
-        if (success) {
+    if (outcome) |initial_status| {
+        var status = initial_status;
+        if (!detached) status = .local_failed;
+        if (status == .success) {
             job.tls.ktls_tx = job.tls.conn.ktlsSend();
             job.tls.ktls_rx = job.tls.conn.ktlsRecv();
         }
@@ -604,13 +644,15 @@ fn finishActive(lane: *Lane, idx: usize, ok: ?bool) void {
             .token_udata = job.token_udata,
             .fd = fd,
             .tls = job.tls,
-            .ok = success,
-            .timed_out = was_timed_out,
+            .status = status,
         };
-        if (success) {
-            _ = lane.pool.counters.completed.fetchAdd(1, .monotonic);
-        } else {
-            _ = lane.pool.counters.failed.fetchAdd(1, .monotonic);
+        switch (status) {
+            .success => _ = lane.pool.counters.completed.fetchAdd(1, .monotonic),
+            .timed_out => {
+                _ = lane.pool.counters.timed_out.fetchAdd(1, .monotonic);
+                _ = lane.pool.counters.failed.fetchAdd(1, .monotonic);
+            },
+            .handshake_failed, .verification_failed, .verification_inconclusive, .local_failed => _ = lane.pool.counters.failed.fetchAdd(1, .monotonic),
         }
         lane.pool.pushCompletion(completion);
     } else {
