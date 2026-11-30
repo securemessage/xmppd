@@ -544,7 +544,7 @@ pub const OutboundConnection = struct {
     /// Queue a stanza for delivery once the connection is established.
     /// from/to/xml are all copied: the caller's slices borrow the IPC recv
     /// buffer whose next frame rewrites them (T275).
-    pub fn queueStanza(self: *OutboundConnection, allocator: std.mem.Allocator, from: []const u8, to: []const u8, xml: []const u8) !void {
+    pub fn queueStanza(self: *OutboundConnection, allocator: std.mem.Allocator, origin_worker: u16, from: []const u8, to: []const u8, xml: []const u8) !void {
         if (self.pending_stanzas.items.len >= MAX_PENDING_STANZAS) return error.QueueFull;
         const from_copy = try allocator.dupe(u8, from);
         errdefer allocator.free(from_copy);
@@ -553,6 +553,7 @@ pub const OutboundConnection = struct {
         const xml_copy = try allocator.dupe(u8, xml);
         errdefer allocator.free(xml_copy);
         try self.pending_stanzas.append(allocator, .{
+            .origin_worker = origin_worker,
             .from_jid = from_copy,
             .to_jid = to_copy,
             .xml = xml_copy,
@@ -874,6 +875,7 @@ pub const OutboundConnection = struct {
 
 /// A stanza queued for delivery. Owns all three slices.
 pub const PendingStanza = struct {
+    origin_worker: u16,
     from_jid: []const u8,
     to_jid: []const u8,
     xml: []const u8,
@@ -1158,8 +1160,8 @@ test "OutboundConnection: queue and count pending stanzas" {
     var conn = try OutboundConnection.init(alloc, "a.example", "b.example");
     defer conn.deinit(alloc);
 
-    try conn.queueStanza(alloc, "alice@a.example", "bob@b.example", "<message><body>hi</body></message>");
-    try conn.queueStanza(alloc, "carol@a.example", "dave@b.example", "<message><body>hey</body></message>");
+    try conn.queueStanza(alloc, 0, "alice@a.example", "bob@b.example", "<message><body>hi</body></message>");
+    try conn.queueStanza(alloc, 0, "carol@a.example", "dave@b.example", "<message><body>hey</body></message>");
     try std.testing.expectEqual(@as(usize, 2), conn.pendingCount());
 }
 

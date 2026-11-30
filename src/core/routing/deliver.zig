@@ -15,6 +15,17 @@ const server_mod = @import("../worker/worker.zig");
 const Server = server_mod.Server;
 const Session = server_mod.Session;
 const TestIpcListener = server_mod.TestIpcListener;
+
+fn drainS2sWorkerHello(fd: posix.fd_t) !void {
+    var buf: [64]u8 = undefined;
+    const n = try posix.read(fd, &buf);
+    const frame = (try ipc_protocol.parseFrame(buf[0..n])) orelse return error.TestUnexpectedResult;
+    const hello = switch (try ipc_protocol.decode(frame.payload)) {
+        .s2s_worker_hello => |h| h,
+        else => return error.TestUnexpectedResult,
+    };
+    try std.testing.expectEqual(@as(u32, 0), hello.worker_id);
+}
 const ChangeList = @import("../worker/loop.zig").ChangeList;
 const c2s_session = @import("../c2s/session.zig");
 const makeSocketPair = c2s_session.makeSocketPair;
@@ -1210,6 +1221,7 @@ test "Server: E2b an inbound S2S stanza for an offline user holds its payload" {
     // this test asserts that nothing was sent.
     const daemon_fd = try posix.accept(listener.fd, null, null, posix.SOCK.NONBLOCK);
     defer posix.close(daemon_fd);
+    try drainS2sWorkerHello(daemon_fd);
 
     // bob is offline: no session bound anywhere.
     const stanza = "<message from='carol@example.com/res' to='bob@localhost' id='r1' type='chat'><body>federated</body></message>";
@@ -1635,6 +1647,7 @@ test "Server: H2 an unstorable S2S hold behind a draining tail bounces" {
 
     const daemon_fd = try posix.accept(listener.fd, null, null, posix.SOCK.NONBLOCK);
     defer posix.close(daemon_fd);
+    try drainS2sWorkerHello(daemon_fd);
 
     // bob is online but his offline tail is still draining, and his queue is
     // at quota so the hold cannot succeed.
@@ -1734,6 +1747,7 @@ test "Server: E2b a full offline queue bounces the inbound S2S stanza" {
 
     const daemon_fd = try posix.accept(listener.fd, null, null, posix.SOCK.NONBLOCK);
     defer posix.close(daemon_fd);
+    try drainS2sWorkerHello(daemon_fd);
 
     // Fill bob's offline queue to the per-user maximum.
     var i: usize = 0;
@@ -1808,6 +1822,7 @@ test "Server: E2b an unstorable inbound S2S stanza bounces but an error stanza d
 
     const daemon_fd = try posix.accept(listener.fd, null, null, posix.SOCK.NONBLOCK);
     defer posix.close(daemon_fd);
+    try drainS2sWorkerHello(daemon_fd);
 
     var change_buf: [64]posix.Kevent = undefined;
     var changes = ChangeList.init(&change_buf);
@@ -1905,6 +1920,7 @@ test "Server: G7 an inbound id with an entity is escaped once in the bounce" {
 
     const daemon_fd = try posix.accept(listener.fd, null, null, posix.SOCK.NONBLOCK);
     defer posix.close(daemon_fd);
+    try drainS2sWorkerHello(daemon_fd);
 
     var change_buf: [64]posix.Kevent = undefined;
     var changes = ChangeList.init(&change_buf);
@@ -1967,6 +1983,7 @@ test "Server: G7 a storage error on the offline hold still bounces" {
 
     const daemon_fd = try posix.accept(listener.fd, null, null, posix.SOCK.NONBLOCK);
     defer posix.close(daemon_fd);
+    try drainS2sWorkerHello(daemon_fd);
 
     var change_buf: [64]posix.Kevent = undefined;
     var changes = ChangeList.init(&change_buf);

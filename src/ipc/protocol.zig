@@ -85,10 +85,11 @@ pub const Tag = enum(u8) {
     scram_verify = 0x13,
     scram_stale = 0x14,
 
-    // S2S IPC (0x10–0x12)
+    // S2S IPC (0x10–0x12, 0x15)
     s2s_deliver = 0x10,
     s2s_inbound = 0x11,
     s2s_delivery_failed = 0x12,
+    s2s_worker_hello = 0x15,
 };
 
 /// SASL mechanism identifier byte.
@@ -159,6 +160,8 @@ pub const Message = union(enum) {
     s2s_inbound: S2sInbound,
     /// S2S→Core: stanza delivery to remote domain failed.
     s2s_delivery_failed: S2sDeliveryFailed,
+    /// Core→S2S: first lane message after connect/reconnect; identifies the worker.
+    s2s_worker_hello: S2sWorkerHello,
 };
 
 pub const AuthRequest = struct {
@@ -369,6 +372,11 @@ pub const MechanismList = struct {
 // ============================================================================
 // S2S IPC message types
 // ============================================================================
+
+pub const S2sWorkerHello = struct {
+    /// Core worker identity; used only to route delivery-failure notices.
+    worker_id: u32,
+};
 
 pub const S2sDeliver = struct {
     /// Sender's full JID (local@domain/resource).

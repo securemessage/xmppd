@@ -759,6 +759,19 @@ pub const Server = struct {
         self.s2s_reconnect_pending = true;
     }
 
+    fn sendS2sWorkerHello(self: *Server) !void {
+        try self.s2s_ipc.send(.{ .s2s_worker_hello = .{ .worker_id = self.worker_id } });
+    }
+
+    fn dropHalfConnectedS2s(self: *Server, changes: *ChangeList, op: []const u8, err: anyerror) void {
+        log.warn("S2S daemon reconnect {s} failed ({}), retrying in {d}ms", .{ op, err, S2S_RECONNECT_MS });
+        const dead_fd = self.s2s_ipc.fd;
+        self.s2s_ipc.close();
+        self.s2s_write_armed = false;
+        changes.purgeFd(dead_fd);
+        self.armS2sReconnect();
+    }
+
     fn tryS2sReconnect(self: *Server, changes: *ChangeList) void {
         if (self.s2s_ipc.connected) return;
         const path = self.s2sIpcPath() orelse return;
@@ -768,14 +781,15 @@ pub const Server = struct {
             return;
         };
         // See tryAuthReconnect: an unarmed link is a dead one, and the retry
-        // timer that would have noticed it is already spent (S10).
+        // timer that would have noticed it is already spent (S10). The hello
+        // is equally part of lane setup: without it the daemon must refuse
+        // deliveries because delivery failures would have no provenance.
         changes.addRead(self.s2s_ipc.fd, IPC_S2S_UDATA) catch |err| {
-            log.warn("S2S daemon reconnect read arm failed ({}), retrying in {d}ms", .{ err, S2S_RECONNECT_MS });
-            const dead_fd = self.s2s_ipc.fd;
-            self.s2s_ipc.close();
-            self.s2s_write_armed = false;
-            changes.purgeFd(dead_fd);
-            self.armS2sReconnect();
+            self.dropHalfConnectedS2s(changes, "read arm", err);
+            return;
+        };
+        self.sendS2sWorkerHello() catch |err| {
+            self.dropHalfConnectedS2s(changes, "hello", err);
             return;
         };
         log.info("S2S daemon IPC reconnected ({s})", .{path});
@@ -815,6 +829,11 @@ pub const Server = struct {
         self.s2s_ipc_path_len = socket_path.len;
         self.s2s_ipc.connect(socket_path) catch |err| {
             log.err("failed to connect to S2S daemon at {s}: {}", .{ socket_path, err });
+            return error.S2sConfigFailed;
+        };
+        self.sendS2sWorkerHello() catch |err| {
+            log.err("failed to identify worker to S2S daemon at {s}: {}", .{ socket_path, err });
+            self.s2s_ipc.close();
             return error.S2sConfigFailed;
         };
         log.info("connected to S2S daemon at {s}", .{socket_path});
