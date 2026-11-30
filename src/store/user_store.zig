@@ -12,6 +12,7 @@
 //! Namespace: `users`, Key: `username`
 
 const std = @import("std");
+const builtin = @import("builtin");
 const sasl = @import("sasl");
 const backend_mod = @import("backend");
 const precis = @import("precis_username");
@@ -40,6 +41,10 @@ pub const StartupScanError = error{
 /// loop, so this is deliberately not thread-local (avoids 64 KiB of TLS in
 /// every auth and crypto-pool thread).
 var startup_precis_scratch: precis.Scratch = undefined;
+
+/// Test-only interleaving hooks for account-mutation ordering regressions.
+var change_password_txn_window_hook: ?*const fn () void = null;
+var remove_user_delete_window_hook: ?*const fn () void = null;
 
 pub fn verifyPreparedUsers(comptime Backend: type, backend: *Backend, max_keys: usize) StartupScanError!void {
     comptime backend_mod.assertBackend(Backend);
@@ -132,29 +137,53 @@ pub fn UserStore(comptime Backend: type) type {
             log.info("added user: {s}", .{username});
         }
 
-        /// Remove a user. Returns error.UserNotFound if not present.
+        /// Remove a user. Returns error.UserNotFound if not present. The
+        /// existence check and delete commit in one write transaction so
+        /// removal is serialized with password replacement on every backend.
         pub fn removeUser(self: *Self, allocator: std.mem.Allocator, username: []const u8) !void {
-            const existing = try self.backend.get(allocator, NAMESPACE, username);
+            if (builtin.is_test) {
+                if (remove_user_delete_window_hook) |hook| hook();
+            }
+
+            var batch = try self.backend.writeBatch();
+            var ended = false;
+            defer if (!ended) batch.abort();
+
+            const existing = try batch.get(allocator, NAMESPACE, username);
             if (existing) |v| {
                 allocator.free(v);
             } else {
                 return error.UserNotFound;
             }
-            try self.backend.delete(NAMESPACE, username);
+            try batch.delete(NAMESPACE, username);
+            try batch.commit();
+            ended = true;
             log.info("removed user: {s}", .{username});
         }
 
-        /// Change a user's password. Derives new SCRAM credentials.
+        /// Change a user's password. Derives new SCRAM credentials. The
+        /// existence check and replacement commit in one write transaction,
+        /// so a concurrently ordered delete cannot be undone by this upsert.
         pub fn changePassword(self: *Self, allocator: std.mem.Allocator, username: []const u8, password: []const u8) !void {
-            const existing = try self.backend.get(allocator, NAMESPACE, username);
+            const creds = try sasl.StoredCredentials.generate(password, sasl.default_iteration_count);
+            const value = serializeCredentials(creds);
+
+            var batch = try self.backend.writeBatch();
+            var ended = false;
+            defer if (!ended) batch.abort();
+
+            const existing = try batch.get(allocator, NAMESPACE, username);
             if (existing) |v| {
                 allocator.free(v);
             } else {
                 return error.UserNotFound;
             }
-            const creds = try sasl.StoredCredentials.generate(password, sasl.default_iteration_count);
-            const value = serializeCredentials(creds);
-            try self.backend.put(NAMESPACE, username, &value);
+            if (builtin.is_test) {
+                if (change_password_txn_window_hook) |hook| hook();
+            }
+            try batch.put(NAMESPACE, username, &value);
+            try batch.commit();
+            ended = true;
             log.info("changed password for: {s}", .{username});
         }
 
@@ -536,5 +565,75 @@ test "claim window: real LMDB serializes a registration against the OIDC claim" 
     const bound = try store.backend.get(std.heap.c_allocator, oidc_ids.NAMESPACE, "lalice");
     defer if (bound) |v| std.heap.c_allocator.free(v);
     try std.testing.expect(bound != null);
+    try std.testing.expect((try store.lookup(std.heap.c_allocator, "alice")) == null);
+}
+
+test "UserStore: an overlapping delete cannot be undone by a password change" {
+    const Lmdb = lmdb_backend_mod.Backend;
+    const Store = UserStore(Lmdb);
+    const Race = struct {
+        var change_in_window: std.Thread.Semaphore = .{};
+        var release_change: std.Thread.Semaphore = .{};
+        var remove_at_delete: std.Thread.Semaphore = .{};
+        var allow_remove: std.Thread.Semaphore = .{};
+        var remove_done: std.Thread.Semaphore = .{};
+        var change_err: ?anyerror = null;
+        var remove_err: ?anyerror = null;
+
+        fn changeHook() void {
+            change_in_window.post();
+            release_change.wait();
+        }
+
+        fn removeHook() void {
+            remove_at_delete.post();
+            allow_remove.wait();
+        }
+
+        fn runChange(store: *Store) void {
+            store.changePassword(std.heap.c_allocator, "alice", "newpass") catch |err| {
+                change_err = err;
+            };
+        }
+
+        fn runRemove(store: *Store) void {
+            defer remove_done.post();
+            store.removeUser(std.heap.c_allocator, "alice") catch |err| {
+                remove_err = err;
+            };
+        }
+    };
+
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    try tmp.dir.makePath("lmdb");
+    const path = try tmp.dir.realpathAlloc(std.testing.allocator, "lmdb");
+    defer std.testing.allocator.free(path);
+    var auth = try Lmdb.open(path, .{ .create = false, .map_size = 16 * 1024 * 1024 });
+    defer auth.close();
+    var store = Store.init(&auth);
+    try store.addUser(std.heap.c_allocator, "alice", "oldpass");
+
+    change_password_txn_window_hook = Race.changeHook;
+    remove_user_delete_window_hook = Race.removeHook;
+    defer {
+        change_password_txn_window_hook = null;
+        remove_user_delete_window_hook = null;
+    }
+
+    const change_thread = try std.Thread.spawn(.{}, Race.runChange, .{&store});
+    Race.change_in_window.wait();
+    const remove_thread = try std.Thread.spawn(.{}, Race.runRemove, .{&store});
+    Race.remove_at_delete.wait();
+
+    Race.allow_remove.post();
+    const delete_finished_inside_window = if (Race.remove_done.timedWait(100 * std.time.ns_per_ms)) |_| true else |_| false;
+    Race.release_change.post();
+    change_thread.join();
+    remove_thread.join();
+
+    try std.testing.expect(Race.change_err == null);
+    try std.testing.expect(Race.remove_err == null);
+    try std.testing.expect(!delete_finished_inside_window);
     try std.testing.expect((try store.lookup(std.heap.c_allocator, "alice")) == null);
 }

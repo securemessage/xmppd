@@ -56,7 +56,8 @@ listed under the daemon that accepts them.
 | `ip_lockout_threshold` | `20` | auth, oidc | Consecutive IP failures before that address is temporarily locked |
 | `users_scan_limit` | `100000` | auth | Startup users scan bound |
 | `rate_limit` | `true` | auth, oidc | Rate limiting master switch; `false` disables it entirely (testing/benchmarks only) |
-| `crypto_threads` | `4` | auth | Password hash threads (`0` disables the pool and derives inline) |
+| `crypto_threads` | `4` | auth | Password hash threads (`0` derives inline and rejects account mutations) |
+| `lane_threads` | `0` | auth | Auth IPC/event lane threads; `0` follows `core.workers` |
 | `registration` | `false` | auth | In-band registration (XEP-0077) |
 | `require_invite` | `true` | auth | Require invitation code for registration |
 | `login_rate_ceiling` | `512` | auth | Sustained SCRAM login rate the replay cache is sized for (capacity = ceiling x nonce window) |
@@ -264,6 +265,7 @@ File keys:
   [auth] users_scan_limit             default: 100000  startup users scan bound
   [auth] rate_limit                   default: true  enable rate limiting
   [auth] crypto_threads               default: 4  password hash threads
+  [auth] lane_threads                 default: 0  auth IPC lane threads
   [auth] registration                 default: false  enable registration
   [auth] require_invite               default: true  registration needs invite
   [auth] login_rate_ceiling           default: 512  sustained logins/s ceiling

@@ -203,11 +203,17 @@ PasswordChange 0x08/0x09, AccountDelete 0x0A/0x0B, MechanismList 0x0C.
 
 ## Auth daemons
 
-`src/auth/runner.zig` is the shared event loop for both auth daemons:
-the IPC listener and client lanes (accept, generations, intake
-backpressure at 768/256 KiB watermarks, coalesced flush), plus signal
-handling. Per-daemon `Hooks` own the store, the worker-pool drain and
-message interception; the OIDC daemon parks IdP-bound requests in
+`xmppd-auth` runs `src/auth/lane_runner.zig`: lane 0 owns the IPC
+listener, signals and crypto-completion routing, while every lane owns its
+accepted clients, generations, intake backpressure at 768/256 KiB
+watermarks and coalesced flush. Accepted fds are assigned round robin;
+crypto completions return to the lane that submitted the job. The lane
+count follows `[core] workers` (or CPU count when workers are automatic),
+clamped to 1..64, and the one-lane case uses the same code path.
+
+`src/auth/runner.zig` remains the shared single-loop runner used by
+`xmppd-auth-oidc`. Per-daemon `Hooks` own the store, the worker-pool drain
+and message interception; the OIDC daemon parks IdP-bound requests in
 `intercept` and answers them from `onPoolWake`.
 
 `src/auth/` splits into `mech/` (SASL mechanisms), `account.zig`,

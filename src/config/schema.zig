@@ -73,6 +73,11 @@ pub const Sections = struct {
         users_scan_limit: usize = 100_000,
         rate_limit: bool = true,
         crypto_threads: u32 = 4,
+        /// Auth IPC/event lanes. Zero follows core.workers, preserving the
+        /// daemon pair's default machine shape; a positive value pins the
+        /// auth lane count independently for scaling measurements and
+        /// deployments whose core worker count is not the auth bottleneck.
+        lane_threads: u32 = 0,
         registration: bool = false,
         require_invite: bool = true,
         /// Sustained SCRAM logins/second the replay cache is sized for:
@@ -212,7 +217,9 @@ pub const file_spec = [_]conf.FieldSpec{
     .{ .section = "auth", .field = "rate_limit", .help = "enable rate limiting", .used_by = "auth, oidc",
         .doc = "Rate limiting master switch; `false` disables it entirely (testing/benchmarks only)" },
     .{ .section = "auth", .field = "crypto_threads", .help = "password hash threads", .used_by = "auth",
-        .doc = "Password hash threads (`0` disables the pool and derives inline)" },
+        .doc = "Password hash threads (`0` derives inline and rejects account mutations)" },
+    .{ .section = "auth", .field = "lane_threads", .help = "auth IPC lane threads", .used_by = "auth",
+        .doc = "Auth IPC/event lane threads; `0` follows `core.workers`" },
     .{ .section = "auth", .field = "registration", .help = "enable registration", .used_by = "auth",
         .doc = "In-band registration (XEP-0077)" },
     .{ .section = "auth", .field = "require_invite", .help = "registration needs invite", .used_by = "auth",

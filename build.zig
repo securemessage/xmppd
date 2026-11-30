@@ -1594,6 +1594,7 @@ pub fn build(b: *std.Build) void {
         .link_libc = true,
     });
     sqlite_backend_test_mod.addImport("backend", backend_test_mod);
+    sqlite_backend_test_mod.addImport("invite_store", invite_store_test_mod);
     sqlite_backend_test_mod.linkSystemLibrary("sqlite3", .{});
 
     const sqlite_backend_tests = b.addTest(.{
@@ -1947,6 +1948,19 @@ pub fn build(b: *std.Build) void {
     auth_runner_mod.addImport("handler", auth_handler_mod);
     auth_runner_mod.addImport("auth_metrics", auth_metrics_mod);
 
+    const auth_lane_runner_mod = b.createModule(.{
+        .root_source_file = b.path("src/auth/lane_runner.zig"),
+        .target = target,
+        .optimize = optimize,
+    });
+    auth_lane_runner_mod.addImport("ipc_protocol", auth_ipc_protocol_mod);
+    auth_lane_runner_mod.addImport("ipc_server", auth_ipc_server_mod);
+    auth_lane_runner_mod.addImport("event_loop", auth_event_loop_mod);
+    auth_lane_runner_mod.addImport("handler", auth_handler_mod);
+    auth_lane_runner_mod.addImport("sasl", sasl_mod);
+    auth_lane_runner_mod.addImport("crypto_pool", crypto_pool_mod);
+    auth_lane_runner_mod.addImport("auth_metrics", auth_metrics_mod);
+
     const auth_mod = b.createModule(.{
         .root_source_file = b.path("src/auth/main.zig"),
         .target = target,
@@ -1968,6 +1982,7 @@ pub fn build(b: *std.Build) void {
     auth_mod.addImport("schema", schema_mod);
     auth_mod.addImport("backend", auth_backend_mod);
     auth_mod.addImport("runner", auth_runner_mod);
+    auth_mod.addImport("lane_runner", auth_lane_runner_mod);
     auth_mod.addImport("auth_metrics", auth_metrics_mod);
     auth_mod.addImport("xmppd_log", xmppd_log_mod);
     auth_mod.addImport("root_allocator", root_allocator_mod);
@@ -1985,6 +2000,12 @@ pub fn build(b: *std.Build) void {
     // This test spawns the installed xmppd-auth binary; wait for install so
     // it never exercises a stale executable from the previous build.
     run_auth_main_tests.step.dependOn(b.getInstallStep());
+
+    const auth_lane_runner_tests = b.addTest(.{
+        .name = "auth-lane-runner-tests",
+        .root_module = auth_lane_runner_mod,
+    });
+    const run_auth_lane_runner_tests = b.addRunArtifact(auth_lane_runner_tests);
 
     // xmppd-auth-oidc: the OIDC authentication daemon
     const oidc_ipc_protocol_mod = b.createModule(.{
@@ -2421,12 +2442,24 @@ pub fn build(b: *std.Build) void {
     const test_core_step = b.step("test-core", "Run only the core daemon tests");
     const test_s2s_step = b.step("test-s2s", "Run only the s2s daemon tests");
     const test_auth_step = b.step("test-auth", "Run only the auth daemon startup tests");
+    const test_auth_handler_step = b.step("test-auth-handler", "Run only the auth handler tests");
+    const test_user_store_step = b.step("test-user-store", "Run only the generic user store tests");
+    const test_invite_store_step = b.step("test-invite-store", "Run only the invite store tests");
+    const test_sqlite_backend_step = b.step("test-sqlite-backend", "Run only the SQLite backend tests");
+    const test_auth_lanes_step = b.step("test-auth-lanes", "Run only the auth lane runner tests");
+    const test_crypto_pool_step = b.step("test-crypto-pool", "Run only the auth crypto pool tests");
     const test_auth_oidc_step = b.step("test-auth-oidc", "Run only the OIDC auth daemon tests");
     const test_schema_step = b.step("test-schema", "Run only the shared configuration schema tests");
     const test_gen_docs_step = b.step("test-gen-docs", "Run only the config doc-generation tests");
     test_core_step.dependOn(&run_core_tests.step);
     test_s2s_step.dependOn(&run_s2s_main_tests.step);
     test_auth_step.dependOn(&run_auth_main_tests.step);
+    test_auth_handler_step.dependOn(&run_auth_handler_tests.step);
+    test_user_store_step.dependOn(&run_generic_user_store_tests.step);
+    test_invite_store_step.dependOn(&run_invite_store_tests.step);
+    test_sqlite_backend_step.dependOn(&run_sqlite_backend_tests.step);
+    test_auth_lanes_step.dependOn(&run_auth_lane_runner_tests.step);
+    test_crypto_pool_step.dependOn(&run_crypto_pool_tests.step);
     test_auth_oidc_step.dependOn(&run_oidc_store_tests.step);
     test_auth_oidc_step.dependOn(&run_oidc_main_tests.step);
     test_schema_step.dependOn(&run_schema_tests.step);
@@ -2588,6 +2621,7 @@ pub fn build(b: *std.Build) void {
     test_step.dependOn(&run_migrate_archive_tests.step);
     test_step.dependOn(&run_archive_store_real_tests.step);
     test_step.dependOn(&run_auth_main_tests.step);
+    test_step.dependOn(&run_auth_lane_runner_tests.step);
     test_step.dependOn(&precis_frame_check.step);
     test_step.dependOn(&precis_frame_self_test.step);
 }

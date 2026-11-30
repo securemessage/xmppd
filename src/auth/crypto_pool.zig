@@ -6,12 +6,12 @@
 //!
 //! ## Discipline
 //!
-//! Workers do crypto ONLY: no sockets, no store access, no loop-thread
-//! memory. Jobs and completions live in preallocated bounded rings, so no
-//! heap allocation happens per job. Password bytes sit in a fixed inline
-//! buffer per job slot and are wiped with `secureZero` on every exit path:
-//! after a worker pops the slot, after the derived copy is consumed, and
-//! for jobs still queued when the pool stops. put() refuses when MAX_JOBS
+//! Workers do blocking crypto and account-store mutations: no sockets and
+//! no loop-thread memory. Jobs and completions live in preallocated bounded
+//! rings, so no heap allocation happens per job. Password bytes sit in fixed
+//! inline buffers and are secureZero'd on every exit path: after a worker
+//! pops the slot, after the derived copy is consumed, and for jobs still
+//! queued when the pool stops. put() refuses when MAX_JOBS
 //! jobs are outstanding (accepted but their completion not yet popped),
 //! which is what keeps both rings within capacity. The workers wait on a
 //! condition variable over the job ring; completions are drained by the
@@ -54,11 +54,49 @@ comptime {
     std.debug.assert(PASSWORD_LEN_MAX == sasl.password_len_max);
 }
 
-/// One derivation task. `password` is a fixed inline buffer holding
-/// `password_len` bytes; it is `secureZero`'d when the job leaves the
-/// pool, so no plaintext survives in pool memory.
+/// Largest canonical account localpart carried by an account job. This is
+/// the RFC 7622 UsernameCaseMapped octet bound (1023).
+pub const ACCOUNT_USERNAME_LEN_MAX: usize = 1023;
+
+/// Largest invite code carried by a registration job. This matches the
+/// core registration form buffer, larger than the generated INV-xxxxxxxxxxxx
+/// shape but still bounded for fixed job slots.
+pub const ACCOUNT_INVITE_LEN_MAX: usize = 256;
+
+pub const JobKind = enum {
+    password_verify,
+    account,
+};
+
+pub const AccountOp = enum {
+    register_user,
+    password_change,
+    account_delete,
+};
+
+pub const AccountResult = enum {
+    success,
+    conflict,
+    item_not_found,
+    not_allowed,
+    internal_error,
+};
+
+/// Type-erased account executor. account.zig installs a Store-specialized
+/// closure pointer in each job; the pool itself remains independent of the
+/// storage backend type.
+pub const AccountExecuteFn = *const fn (ctx: *anyopaque, job: *const Job) AccountResult;
+
+/// One worker task. Password material is held in fixed inline buffers and
+/// is `secureZero`'d when the job leaves the pool, so no plaintext survives
+/// in pool memory. Verify jobs use `password`; account jobs use
+/// `account_password` (empty for account_delete).
 pub const Job = struct {
     id: u64,
+    kind: JobKind,
+    /// Auth lane that owns the deferred reply; the loop routes completions
+    /// back to this lane when more than one auth lane loop is running.
+    lane: u16,
     password_len: u16,
     /// True when the submitted password exceeded PASSWORD_LEN_MAX: nothing
     /// was copied into `password` and the worker completes ok = false
@@ -71,13 +109,40 @@ pub const Job = struct {
     iteration_count: u32,
     expected_stored_key: [32]u8,
     password: [PASSWORD_LEN_MAX]u8,
+
+    account_op: AccountOp,
+    account_username_len: u16,
+    account_password_len: u16,
+    account_invite_len: u16,
+    account_consume_invite: bool,
+    account_username: [ACCOUNT_USERNAME_LEN_MAX]u8,
+    account_password: [PASSWORD_LEN_MAX]u8,
+    account_invite: [ACCOUNT_INVITE_LEN_MAX]u8,
+    account_ctx: ?*anyopaque,
+    account_execute: ?AccountExecuteFn,
+
+    pub fn accountUsername(self: *const Job) []const u8 {
+        return self.account_username[0..self.account_username_len];
+    }
+
+    pub fn accountPassword(self: *const Job) []const u8 {
+        return self.account_password[0..self.account_password_len];
+    }
+
+    pub fn accountInvite(self: *const Job) []const u8 {
+        return self.account_invite[0..self.account_invite_len];
+    }
 };
 
-/// Result of a derivation: did the derived key match the stored one, and
-/// how long the job sat between put() and completion.
+/// Result of a worker job: kind determines whether `ok` (password verify)
+/// or `account_result` (account mutation) is meaningful. `latency_us` is
+/// the queue-to-done time for both kinds.
 pub const Completion = struct {
     id: u64,
+    kind: JobKind,
+    lane: u16,
     ok: bool,
+    account_result: AccountResult,
     latency_us: u64,
 };
 
@@ -142,6 +207,11 @@ pub const CryptoPool = struct {
     /// with password_len = 0 and nothing copied; the worker finishes it
     /// ok = false without deriving.
     pub fn put(self: *CryptoPool, password: []const u8, salt: [32]u8, iteration_count: u32, expected_stored_key: [32]u8) !u64 {
+        return self.putLane(0, password, salt, iteration_count, expected_stored_key);
+    }
+
+    /// put() with the owning auth lane recorded on the completion.
+    pub fn putLane(self: *CryptoPool, lane: u16, password: []const u8, salt: [32]u8, iteration_count: u32, expected_stored_key: [32]u8) !u64 {
         self.job_mutex.lock();
         defer self.job_mutex.unlock();
         try self.ensureRingsLocked();
@@ -159,6 +229,8 @@ pub const CryptoPool = struct {
         const over = password.len > PASSWORD_LEN_MAX;
         slot.* = .{
             .id = id,
+            .kind = .password_verify,
+            .lane = lane,
             .password_len = if (over) 0 else @intCast(password.len),
             .over_bound = over,
             .queued_ns = monotonicNs(),
@@ -166,8 +238,84 @@ pub const CryptoPool = struct {
             .iteration_count = iteration_count,
             .expected_stored_key = expected_stored_key,
             .password = undefined,
+            .account_op = .register_user,
+            .account_username_len = 0,
+            .account_password_len = 0,
+            .account_invite_len = 0,
+            .account_consume_invite = false,
+            .account_username = undefined,
+            .account_password = undefined,
+            .account_invite = undefined,
+            .account_ctx = null,
+            .account_execute = null,
         };
         if (!over) @memcpy(slot.password[0..password.len], password);
+        self.job_tail += 1;
+        metrics.poolQueued(self.job_tail - self.job_head);
+        self.job_cond.signal();
+        return id;
+    }
+
+    /// Queue an account mutation for the Store-specialized executor. The
+    /// inputs are canonical already; policy admission stays on the calling
+    /// lane, while invite consumption, the KDF and the store mutation run
+    /// here off the event loop after the job reservation succeeds. The same
+    /// outstanding-job reservation bound as put() applies, so every accepted
+    /// account job owns exactly one completion.
+    pub fn putAccountLane(
+        self: *CryptoPool,
+        lane: u16,
+        op: AccountOp,
+        username: []const u8,
+        password: []const u8,
+        invite_code: []const u8,
+        consume_invite: bool,
+        ctx: *anyopaque,
+        execute: AccountExecuteFn,
+    ) !u64 {
+        if (username.len == 0 or username.len > ACCOUNT_USERNAME_LEN_MAX) return error.InvalidAccountJob;
+        if (password.len > PASSWORD_LEN_MAX) return error.InvalidAccountJob;
+        if (invite_code.len > ACCOUNT_INVITE_LEN_MAX) return error.InvalidAccountJob;
+
+        self.job_mutex.lock();
+        defer self.job_mutex.unlock();
+        try self.ensureRingsLocked();
+        {
+            self.completion_mutex.lock();
+            defer self.completion_mutex.unlock();
+            if (self.reserved_completions >= MAX_JOBS) return error.QueueFull;
+            self.reserved_completions += 1;
+        }
+
+        std.debug.assert(self.job_tail - self.job_head < MAX_JOBS);
+        const id = self.next_job_id;
+        self.next_job_id +%= 1;
+        const slot = &self.job_slots[self.job_tail % MAX_JOBS];
+        slot.* = .{
+            .id = id,
+            .kind = .account,
+            .lane = lane,
+            .password_len = 0,
+            .over_bound = false,
+            .queued_ns = monotonicNs(),
+            .salt = undefined,
+            .iteration_count = 0,
+            .expected_stored_key = undefined,
+            .password = undefined,
+            .account_op = op,
+            .account_username_len = @intCast(username.len),
+            .account_password_len = @intCast(password.len),
+            .account_invite_len = @intCast(invite_code.len),
+            .account_consume_invite = consume_invite,
+            .account_username = undefined,
+            .account_password = undefined,
+            .account_invite = undefined,
+            .account_ctx = ctx,
+            .account_execute = execute,
+        };
+        @memcpy(slot.account_username[0..username.len], username);
+        @memcpy(slot.account_password[0..password.len], password);
+        @memcpy(slot.account_invite[0..invite_code.len], invite_code);
         self.job_tail += 1;
         metrics.poolQueued(self.job_tail - self.job_head);
         self.job_cond.signal();
@@ -193,6 +341,16 @@ pub const CryptoPool = struct {
         _ = self.wake_pending.swap(false, .seq_cst);
     }
 
+    /// Read the oldest completion without removing it. The multi-lane
+    /// runner uses this before routing so a full destination ring leaves the
+    /// completion visible for a later retry.
+    pub fn peekCompletion(self: *CryptoPool) ?Completion {
+        self.completion_mutex.lock();
+        defer self.completion_mutex.unlock();
+        if (self.completion_head == self.completion_tail) return null;
+        return self.completions[self.completion_head % MAX_JOBS];
+    }
+
     /// Pop a completed derivation, or null when the drain is done. Popping
     /// releases the job's outstanding slot.
     pub fn popCompletion(self: *CryptoPool) ?Completion {
@@ -204,6 +362,26 @@ pub const CryptoPool = struct {
             self.reserved_completions -= 1;
         }
         return self.completions[self.completion_head % MAX_JOBS];
+    }
+
+    /// Remove the oldest completion while keeping its outstanding-job
+    /// reservation. The lane router uses this after a successful push: the
+    /// reservation then represents the routed command until the owning lane
+    /// consumes it and calls releaseCompletion().
+    pub fn popCompletionKeepReservation(self: *CryptoPool) ?Completion {
+        self.completion_mutex.lock();
+        defer self.completion_mutex.unlock();
+        if (self.completion_head == self.completion_tail) return null;
+        defer self.completion_head += 1;
+        return self.completions[self.completion_head % MAX_JOBS];
+    }
+
+    /// Settle one routed completion after its owning lane consumes it.
+    pub fn releaseCompletion(self: *CryptoPool) void {
+        self.completion_mutex.lock();
+        defer self.completion_mutex.unlock();
+        std.debug.assert(self.reserved_completions > 0);
+        self.reserved_completions -= 1;
     }
 
     /// Allocate the job and completion rings once. put() and start()
@@ -223,7 +401,14 @@ pub const CryptoPool = struct {
         self.job_mutex.lock();
         defer self.job_mutex.unlock();
         while (self.job_head < self.job_tail) {
-            std.crypto.secureZero(u8, &self.job_slots[self.job_head % MAX_JOBS].password);
+            const slot = &self.job_slots[self.job_head % MAX_JOBS];
+            switch (slot.kind) {
+                .password_verify => std.crypto.secureZero(u8, &slot.password),
+                .account => {
+                    std.crypto.secureZero(u8, &slot.account_password);
+                    std.crypto.secureZero(u8, &slot.account_invite);
+                },
+            }
             self.job_head += 1;
         }
     }
@@ -322,12 +507,12 @@ pub const CryptoPool = struct {
     /// jobs by the ring capacity, so the publish cannot fail. The wake
     /// byte goes out only on the wake_pending false->true edge; the flag
     /// is the source of truth and the byte a hint.
-    fn finish(self: *CryptoPool, id: u64, ok: bool, latency_us: u64) void {
+    fn finish(self: *CryptoPool, id: u64, kind: JobKind, lane: u16, ok: bool, account_result: AccountResult, latency_us: u64) void {
         {
             self.completion_mutex.lock();
             defer self.completion_mutex.unlock();
             std.debug.assert(self.completion_tail - self.completion_head < MAX_JOBS);
-            self.completions[self.completion_tail % MAX_JOBS] = .{ .id = id, .ok = ok, .latency_us = latency_us };
+            self.completions[self.completion_tail % MAX_JOBS] = .{ .id = id, .kind = kind, .lane = lane, .ok = ok, .account_result = account_result, .latency_us = latency_us };
             self.completion_tail += 1;
         }
 
@@ -348,8 +533,8 @@ pub const CryptoPool = struct {
     fn workerMain(self: *CryptoPool) void {
         while (true) {
             // Field-wise copy into a single local: a whole-struct copy
-            // would leave a second plaintext image in the frame that the
-            // job.password wipe below cannot reach.
+            // would leave extra plaintext images in padding and inactive
+            // buffers that the targeted wipes below cannot reason about.
             var job: Job = undefined;
             {
                 self.job_mutex.lock();
@@ -360,42 +545,73 @@ pub const CryptoPool = struct {
                 if (self.stopping) return; // in-flight job finishes; queue dropped by stop()
                 const slot = &self.job_slots[self.job_head % MAX_JOBS];
                 job.id = slot.id;
+                job.kind = slot.kind;
+                job.lane = slot.lane;
                 job.password_len = slot.password_len;
                 job.over_bound = slot.over_bound;
                 job.queued_ns = slot.queued_ns;
-                job.salt = slot.salt;
-                job.iteration_count = slot.iteration_count;
-                job.expected_stored_key = slot.expected_stored_key;
-                @memcpy(job.password[0..slot.password_len], slot.password[0..slot.password_len]);
-                std.crypto.secureZero(u8, &slot.password);
+                switch (slot.kind) {
+                    .password_verify => {
+                        job.salt = slot.salt;
+                        job.iteration_count = slot.iteration_count;
+                        job.expected_stored_key = slot.expected_stored_key;
+                        @memcpy(job.password[0..slot.password_len], slot.password[0..slot.password_len]);
+                        std.crypto.secureZero(u8, &slot.password);
+                    },
+                    .account => {
+                        job.account_op = slot.account_op;
+                        job.account_username_len = slot.account_username_len;
+                        job.account_password_len = slot.account_password_len;
+                        job.account_invite_len = slot.account_invite_len;
+                        job.account_consume_invite = slot.account_consume_invite;
+                        job.account_ctx = slot.account_ctx;
+                        job.account_execute = slot.account_execute;
+                        @memcpy(job.account_username[0..slot.account_username_len], slot.account_username[0..slot.account_username_len]);
+                        @memcpy(job.account_password[0..slot.account_password_len], slot.account_password[0..slot.account_password_len]);
+                        @memcpy(job.account_invite[0..slot.account_invite_len], slot.account_invite[0..slot.account_invite_len]);
+                        std.crypto.secureZero(u8, &slot.account_password);
+                        std.crypto.secureZero(u8, &slot.account_invite);
+                    },
+                }
                 self.job_head += 1;
             }
             if (builtin.is_test) test_worker_job_addr.store(@intFromPtr(&job), .release);
 
-            // The residue check is registered before the wipe so it runs
-            // second (defers run LIFO): it samples job.password after the
-            // secureZero, on every exit path, before the next iteration
-            // reuses the frame.
-            defer if (builtin.is_test) {
-                test_worker_pw_zeroed.store(std.mem.allEqual(u8, job.password[0..], 0), .release);
-            };
-            defer std.crypto.secureZero(u8, &job.password);
-            // An over-bound job holds no password bytes; it fails like a
-            // wrong password without paying for a derive.
-            if (job.over_bound) {
-                self.finish(job.id, false, (monotonicNs() -| job.queued_ns) / 1000);
-                continue;
+            switch (job.kind) {
+                .password_verify => {
+                    // The residue check is registered before the wipe so it
+                    // runs second (defers run LIFO): it samples job.password
+                    // after secureZero on every exit path.
+                    defer if (builtin.is_test) {
+                        test_worker_pw_zeroed.store(std.mem.allEqual(u8, job.password[0..], 0), .release);
+                    };
+                    defer std.crypto.secureZero(u8, &job.password);
+                    // An over-bound job holds no password bytes; it fails like
+                    // a wrong password without paying for a derive.
+                    if (job.over_bound) {
+                        self.finish(job.id, job.kind, job.lane, false, .internal_error, (monotonicNs() -| job.queued_ns) / 1000);
+                        continue;
+                    }
+                    // Prep failure means the presented password can never
+                    // match a prepped stored credential: report as a mismatch.
+                    const test_creds = sasl.StoredCredentials.derive(job.password[0..job.password_len], job.salt, job.iteration_count) catch {
+                        self.finish(job.id, job.kind, job.lane, false, .internal_error, (monotonicNs() -| job.queued_ns) / 1000);
+                        continue;
+                    };
+                    // T211 follow-up: constant-time compare for StoredKey.
+                    const ok = std.crypto.timing_safe.eql([32]u8, test_creds.stored_key, job.expected_stored_key);
+                    self.finish(job.id, job.kind, job.lane, ok, .internal_error, (monotonicNs() -| job.queued_ns) / 1000);
+                },
+                .account => {
+                    defer std.crypto.secureZero(u8, &job.account_password);
+                    defer std.crypto.secureZero(u8, &job.account_invite);
+                    const result = if (job.account_execute) |execute|
+                        execute(job.account_ctx.?, &job)
+                    else
+                        AccountResult.internal_error;
+                    self.finish(job.id, job.kind, job.lane, result == .success, result, (monotonicNs() -| job.queued_ns) / 1000);
+                },
             }
-            // Prep failure means the presented password can never match a
-            // prepped stored credential: report as a mismatch.
-            const test_creds = sasl.StoredCredentials.derive(job.password[0..job.password_len], job.salt, job.iteration_count) catch {
-                self.finish(job.id, false, (monotonicNs() -| job.queued_ns) / 1000);
-                continue;
-            };
-            // T211 follow-up: constant-time compare for StoredKey (the
-            // reference in scram.zig uses the same pattern).
-            const ok = std.crypto.timing_safe.eql([32]u8, test_creds.stored_key, job.expected_stored_key);
-            self.finish(job.id, ok, (monotonicNs() -| job.queued_ns) / 1000);
         }
     }
 };
@@ -429,6 +645,24 @@ fn reservedCount(pool: *CryptoPool) usize {
 /// cannot distinguish this pool's put from a backend put at the call site.
 fn putTestJob(pool: *CryptoPool, password: []const u8, salt: [32]u8, iteration_count: u32, expected_stored_key: [32]u8) !u64 {
     return pool.put(password, salt, iteration_count, expected_stored_key);
+}
+
+test "CryptoPool: completion preserves the submitting auth lane" {
+    var pool = CryptoPool{ .allocator = std.testing.allocator };
+    try pool.start(1);
+    defer pool.stop();
+
+    const creds = try sasl.StoredCredentials.derive("lane-test", @splat(7), 4096);
+    const id = try pool.putLane(3, "lane-test", @splat(7), 4096, creds.stored_key);
+
+    const deadline = std.time.milliTimestamp() + 5000;
+    while (completionCount(&pool) == 0 and std.time.milliTimestamp() < deadline) {
+        std.Thread.sleep(1 * std.time.ns_per_ms);
+    }
+    const completion = pool.popCompletion() orelse return error.NoCompletion;
+    try std.testing.expectEqual(id, completion.id);
+    try std.testing.expectEqual(@as(u16, 3), completion.lane);
+    try std.testing.expect(completion.ok);
 }
 
 test "CryptoPool: more than eight completions wait without a drain" {
@@ -608,6 +842,34 @@ test "CryptoPool: completed but unpopped jobs still count against the bound" {
     try std.testing.expectError(error.QueueFull, putTestJob(&pool, "x", @splat(2), 1, creds.stored_key));
     _ = pool.popCompletion() orelse return error.NoCompletion;
     _ = try putTestJob(&pool, "x", @splat(2), 1, creds.stored_key);
+}
+
+test "CryptoPool: routed completions stay reserved until lane settlement" {
+    var pool = CryptoPool{ .allocator = std.testing.allocator };
+    try pool.start(2);
+    defer pool.stop();
+
+    const creds = try sasl.StoredCredentials.derive("routed", @splat(5), 1);
+    const routed_id = try putTestJob(&pool, "routed", @splat(5), 1, creds.stored_key);
+    const deadline = std.time.milliTimestamp() + 5000;
+    while (completionCount(&pool) == 0 and std.time.milliTimestamp() < deadline) {
+        std.Thread.sleep(1 * std.time.ns_per_ms);
+    }
+    const first = pool.peekCompletion() orelse return error.NoCompletion;
+    try std.testing.expectEqual(routed_id, first.id);
+    _ = pool.popCompletionKeepReservation() orelse return error.NoCompletion;
+    try std.testing.expectEqual(@as(usize, 1), reservedCount(&pool));
+
+    // The routed completion is no longer in the pool ring, yet it still
+    // consumes one outstanding-job reservation. Only MAX_JOBS - 1 fresh
+    // jobs can be accepted before settlement.
+    for (0..MAX_JOBS - 1) |_| {
+        _ = try putTestJob(&pool, "routed", @splat(5), 1, creds.stored_key);
+    }
+    try std.testing.expectError(error.QueueFull, putTestJob(&pool, "routed", @splat(5), 1, creds.stored_key));
+
+    pool.releaseCompletion();
+    _ = try putTestJob(&pool, "routed", @splat(5), 1, creds.stored_key);
 }
 
 test "CryptoPool: finished jobs release their reservation" {

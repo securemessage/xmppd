@@ -6,12 +6,17 @@
 //! Links against system libsqlite3 (in FreeBSD base).
 
 const std = @import("std");
+const builtin = @import("builtin");
 const backend = @import("backend");
 const c = @cImport(@cInclude("sqlite3.h"));
 
 const log = std.log.scoped(.sqlite_store);
 
 const MAX_TABLES = 24;
+
+const TestHook = if (builtin.is_test) ?*const fn () void else void;
+var write_batch_attempt_hook: TestHook = if (builtin.is_test) null else {};
+var write_batch_open_hook: TestHook = if (builtin.is_test) null else {};
 
 const TableCacheEntry = struct {
     name_buf: [64]u8,
@@ -21,13 +26,19 @@ const TableCacheEntry = struct {
 pub const Backend = SqliteBackend;
 
 pub const SqliteBackend = struct {
+    /// Shared connection for reads. Key writes use write_db so a
+    /// self-contained write cannot join a batch transaction by accident.
     db: *c.sqlite3,
+    /// Dedicated write connection, owned for the full lifetime of each
+    /// batch or self-contained write by write_mutex.
+    write_db: *c.sqlite3,
+    write_mutex: std.Thread.Mutex = .{},
+    /// Canonical catalog, immutable after open(). Test/unknown namespaces
+    /// are never published here: SQLite itself is the visibility oracle on
+    /// each connection, so an uncommitted batch CREATE cannot leak to reads.
     table_cache: [MAX_TABLES]TableCacheEntry,
     table_count: u32,
     compound_mutex: std.Thread.Mutex = .{},
-    /// Guards table_cache lookups/appends (S9): canonical tables are
-    /// created at open(); the lock covers only test/unknown names.
-    table_lock: std.Thread.Mutex = .{},
 
     /// WriteBatch runs inside BEGIN IMMEDIATE, so a claim's get +
     /// putIfAbsent is serialized against every other process holding the
@@ -38,16 +49,9 @@ pub const SqliteBackend = struct {
         backend.assertBackend(SqliteBackend);
     }
 
-    pub fn open(path: []const u8, opts: backend.OpenOptions) !SqliteBackend {
-        _ = opts;
-
-        var path_z: [4096]u8 = undefined;
-        if (path.len >= path_z.len) return error.NameTooLong;
-        @memcpy(path_z[0..path.len], path);
-        path_z[path.len] = 0;
-
+    fn openConnection(path_z: [*:0]const u8) !*c.sqlite3 {
         var db: ?*c.sqlite3 = null;
-        const rc = c.sqlite3_open(@ptrCast(path_z[0..path.len :0]), &db);
+        const rc = c.sqlite3_open(path_z, &db);
         if (rc != c.SQLITE_OK or db == null) {
             if (db) |d| _ = c.sqlite3_close(d);
             log.err("sqlite3_open failed: rc={d}", .{rc});
@@ -58,9 +62,25 @@ pub const SqliteBackend = struct {
         _ = execSimple(db.?, "PRAGMA journal_mode=WAL");
         // Busy timeout 5 seconds
         _ = c.sqlite3_busy_timeout(db.?, 5000);
+        return db.?;
+    }
+
+    pub fn open(path: []const u8, opts: backend.OpenOptions) !SqliteBackend {
+        _ = opts;
+
+        var path_z: [4096]u8 = undefined;
+        if (path.len >= path_z.len) return error.NameTooLong;
+        @memcpy(path_z[0..path.len], path);
+        path_z[path.len] = 0;
+
+        const db = try openConnection(@ptrCast(path_z[0..path.len :0]));
+        errdefer _ = c.sqlite3_close(db);
+        const write_db = try openConnection(@ptrCast(path_z[0..path.len :0]));
+        errdefer _ = c.sqlite3_close(write_db);
 
         var self: SqliteBackend = .{
-            .db = db.?,
+            .db = db,
+            .write_db = write_db,
             .table_cache = undefined,
             .table_count = 0,
         };
@@ -71,15 +91,23 @@ pub const SqliteBackend = struct {
     }
 
     fn ensureCanonicalTables(self: *SqliteBackend) !void {
-        for (backend.canonical_namespaces) |ns| try self.ensureTable(ns);
+        for (backend.canonical_namespaces) |ns| {
+            try createTable(self.write_db, ns);
+            if (self.table_count >= MAX_TABLES) return error.TooManyTables;
+            var entry = &self.table_cache[self.table_count];
+            @memcpy(entry.name_buf[0..ns.len], ns);
+            entry.name_len = @intCast(ns.len);
+            self.table_count += 1;
+        }
     }
 
     pub fn close(self: *SqliteBackend) void {
+        _ = c.sqlite3_close(self.write_db);
         _ = c.sqlite3_close(self.db);
     }
 
-    pub fn get(self: *SqliteBackend, allocator: std.mem.Allocator, ns: []const u8, key: []const u8) !?[]u8 {
-        try self.ensureTable(ns);
+    fn getOn(self: *SqliteBackend, db: *c.sqlite3, allocator: std.mem.Allocator, ns: []const u8, key: []const u8) !?[]u8 {
+        if (!try self.tableVisibleOn(db, ns)) return null;
 
         // SELECT value FROM <ns> WHERE key = ?
         var sql_buf: [256]u8 = undefined;
@@ -90,7 +118,7 @@ pub const SqliteBackend = struct {
         sql_z[sql.len] = 0;
 
         var stmt: ?*c.sqlite3_stmt = null;
-        var rc = c.sqlite3_prepare_v2(self.db, @ptrCast(sql_z[0..sql.len :0]), @intCast(sql.len), &stmt, null);
+        var rc = c.sqlite3_prepare_v2(db, @ptrCast(sql_z[0..sql.len :0]), @intCast(sql.len), &stmt, null);
         if (rc != c.SQLITE_OK or stmt == null) return error.SqlitePrepareFailed;
         defer _ = c.sqlite3_finalize(stmt);
 
@@ -110,8 +138,12 @@ pub const SqliteBackend = struct {
         return result;
     }
 
-    fn insert(self: *SqliteBackend, ns: []const u8, key: []const u8, value: []const u8, verb: []const u8) !void {
-        try self.ensureTable(ns);
+    pub fn get(self: *SqliteBackend, allocator: std.mem.Allocator, ns: []const u8, key: []const u8) !?[]u8 {
+        return self.getOn(self.db, allocator, ns, key);
+    }
+
+    fn insertOn(self: *SqliteBackend, db: *c.sqlite3, ns: []const u8, key: []const u8, value: []const u8, verb: []const u8) !void {
+        try self.ensureWriteTable(db, ns);
 
         var sql_buf: [256]u8 = undefined;
         const sql = std.fmt.bufPrint(&sql_buf, "{s} INTO \"{s}\" (key, value) VALUES (?, ?)", .{ verb, ns }) catch
@@ -121,7 +153,7 @@ pub const SqliteBackend = struct {
         sql_z[sql.len] = 0;
 
         var stmt: ?*c.sqlite3_stmt = null;
-        var rc = c.sqlite3_prepare_v2(self.db, @ptrCast(sql_z[0..sql.len :0]), @intCast(sql.len), &stmt, null);
+        var rc = c.sqlite3_prepare_v2(db, @ptrCast(sql_z[0..sql.len :0]), @intCast(sql.len), &stmt, null);
         if (rc != c.SQLITE_OK or stmt == null) return error.SqlitePrepareFailed;
         defer _ = c.sqlite3_finalize(stmt);
 
@@ -138,19 +170,23 @@ pub const SqliteBackend = struct {
     }
 
     pub fn put(self: *SqliteBackend, ns: []const u8, key: []const u8, value: []const u8) !void {
-        try self.insert(ns, key, value, "INSERT OR REPLACE");
+        self.write_mutex.lock();
+        defer self.write_mutex.unlock();
+        try self.insertOn(self.write_db, ns, key, value, "INSERT OR REPLACE");
     }
 
     /// Conditional insert: plain INSERT, so a duplicate primary key reports
-    /// error.Conflict at insert time. Called from WriteBatch.putIfAbsent,
-    /// which runs inside the batch's IMMEDIATE transaction: the write lock
-    /// is already held, so the check is atomic across processes.
+    /// error.Conflict at insert time. The single statement is atomic with
+    /// respect to other writers; batch callers use the same INSERT inside
+    /// their IMMEDIATE transaction.
     pub fn putIfAbsent(self: *SqliteBackend, ns: []const u8, key: []const u8, value: []const u8) !void {
-        try self.insert(ns, key, value, "INSERT");
+        self.write_mutex.lock();
+        defer self.write_mutex.unlock();
+        try self.insertOn(self.write_db, ns, key, value, "INSERT");
     }
 
-    pub fn delete(self: *SqliteBackend, ns: []const u8, key: []const u8) !void {
-        try self.ensureTable(ns);
+    fn deleteOn(self: *SqliteBackend, db: *c.sqlite3, ns: []const u8, key: []const u8) !void {
+        try self.ensureWriteTable(db, ns);
 
         var sql_buf: [256]u8 = undefined;
         const sql = std.fmt.bufPrint(&sql_buf, "DELETE FROM \"{s}\" WHERE key = ?", .{ns}) catch
@@ -160,7 +196,7 @@ pub const SqliteBackend = struct {
         sql_z[sql.len] = 0;
 
         var stmt: ?*c.sqlite3_stmt = null;
-        var rc = c.sqlite3_prepare_v2(self.db, @ptrCast(sql_z[0..sql.len :0]), @intCast(sql.len), &stmt, null);
+        var rc = c.sqlite3_prepare_v2(db, @ptrCast(sql_z[0..sql.len :0]), @intCast(sql.len), &stmt, null);
         if (rc != c.SQLITE_OK or stmt == null) return error.SqlitePrepareFailed;
         defer _ = c.sqlite3_finalize(stmt);
 
@@ -171,9 +207,15 @@ pub const SqliteBackend = struct {
         if (rc != c.SQLITE_DONE) return error.SqliteStepFailed;
     }
 
+    pub fn delete(self: *SqliteBackend, ns: []const u8, key: []const u8) !void {
+        self.write_mutex.lock();
+        defer self.write_mutex.unlock();
+        try self.deleteOn(self.write_db, ns, key);
+    }
+
     pub fn iterator(self: *SqliteBackend, ns: []const u8, prefix: []const u8) !Iterator {
         if (prefix.len > backend.MAX_PREFIX_LEN) return error.PrefixTooLong;
-        try self.ensureTable(ns);
+        if (!try self.tableVisibleOn(self.db, ns)) return .{ .stmt = null };
 
         var sql_buf: [256]u8 = undefined;
         var sql_z: [256]u8 = undefined;
@@ -243,26 +285,37 @@ pub const SqliteBackend = struct {
     }
 
     pub fn writeBatch(self: *SqliteBackend) !WriteBatch {
-        // A batch owns the shared connection's write transaction. A BEGIN
-        // that fails (already in a transaction, or the database is busy)
-        // must be reported, not silently folded into the open transaction.
-        if (execSimple(self.db, "BEGIN IMMEDIATE") != 0) return error.SqliteBeginFailed;
-        return .{ .backend = self, .table_count_at_start = self.table_count };
+        if (builtin.is_test) {
+            if (write_batch_attempt_hook) |hook| hook();
+        }
+        self.write_mutex.lock();
+        // The serializer above owns the dedicated write connection for the
+        // batch's whole lifetime, so BEGIN can only wait behind a writer
+        // outside this process rather than fail behind another lane here.
+        if (execSimple(self.write_db, "BEGIN IMMEDIATE") != 0) {
+            self.write_mutex.unlock();
+            return error.SqliteBeginFailed;
+        }
+        if (builtin.is_test) {
+            if (write_batch_open_hook) |hook| hook();
+        }
+        return .{ .backend = self, .db = self.write_db };
     }
 
     // -- Iterator --
 
     pub const Iterator = struct {
-        stmt: *c.sqlite3_stmt,
+        stmt: ?*c.sqlite3_stmt,
 
         pub fn next(self: *Iterator) ?backend.Entry {
-            const rc = c.sqlite3_step(self.stmt);
+            const stmt = self.stmt orelse return null;
+            const rc = c.sqlite3_step(stmt);
             if (rc != c.SQLITE_ROW) return null;
 
-            const key_ptr = c.sqlite3_column_blob(self.stmt, 0);
-            const key_len: usize = @intCast(c.sqlite3_column_bytes(self.stmt, 0));
-            const val_ptr = c.sqlite3_column_blob(self.stmt, 1);
-            const val_len: usize = @intCast(c.sqlite3_column_bytes(self.stmt, 1));
+            const key_ptr = c.sqlite3_column_blob(stmt, 0);
+            const key_len: usize = @intCast(c.sqlite3_column_bytes(stmt, 0));
+            const val_ptr = c.sqlite3_column_blob(stmt, 1);
+            const val_len: usize = @intCast(c.sqlite3_column_bytes(stmt, 1));
 
             if (key_ptr == null) return null;
 
@@ -273,7 +326,7 @@ pub const SqliteBackend = struct {
         }
 
         pub fn deinit(self: *Iterator) void {
-            _ = c.sqlite3_finalize(self.stmt);
+            if (self.stmt) |stmt| _ = c.sqlite3_finalize(stmt);
         }
     };
 
@@ -281,35 +334,36 @@ pub const SqliteBackend = struct {
 
     pub const WriteBatch = struct {
         backend: *SqliteBackend,
+        db: *c.sqlite3,
         /// Ended once commit was attempted (success or failure) or abort
         /// ran: abort() after a commit attempt is a no-op (S9), and a
-        /// failed commit never leaves the shared connection in a txn a
+        /// failed commit never leaves the write connection in a txn a
         /// later abort() would roll back.
         ended: bool = false,
-        table_count_at_start: u32,
 
         pub fn put(self: *WriteBatch, ns: []const u8, key: []const u8, value: []const u8) !void {
-            try self.backend.put(ns, key, value);
+            try self.backend.insertOn(self.db, ns, key, value, "INSERT OR REPLACE");
         }
 
         /// SELECT inside the batch's IMMEDIATE transaction: committed
         /// state plus this txn's earlier writes, serialized with other
         /// writers by the database write lock.
         pub fn get(self: *WriteBatch, allocator: std.mem.Allocator, ns: []const u8, key: []const u8) !?[]u8 {
-            return self.backend.get(allocator, ns, key);
+            return self.backend.getOn(self.db, allocator, ns, key);
         }
 
         pub fn putIfAbsent(self: *WriteBatch, ns: []const u8, key: []const u8, value: []const u8) !void {
-            try self.backend.putIfAbsent(ns, key, value);
+            try self.backend.insertOn(self.db, ns, key, value, "INSERT");
         }
 
         pub fn delete(self: *WriteBatch, ns: []const u8, key: []const u8) !void {
-            try self.backend.delete(ns, key);
+            try self.backend.deleteOn(self.db, ns, key);
         }
 
         pub fn commit(self: *WriteBatch) !void {
             self.ended = true;
-            if (execSimple(self.backend.db, "COMMIT") != 0) {
+            defer self.backend.write_mutex.unlock();
+            if (execSimple(self.db, "COMMIT") != 0) {
                 self.rollback();
                 return error.SqliteCommitFailed;
             }
@@ -318,35 +372,44 @@ pub const SqliteBackend = struct {
         pub fn abort(self: *WriteBatch) void {
             if (self.ended) return;
             self.ended = true;
+            defer self.backend.write_mutex.unlock();
             self.rollback();
         }
 
         fn rollback(self: *WriteBatch) void {
-            _ = execSimple(self.backend.db, "ROLLBACK");
-            // Rollback may have undone CREATE TABLE statements made inside
-            // the transaction. Reset table cache to the state before BEGIN.
-            self.backend.table_lock.lock();
-            self.backend.table_count = self.table_count_at_start;
-            self.backend.table_lock.unlock();
+            _ = execSimple(self.db, "ROLLBACK");
         }
     };
 
     // -- Internal --
 
-    fn ensureTable(self: *SqliteBackend, ns: []const u8) !void {
-        // S9: cache lookup and lazy creation share this lock.
-        self.table_lock.lock();
-        defer self.table_lock.unlock();
-        // Check cache
+    fn canonicalTableCached(self: *SqliteBackend, ns: []const u8) bool {
         for (self.table_cache[0..self.table_count]) |entry| {
-            if (std.mem.eql(u8, entry.name_buf[0..entry.name_len], ns))
-                return;
+            if (std.mem.eql(u8, entry.name_buf[0..entry.name_len], ns)) return true;
         }
+        return false;
+    }
 
-        if (self.table_count >= MAX_TABLES) return error.TooManyTables;
+    /// Whether this connection can see the namespace table. The read
+    /// connection never performs DDL: a missing test/unknown namespace is
+    /// simply empty. The write connection uses the same sqlite_master probe,
+    /// which is transaction-scoped and therefore sees its own uncommitted
+    /// CREATE while other connections do not.
+    fn tableVisibleOn(self: *SqliteBackend, db: *c.sqlite3, ns: []const u8) !bool {
+        if (self.canonicalTableCached(ns)) return true;
         if (ns.len > 64) return error.NameTooLong;
+        return sqliteTableExists(db, ns);
+    }
 
-        // CREATE TABLE IF NOT EXISTS
+    fn ensureWriteTable(self: *SqliteBackend, db: *c.sqlite3, ns: []const u8) !void {
+        if (self.canonicalTableCached(ns)) return;
+        if (ns.len > 64) return error.NameTooLong;
+        if (try sqliteTableExists(db, ns)) return;
+        if (try sqliteTableCount(db) >= MAX_TABLES) return error.TooManyTables;
+        try createTable(db, ns);
+    }
+
+    fn createTable(db: *c.sqlite3, ns: []const u8) !void {
         var sql_buf: [256]u8 = undefined;
         const sql = std.fmt.bufPrint(&sql_buf, "CREATE TABLE IF NOT EXISTS \"{s}\" (key BLOB PRIMARY KEY, value BLOB NOT NULL)", .{ns}) catch
             return error.NameTooLong;
@@ -354,16 +417,38 @@ pub const SqliteBackend = struct {
         @memcpy(sql_z[0..sql.len], sql);
         sql_z[sql.len] = 0;
 
-        const rc = c.sqlite3_exec(self.db, @ptrCast(sql_z[0..sql.len :0]), null, null, null);
+        const rc = c.sqlite3_exec(db, @ptrCast(sql_z[0..sql.len :0]), null, null, null);
         if (rc != c.SQLITE_OK) {
             log.err("CREATE TABLE failed for namespace '{s}': rc={d}", .{ ns, rc });
             return error.SqliteExecFailed;
         }
+    }
 
-        var entry = &self.table_cache[self.table_count];
-        @memcpy(entry.name_buf[0..ns.len], ns);
-        entry.name_len = @intCast(ns.len);
-        self.table_count += 1;
+    fn sqliteTableExists(db: *c.sqlite3, name: []const u8) !bool {
+        const sql = "SELECT 1 FROM sqlite_master WHERE type = 'table' AND name COLLATE NOCASE = ?";
+        var stmt: ?*c.sqlite3_stmt = null;
+        var rc = c.sqlite3_prepare_v2(db, sql, sql.len, &stmt, null);
+        if (rc != c.SQLITE_OK or stmt == null) return error.SqlitePrepareFailed;
+        defer _ = c.sqlite3_finalize(stmt);
+
+        rc = c.sqlite3_bind_text(stmt.?, 1, name.ptr, @intCast(name.len), c.SQLITE_STATIC);
+        if (rc != c.SQLITE_OK) return error.SqliteBindFailed;
+        rc = c.sqlite3_step(stmt.?);
+        if (rc == c.SQLITE_ROW) return true;
+        if (rc == c.SQLITE_DONE) return false;
+        return error.SqliteStepFailed;
+    }
+
+    fn sqliteTableCount(db: *c.sqlite3) !u32 {
+        const sql = "SELECT count(*) FROM sqlite_master WHERE type = 'table' AND substr(name, 1, 7) <> 'sqlite_'";
+        var stmt: ?*c.sqlite3_stmt = null;
+        var rc = c.sqlite3_prepare_v2(db, sql, sql.len, &stmt, null);
+        if (rc != c.SQLITE_OK or stmt == null) return error.SqlitePrepareFailed;
+        defer _ = c.sqlite3_finalize(stmt);
+
+        rc = c.sqlite3_step(stmt.?);
+        if (rc != c.SQLITE_ROW) return error.SqliteStepFailed;
+        return @intCast(c.sqlite3_column_int(stmt.?, 0));
     }
 
     fn execSimple(db: *c.sqlite3, sql: [*:0]const u8) c_int {
@@ -605,19 +690,170 @@ test "SqliteBackend: writeBatch abort" {
     try std.testing.expect(val == null);
 }
 
-test "SqliteBackend: a second batch cannot begin on a busy connection" {
-    const path = "/tmp/xmppd-test-sqlite-batchbusy.db";
+/// Unregistered fixture namespaces stay runtime-shaped so the D7 literal
+/// namespace ratchet remains pinned to the pre-existing conformance fixtures.
+fn lazyTestNs(comptime name: []const u8, buf: []u8) []const u8 {
+    return std.fmt.bufPrint(buf, "{s}", .{name}) catch unreachable;
+}
+
+test "SqliteBackend: reads of a missing lazy namespace are empty and create no schema" {
+    const path = "/tmp/xmppd-test-sqlite-lazyread.db";
     cleanDb(path);
     defer cleanDb(path);
     var db = try openTestBackend(path);
     defer db.close();
+    var ns_buf: [64]u8 = undefined;
+    const ns = lazyTestNs("lazy_read_only", &ns_buf);
 
-    var b1 = try db.writeBatch();
-    defer b1.abort();
+    const missing = try db.get(std.testing.allocator, ns, "key");
+    try std.testing.expect(missing == null);
 
-    // The connection already holds a write transaction: a second batch must
-    // be refused instead of silently joining it.
-    try std.testing.expectError(error.SqliteBeginFailed, db.writeBatch());
+    var iter = try db.iterator(ns, "");
+    defer iter.deinit();
+    try std.testing.expect(iter.next() == null);
+
+    try std.testing.expect(!try SqliteBackend.sqliteTableExists(db.db, ns));
+}
+
+test "SqliteBackend: batch lazy schema is invisible to reads until commit" {
+    const path = "/tmp/xmppd-test-sqlite-lazybatch.db";
+    cleanDb(path);
+    defer cleanDb(path);
+    var db = try openTestBackend(path);
+    defer db.close();
+    var ns_buf: [64]u8 = undefined;
+    const ns = lazyTestNs("lazy_batch_schema", &ns_buf);
+
+    var batch = try db.writeBatch();
+    defer batch.abort();
+    try batch.put(ns, "key", "value");
+
+    // The write transaction owns its uncommitted CREATE TABLE. It is visible
+    // inside that transaction, while the separate read connection must see
+    // the namespace as empty rather than borrow the write schema.
+    const own = try batch.get(std.testing.allocator, ns, "key");
+    defer if (own) |v| std.testing.allocator.free(v);
+    try std.testing.expectEqualStrings("value", own.?);
+
+    const uncommitted = try db.get(std.testing.allocator, ns, "key");
+    try std.testing.expect(uncommitted == null);
+
+    var iter = try db.iterator(ns, "");
+    defer iter.deinit();
+    try std.testing.expect(iter.next() == null);
+
+    try batch.commit();
+    const committed = try db.get(std.testing.allocator, ns, "key");
+    defer if (committed) |v| std.testing.allocator.free(v);
+    try std.testing.expectEqualStrings("value", committed.?);
+}
+
+test "SqliteBackend: overlapping lanes consume independent valid invites" {
+    const invite_store_mod = @import("invite_store");
+    const Store = invite_store_mod.InviteStore(SqliteBackend);
+    const Outcome = struct {
+        valid: bool = false,
+        err: ?anyerror = null,
+    };
+    const Race = struct {
+        var first_open: std.Thread.Semaphore = .{};
+        var release_first: std.Thread.Semaphore = .{};
+        var second_attempt: std.Thread.Semaphore = .{};
+        var attempts: std.atomic.Value(u32) = .init(0);
+        var opens: std.atomic.Value(u32) = .init(0);
+        var contention_observed: std.atomic.Value(u32) = .init(0);
+        var backend_ptr: ?*SqliteBackend = null;
+
+        fn attemptHook() void {
+            if (attempts.fetchAdd(1, .acq_rel) != 1) return;
+            const sqlite_backend = backend_ptr.?;
+            if (sqlite_backend.write_mutex.tryLock()) {
+                sqlite_backend.write_mutex.unlock();
+            } else {
+                _ = contention_observed.fetchAdd(1, .acq_rel);
+            }
+            second_attempt.post();
+        }
+
+        fn openHook() void {
+            if (opens.fetchAdd(1, .acq_rel) != 0) return;
+            first_open.post();
+            release_first.wait();
+        }
+
+        fn run(store: *Store, code: []const u8, outcome: *Outcome) void {
+            outcome.valid = store.validate(std.heap.c_allocator, code) catch |err| {
+                outcome.err = err;
+                return;
+            };
+        }
+    };
+
+    const path = "/tmp/xmppd-test-sqlite-inviteoverlap.db";
+    cleanDb(path);
+    defer cleanDb(path);
+    var db = try openTestBackend(path);
+    defer db.close();
+    var store = Store.init(&db);
+    try store.create("INV-sqlite-a", 1, 0);
+    try store.create("INV-sqlite-b", 1, 0);
+
+    Race.backend_ptr = &db;
+    write_batch_attempt_hook = Race.attemptHook;
+    write_batch_open_hook = Race.openHook;
+
+    var first: Outcome = .{};
+    var second: Outcome = .{};
+    var first_thread: ?std.Thread = null;
+    var second_thread: ?std.Thread = null;
+    defer {
+        // A failed spawn or assertion must not strand the first worker in
+        // openHook (or the second behind write_mutex) and hang the suite.
+        Race.release_first.post();
+        if (first_thread) |thread| {
+            thread.join();
+            first_thread = null;
+        }
+        if (second_thread) |thread| {
+            thread.join();
+            second_thread = null;
+        }
+        write_batch_attempt_hook = null;
+        write_batch_open_hook = null;
+        Race.backend_ptr = null;
+    }
+
+    first_thread = try std.Thread.spawn(.{}, Race.run, .{ &store, "INV-sqlite-a", &first });
+    Race.first_open.wait();
+    second_thread = try std.Thread.spawn(.{}, Race.run, .{ &store, "INV-sqlite-b", &second });
+    Race.second_attempt.wait();
+
+    // The second validate probed write ownership while the first transaction
+    // is still open. A failed try-lock is proof that it reached the serializer
+    // in the overlap window; without that observation the scheduler could
+    // hide the old shared-connection BEGIN race.
+    try std.testing.expectEqual(@as(u32, 1), Race.opens.load(.acquire));
+    try std.testing.expectEqual(@as(u32, 1), Race.contention_observed.load(.acquire));
+    Race.release_first.post();
+    if (first_thread) |thread| {
+        thread.join();
+        first_thread = null;
+    }
+    if (second_thread) |thread| {
+        thread.join();
+        second_thread = null;
+    }
+
+    try std.testing.expect(first.err == null);
+    try std.testing.expect(second.err == null);
+    try std.testing.expect(first.valid);
+    try std.testing.expect(second.valid);
+    try std.testing.expectEqual(@as(u32, 2), Race.opens.load(.acquire));
+
+    const a = (try store.get(std.testing.allocator, "INV-sqlite-a")).?;
+    try std.testing.expectEqual(@as(u16, 1), a.current_uses);
+    const b = (try store.get(std.testing.allocator, "INV-sqlite-b")).?;
+    try std.testing.expectEqual(@as(u16, 1), b.current_uses);
 }
 
 test "SqliteBackend: a second connection on a busy database reports SqliteBeginFailed" {
@@ -632,7 +868,7 @@ test "SqliteBackend: a second connection on a busy database reports SqliteBeginF
 
     // The open default is five seconds; keep the BUSY window short so the
     // test proves the error path rather than the timeout.
-    _ = c.sqlite3_busy_timeout(b.db, 10);
+    _ = c.sqlite3_busy_timeout(b.write_db, 10);
 
     // WAL allows one writer. a holds the write lock; b's BEGIN IMMEDIATE
     // retries for 10 ms and must surface the failure, not join the txn.
@@ -657,7 +893,7 @@ test "SqliteBackend: a failed COMMIT ends the batch: a later abort is a no-op" {
     defer db.close();
 
     // Fault hook: every COMMIT fails while installed.
-    _ = c.sqlite3_commit_hook(db.db, vetoCommit, null);
+    _ = c.sqlite3_commit_hook(db.write_db, vetoCommit, null);
 
     var b1 = try db.writeBatch();
     try b1.put("users", "alice", "a");
@@ -666,7 +902,7 @@ test "SqliteBackend: a failed COMMIT ends the batch: a later abort is a no-op" {
     // shared connection a second time (S9).
     try std.testing.expect(b1.ended);
 
-    _ = c.sqlite3_commit_hook(db.db, null, null);
+    _ = c.sqlite3_commit_hook(db.write_db, null, null);
 
     var b2 = try db.writeBatch();
     try b2.put("users", "bob", "b");
@@ -678,34 +914,122 @@ test "SqliteBackend: a failed COMMIT ends the batch: a later abort is a no-op" {
     try std.testing.expectEqualStrings("b", v.?);
 }
 
-test "SqliteBackend: a failed COMMIT rolls back and resets the table cache" {
+test "SqliteBackend: a failed COMMIT rolls back lazy schema" {
     const path = "/tmp/xmppd-test-sqlite-commitcache.db";
     cleanDb(path);
     defer cleanDb(path);
     var db = try openTestBackend(path);
     defer db.close();
 
-    _ = c.sqlite3_commit_hook(db.db, vetoCommit, null);
+    _ = c.sqlite3_commit_hook(db.write_db, vetoCommit, null);
 
-    const tc0 = db.table_count;
     var b1 = try db.writeBatch();
     // A namespace outside the canonical set: its CREATE TABLE lives and
     // dies with the failed transaction.
     try b1.put("scratch", "k", "v");
-    try std.testing.expectEqual(tc0 + 1, db.table_count);
     try std.testing.expectError(error.SqliteCommitFailed, b1.commit());
-    // The rolled-back CREATE TABLE must not leave a cache entry behind.
-    try std.testing.expectEqual(tc0, db.table_count);
+    try std.testing.expect(!try SqliteBackend.sqliteTableExists(db.write_db, "scratch"));
 
-    _ = c.sqlite3_commit_hook(db.db, null, null);
+    _ = c.sqlite3_commit_hook(db.write_db, null, null);
 
-    // The namespace is usable again: the table is recreated on demand.
+    // The rolled-back CREATE TABLE left no catalog or schema residue, so
+    // the namespace is usable again on demand.
     var b2 = try db.writeBatch();
     try b2.put("scratch", "k2", "v2");
     try b2.commit();
     const v = try db.get(std.testing.allocator, "scratch", "k2");
     defer if (v) |x| std.testing.allocator.free(x);
     try std.testing.expectEqualStrings("v2", v.?);
+}
+
+test "SqliteBackend: case-variant lazy namespace reads see committed rows" {
+    const path = "/tmp/xmppd-test-sqlite-lazycase.db";
+    cleanDb(path);
+    defer cleanDb(path);
+    var db = try openTestBackend(path);
+    defer db.close();
+
+    var mixed_buf: [64]u8 = undefined;
+    var variant_buf: [64]u8 = undefined;
+    const mixed = lazyTestNs("LazyCaseNs", &mixed_buf);
+    const variant = lazyTestNs("lazycasens", &variant_buf);
+
+    try db.put(mixed, "key1", "value1");
+    // SQLite resolves the quoted INSERT target to the existing mixed-case
+    // table. The schema visibility probe must use that same comparison so
+    // the row is readable rather than hidden behind an exact-case catalog miss.
+    try db.put(variant, "key2", "value2");
+
+    const first = try db.get(std.testing.allocator, variant, "key1");
+    defer if (first) |v| std.testing.allocator.free(v);
+    try std.testing.expectEqualStrings("value1", first.?);
+    const second = try db.get(std.testing.allocator, variant, "key2");
+    defer if (second) |v| std.testing.allocator.free(v);
+    try std.testing.expectEqualStrings("value2", second.?);
+
+    var iter = try db.iterator(variant, "");
+    defer iter.deinit();
+    var rows: usize = 0;
+    while (iter.next()) |entry| {
+        if (std.mem.eql(u8, entry.key, "key1")) {
+            try std.testing.expectEqualStrings("value1", entry.value);
+            rows += 1;
+        } else if (std.mem.eql(u8, entry.key, "key2")) {
+            try std.testing.expectEqualStrings("value2", entry.value);
+            rows += 1;
+        }
+    }
+    try std.testing.expectEqual(@as(usize, 2), rows);
+}
+
+test "SqliteBackend: cap does not block a case-variant existing lazy namespace" {
+    const path = "/tmp/xmppd-test-sqlite-lazycasecap.db";
+    cleanDb(path);
+    defer cleanDb(path);
+    var db = try openTestBackend(path);
+    defer db.close();
+
+    const extra_capacity: usize = MAX_TABLES - backend.canonical_namespaces.len;
+    var mixed_buf: [64]u8 = undefined;
+    var variant_buf: [64]u8 = undefined;
+    const mixed = lazyTestNs("LazyCapCase", &mixed_buf);
+    const variant = lazyTestNs("lazycapcase", &variant_buf);
+    try db.put(mixed, "key1", "value1");
+
+    var ns_bufs: [MAX_TABLES + 1][64]u8 = undefined;
+    for (1..extra_capacity) |i| {
+        const ns = std.fmt.bufPrint(&ns_bufs[i], "lazy_casecap_{d}", .{i}) catch unreachable;
+        try db.put(ns, "k", "v");
+    }
+
+    // The catalog is at MAX_TABLES here, but the case-variant namespace is
+    // the same SQLite object. Recognizing it must come before the new-table
+    // cap, so the write reaches the existing table instead of failing.
+    try db.put(variant, "key2", "value2");
+    const second = try db.get(std.testing.allocator, variant, "key2");
+    defer if (second) |v| std.testing.allocator.free(v);
+    try std.testing.expectEqualStrings("value2", second.?);
+
+    const over_cap = std.fmt.bufPrint(&ns_bufs[extra_capacity], "lazy_casecap_{d}", .{extra_capacity}) catch unreachable;
+    try std.testing.expectError(error.TooManyTables, db.put(over_cap, "k", "v"));
+}
+
+test "SqliteBackend: lazy namespace cap is enforced without a shared cache" {
+    const path = "/tmp/xmppd-test-sqlite-tablecap.db";
+    cleanDb(path);
+    defer cleanDb(path);
+    var db = try openTestBackend(path);
+    defer db.close();
+
+    const extra_capacity: usize = MAX_TABLES - backend.canonical_namespaces.len;
+    var ns_bufs: [MAX_TABLES + 1][64]u8 = undefined;
+    for (0..extra_capacity) |i| {
+        const ns = std.fmt.bufPrint(&ns_bufs[i], "lazy_cap_{d}", .{i}) catch unreachable;
+        try db.put(ns, "k", "v");
+    }
+
+    const over_cap = std.fmt.bufPrint(&ns_bufs[extra_capacity], "lazy_cap_{d}", .{extra_capacity}) catch unreachable;
+    try std.testing.expectError(error.TooManyTables, db.put(over_cap, "k", "v"));
 }
 
 test "SqliteBackend: a failed COMMIT that leaves the txn open is rolled back" {
@@ -719,7 +1043,7 @@ test "SqliteBackend: a failed COMMIT that leaves the txn open is rolled back" {
     // still open, so only the batch's own ROLLBACK ends it. A vetoed commit
     // (the fault hook above) proves nothing here: SQLite rolls that one back
     // itself.
-    const setup_rc = c.sqlite3_exec(db.db,
+    const setup_rc = c.sqlite3_exec(db.write_db,
         \\PRAGMA foreign_keys = ON;
         \\CREATE TABLE parent (id INTEGER PRIMARY KEY);
         \\CREATE TABLE child (id INTEGER PRIMARY KEY, parent_id INTEGER NOT NULL REFERENCES parent(id));
@@ -729,7 +1053,7 @@ test "SqliteBackend: a failed COMMIT that leaves the txn open is rolled back" {
     try std.testing.expectEqual(@as(c_int, c.SQLITE_OK), setup_rc);
     // The pragma switches itself off at every commit, so it is set after the
     // DDL and applies to the batch's transaction.
-    try std.testing.expectEqual(@as(c_int, c.SQLITE_OK), c.sqlite3_exec(db.db, "PRAGMA defer_foreign_keys = ON", null, null, null));
+    try std.testing.expectEqual(@as(c_int, c.SQLITE_OK), c.sqlite3_exec(db.write_db, "PRAGMA defer_foreign_keys = ON", null, null, null));
 
     const users = comptime backend.registered("users");
     var b1 = try db.writeBatch();
@@ -738,7 +1062,7 @@ test "SqliteBackend: a failed COMMIT that leaves the txn open is rolled back" {
     try std.testing.expect(b1.ended);
 
     // Drop the trigger outside any transaction: the failed one is gone.
-    try std.testing.expectEqual(@as(c_int, c.SQLITE_OK), c.sqlite3_exec(db.db, "DROP TRIGGER users_child", null, null, null));
+    try std.testing.expectEqual(@as(c_int, c.SQLITE_OK), c.sqlite3_exec(db.write_db, "DROP TRIGGER users_child", null, null, null));
 
     // The connection begins again, so the ROLLBACK ran; the insert is gone.
     var b2 = try db.writeBatch();

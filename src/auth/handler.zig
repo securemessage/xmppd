@@ -30,6 +30,10 @@ const precis = @import("precis_username");
 /// authcid and therefore cannot share the same buffer.
 pub threadlocal var auth_precis_scratch: precis.Scratch = undefined;
 
+/// Auth lane executing the current handler call. Lane worker threads set
+/// this once; tests and the single-loop daemon stay on lane zero.
+pub threadlocal var current_lane_id: u16 = 0;
+
 const protocol = @import("ipc_protocol");
 const RateLimiter = @import("rate_limiter").RateLimiter;
 const policy_mod = @import("policy");
@@ -217,9 +221,28 @@ pub fn AuthHandler(comptime Store: type) type {
         /// T121: optional crypto offload pool. With a pool attached, local-store
         /// PLAIN derives run on pool threads and the reply is deferred; without
         /// one the derive runs inline in the loop (OIDC daemon, tests).
+        /// Account mutations are different: their store writes never run on a
+        /// lane, so admission is rejected when no pool is attached.
         crypto_pool: ?*crypto_pool_mod.CryptoPool = null,
         /// Deferred PLAIN auths awaiting pool completion, keyed by job id.
         pending_plain: std.AutoHashMapUnmanaged(u64, plain_mech.PendingPlain) = .{},
+        /// Deferred account mutations awaiting pool completion. Fixed to the
+        /// pool's outstanding-job bound so enqueue never allocates or strands
+        /// an accepted job behind an allocation failure.
+        pending_account: [crypto_pool_mod.MAX_JOBS]account_mod.PendingAccount = [_]account_mod.PendingAccount{.{}} ** crypto_pool_mod.MAX_JOBS,
+        /// Cache mutation generation. A store fill publishes only when the
+        /// generation observed before its blocking lookup is still current.
+        cred_generation: std.atomic.Value(u64) = std.atomic.Value(u64).init(0),
+        /// Serializes cache fills and invalidations. Never held across store
+        /// I/O, logging, or password hashing.
+        cred_cache_mutex: std.Thread.Mutex = .{},
+        /// Serializes the deferred PLAIN table shared by lane loops.
+        pending_plain_mutex: std.Thread.Mutex = .{},
+        /// Serializes the deferred account table shared by lane loops.
+        pending_account_mutex: std.Thread.Mutex = .{},
+        /// Keyed replay tags are partition locked by cache-index stripe so
+        /// lanes do not serialize every verify on one mutex.
+        replay_stripes: [64]std.Thread.Mutex = [_]std.Thread.Mutex{.{}} ** 64,
 
         const Self = @This();
 
@@ -259,6 +282,13 @@ pub fn AuthHandler(comptime Store: type) type {
                 handler.replay_entries = try allocator.alloc(scram_mech.ReplayEntry, opts.replay_capacity);
                 for (handler.replay_entries) |*e| e.* = .{};
             }
+            errdefer if (handler.replay_entries.len > 0) allocator.free(handler.replay_entries);
+            // Outstanding pool jobs are bounded by MAX_JOBS. Reserve the
+            // same count once here so the enqueue path can publish the
+            // pending record without an allocation failure after the job has
+            // already been accepted.
+            try handler.pending_plain.ensureTotalCapacity(allocator, crypto_pool_mod.MAX_JOBS);
+            errdefer handler.pending_plain.deinit(allocator);
             if (opts.scram_secret) |s| {
                 handler.scram_secret = s;
             } else {
@@ -280,6 +310,13 @@ pub fn AuthHandler(comptime Store: type) type {
         /// Look up credentials in cache by precomputed hash.
         /// Returns cached creds if entry matches and is within TTL, null otherwise.
         pub fn cacheLookup(self: *Self, hash: u64, now: i64) ?sasl.StoredCredentials {
+            self.cred_cache_mutex.lock();
+            defer self.cred_cache_mutex.unlock();
+            return self.cacheLookupLocked(hash, now);
+        }
+
+        /// Caller holds cred_cache_mutex.
+        pub fn cacheLookupLocked(self: *Self, hash: u64, now: i64) ?sasl.StoredCredentials {
             const entry = &self.cred_cache[hash & (CRED_CACHE_SIZE - 1)];
             if (!entry.occupied or entry.username_hash != hash) return null;
             if (now - entry.timestamp > CRED_CACHE_TTL_SECONDS) {
@@ -291,6 +328,25 @@ pub fn AuthHandler(comptime Store: type) type {
 
         /// Store credentials in cache by precomputed hash.
         pub fn cacheStore(self: *Self, hash: u64, now: i64, creds: sasl.StoredCredentials) void {
+            self.cred_cache_mutex.lock();
+            defer self.cred_cache_mutex.unlock();
+            self.cacheStoreLocked(hash, now, creds);
+        }
+
+        /// Store credentials only when no invalidation has landed since the
+        /// caller sampled the generation before its blocking store lookup.
+        /// The generation check and fill are one locked in-memory critical
+        /// section; invalidations take the same mutex after they bump the
+        /// generation, so a stale fill cannot be published after them.
+        pub fn cacheStoreIfGenerationCurrent(self: *Self, hash: u64, now: i64, creds: sasl.StoredCredentials, generation: u64) void {
+            self.cred_cache_mutex.lock();
+            defer self.cred_cache_mutex.unlock();
+            if (self.cred_generation.load(.acquire) != generation) return;
+            self.cacheStoreLocked(hash, now, creds);
+        }
+
+        /// Caller holds cred_cache_mutex.
+        pub fn cacheStoreLocked(self: *Self, hash: u64, now: i64, creds: sasl.StoredCredentials) void {
             self.cred_cache[hash & (CRED_CACHE_SIZE - 1)] = .{
                 .username_hash = hash,
                 .creds = creds,
@@ -301,6 +357,17 @@ pub fn AuthHandler(comptime Store: type) type {
 
         /// Invalidate cache entry for a username (on password change).
         pub fn cacheInvalidate(self: *Self, username: []const u8) void {
+            self.cred_cache_mutex.lock();
+            defer self.cred_cache_mutex.unlock();
+            self.cacheInvalidateLocked(username);
+        }
+
+        /// Caller holds cred_cache_mutex. The generation moves even when the
+        /// direct-mapped entry was empty: a miss lookup for the same account
+        /// may already be inside the store and must not publish stale data
+        /// after this mutation.
+        pub fn cacheInvalidateLocked(self: *Self, username: []const u8) void {
+            _ = self.cred_generation.fetchAdd(1, .acq_rel);
             const hash = hashUsername(username);
             const entry = &self.cred_cache[hash & (CRED_CACHE_SIZE - 1)];
             if (entry.occupied and entry.username_hash == hash) {
@@ -331,13 +398,18 @@ pub fn AuthHandler(comptime Store: type) type {
         /// here on the loop thread, same as the inline path.
         pub fn takeCryptoReply(self: *Self, completion: crypto_pool_mod.Completion) ?DeferredReply {
             metrics.poolJobDone(completion.latency_us);
-            const reply = plain_mech.takeCryptoReply(Store, self, completion) orelse return null;
-            switch (reply.msg) {
-                .auth_success => metrics.exchangeCompleted(@intFromEnum(protocol.MechanismId.plain), true),
-                .auth_failure => metrics.exchangeCompleted(@intFromEnum(protocol.MechanismId.plain), false),
-                else => {},
+            switch (completion.kind) {
+                .password_verify => {
+                    const reply = plain_mech.takeCryptoReply(Store, self, completion) orelse return null;
+                    switch (reply.msg) {
+                        .auth_success => metrics.exchangeCompleted(@intFromEnum(protocol.MechanismId.plain), true),
+                        .auth_failure => metrics.exchangeCompleted(@intFromEnum(protocol.MechanismId.plain), false),
+                        else => {},
+                    }
+                    return reply;
+                },
+                .account => return account_mod.takeAccountReply(Store, self, completion),
             }
-            return reply;
         }
 
         /// Process an incoming IPC message. slot/slot_gen identify the IPC
@@ -357,9 +429,9 @@ pub fn AuthHandler(comptime Store: type) type {
                     break :blk .{ .reply = reply };
                 },
                 .auth_abort => .none,
-                .password_change_request => |req| .{ .reply = account_mod.handlePasswordChange(Store, self, req) },
-                .account_delete_request => |req| .{ .reply = account_mod.handleAccountDelete(Store, self, req) },
-                .register_request => |req| .{ .reply = account_mod.handleRegisterRequest(Store, self, req) },
+                .password_change_request => |req| account_mod.handlePasswordChange(Store, self, req, slot, slot_gen),
+                .account_delete_request => |req| account_mod.handleAccountDelete(Store, self, req, slot, slot_gen),
+                .register_request => |req| account_mod.handleRegisterRequest(Store, self, req, slot, slot_gen),
                 else => .none,
             };
         }

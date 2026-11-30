@@ -240,13 +240,14 @@ Parked exchange state (per worker, bounded):
 ## 8. Section 0 scale litmus (auth pipeline)
 
 1. Execution model: thread-per-core on the core side; the auth daemon stays
-   one process per the ADR-6 decision (A7 per-lane auth threads is the
-   scheduled follow-up only if re-measure still shows the daemon as the
-   limit). Every reply correlates by conn_id, so the design already fits the
+   one process and runs A7 per-lane auth threads when re-measure shows the
+   single auth loop as the limit. Every reply correlates by conn_id and the
+   crypto completion carries the submitting lane, so the design fits the
    multi-lane model.
-2. Linear scaling: v2 deletes the daemon's last per-connection table; the
-   replay cache is single-writer (loop thread), bounded, lock-free by
-   ownership. Core parameter cache is per worker. No shared atomics added.
+2. Linear scaling: v2 deletes the daemon's last per-connection table. The
+   process-global replay cache is bounded and partition locked by cache
+   stripes so overlapping probe windows remain atomic across lanes. Core
+   parameter cache is per worker. Shared daemon counters use atomics.
 3. Shared resources: the credential store is read through the existing
    cache + read path; scram_verify does one lookup per exchange, same as v1,
    and zero on a cred-cache hit.

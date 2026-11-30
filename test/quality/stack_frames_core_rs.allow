@@ -27,13 +27,16 @@
 #   C11 merge e048e8f: worker-owned SM expiry wheel buckets (512 pointers)
 #     and the drain executor ring (256 pointers) live in Server state,
 #     growing Server by 6352. main.main reserves two inline Server instances
-#     (single-worker and main-worker paths), so it grows by 12704 from the
-#     pre-C11 150f5ab measurement of 1288056 to 1300760. dispatchEvents and
-#     Server.run grow by 16 each. The pre-C11 build already measured
+#     (single-worker and main-worker paths). The final -Dcpu=baseline
+#     measurement is 1300776. dispatchEvents and Server.run grow by 16 each.
+#     The pre-C11 build already measured
 #     dispatchEvents at 39576 while the quality lane was not running, so
 #     most of that row's excess over the stale cap predates C11. Caps move
 #     to the measured -Dcpu=baseline values; further growth is still flagged.
-main.main	1300760
+#   A7 respin on df52d5c: the final -Dcpu=baseline measurement is 1309384.
+#     The growth is in long-lived startup state for the two inline Server
+#     instances, not per-connection stack use; further growth is still flagged.
+main.main	1309384
 muc.fanout.longestEncodedRealJid	210536
 muc.handler.handleMucDiscoItems	175928
 worker.worker.Server.dispatchEvents	39592
