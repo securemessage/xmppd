@@ -409,7 +409,7 @@ pub const S2sDaemon = struct {
     /// routing must never become ambiguous.
     fn registerCoreWorker(self: *S2sDaemon, batch: *ChangeList, ipc_slot: usize, worker_id_u32: u32) void {
         if (worker_id_u32 >= MAX_CORE_WORKERS) {
-            log.err("core IPC slot={d} sent invalid worker id {d}", .{ ipc_slot, worker_id_u32 });
+            log.warn("core IPC slot={d} sent invalid worker id {d}", .{ ipc_slot, worker_id_u32 });
             closeIpcClientLane(self, batch, ipc_slot);
             return;
         }
@@ -437,7 +437,7 @@ pub const S2sDaemon = struct {
             },
             .s2s_deliver => |d| {
                 const origin_worker = self.ipc_slot_workers[ipc_slot] orelse {
-                    log.err("core IPC slot={d} sent delivery before worker hello", .{ipc_slot});
+                    log.warn("core IPC slot={d} sent delivery before worker hello", .{ipc_slot});
                     closeIpcClientLane(self, batch, ipc_slot);
                     return;
                 };
@@ -2540,7 +2540,10 @@ fn handleOutboundWritable(daemon: *S2sDaemon, batch: *ChangeList, slot: usize) v
             } else {
                 // STARTTLS path — send stream open first via write buffer
                 var buf: [2048]u8 = undefined;
-                const stream_open = conn.buildStreamOpen(&buf) catch return;
+                const stream_open = conn.buildStreamOpen(&buf) catch {
+                    failOutboundWritePath(daemon, batch, conn, "internal-error", "stream-open build");
+                    return;
+                };
                 conn.queueWrite(stream_open) catch {
                     conn.fail("write-failed");
                     daemon.closeOutbound(batch, slot);
@@ -3443,7 +3446,10 @@ fn completeOutboundTls(daemon: *S2sDaemon, batch: *ChangeList, slot: usize, conn
 
     // Send post-TLS stream open.
     var buf: [2048]u8 = undefined;
-    const stream_open = conn.buildStreamOpen(&buf) catch return;
+    const stream_open = conn.buildStreamOpen(&buf) catch {
+        failOutboundWritePath(daemon, batch, conn, "internal-error", "post-TLS stream-open build");
+        return;
+    };
     conn.queueWrite(stream_open) catch {
         conn.fail("write-failed");
         daemon.closeOutbound(batch, slot);
@@ -3458,7 +3464,10 @@ fn completeOutboundTls(daemon: *S2sDaemon, batch: *ChangeList, slot: usize, conn
     // Wait for remote stream open + features.
     batch.addRead(conn.fd, OUTBOUND_UDATA_BASE + slot) catch {};
     if (conn.hasPendingWrite()) {
-        batch.addWriteOnce(conn.fd, OUTBOUND_UDATA_BASE + slot) catch {};
+        batch.addWriteOnce(conn.fd, OUTBOUND_UDATA_BASE + slot) catch {
+            failOutboundWritePath(daemon, batch, conn, "write-failed", "post-TLS stream-open write arm");
+            return;
+        };
     }
 }
 
