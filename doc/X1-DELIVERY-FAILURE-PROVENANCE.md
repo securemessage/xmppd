@@ -9,8 +9,9 @@ In scope:
 - Add a core-to-s2s worker hello message carrying `worker_id` on connect and reconnect.
 - Maintain a current worker-to-IPC-lane map in `xmppd-s2s`.
 - Stamp queued stanzas with their originating worker and route immediate/deferred failures only to that worker.
+- Use one outbound teardown path for EOF, protocol/write failure and failed-conn replacement so queued stanzas are answered instead of silently dropped.
 - Count lost failure notices when the originating lane is absent or cannot be armed.
-- Focused protocol, worker and s2s routing tests.
+- Focused protocol, worker and s2s routing/teardown tests.
 
 Out of scope and X2/T276 boundary: DNS target selection, SRV/TLSA resolution, resolver caching, async DNS scheduling and dialback remain outside this slice. X1's boundary here is outbound delivery provenance after the core worker has chosen a remote domain and before any resolver work is performed. Inbound stream handling, lib/net Transport/Outbox migration, stanza-reader raw forwarding, T334 truncation work and federation transport policy are also outside this slice.
 

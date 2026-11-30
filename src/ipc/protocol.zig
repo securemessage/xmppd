@@ -1000,6 +1000,18 @@ test "MechanismId fromName/toName roundtrip" {
     try std.testing.expectEqualStrings("OAUTHBEARER", MechanismId.oauthbearer.toName());
 }
 
+test "S2sWorkerHello encode/decode roundtrip uses the reserved tag" {
+    var buf: [64]u8 = undefined;
+    const msg = Message{ .s2s_worker_hello = .{ .worker_id = 63 } };
+
+    const written = try encode(msg, &buf);
+    try std.testing.expectEqual(@as(u8, 0x15), buf[HEADER_SIZE]);
+    const frame = (try parseFrame(buf[0..written])) orelse return error.NoFrame;
+    const decoded = try decode(frame.payload);
+    try std.testing.expect(decoded == .s2s_worker_hello);
+    try std.testing.expectEqual(@as(u32, 63), decoded.s2s_worker_hello.worker_id);
+}
+
 test "S2sDeliver encode/decode roundtrip" {
     var buf: [4096]u8 = undefined;
 

@@ -5427,6 +5427,47 @@ pub const TestIpcListener = struct {
     }
 };
 
+fn expectS2sWorkerHello(fd: posix.fd_t, worker_id: u32) !void {
+    var buf: [64]u8 = undefined;
+    const n = try posix.read(fd, &buf);
+    const frame = (try ipc_protocol.parseFrame(buf[0..n])) orelse return error.NoWorkerHello;
+    const msg = try ipc_protocol.decode(frame.payload);
+    try std.testing.expect(msg == .s2s_worker_hello);
+    try std.testing.expectEqual(worker_id, msg.s2s_worker_hello.worker_id);
+}
+
+test "Server: S2S worker hello is sent on connect and reconnect" {
+    var server: Server = undefined;
+    try server.init("localhost", "127.0.0.1", 0, std.testing.allocator);
+    defer server.deinit();
+    server.worker_id = 7;
+
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    var dir_path: [std.fs.max_path_bytes]u8 = undefined;
+    const dir = try tmp.dir.realpath(".", &dir_path);
+    var sock_buf: [std.fs.max_path_bytes]u8 = undefined;
+    const sock_path = try std.fmt.bufPrint(&sock_buf, "{s}/s2s.sock", .{dir});
+
+    var listener = try TestIpcListener.init(sock_path);
+    defer listener.deinit();
+
+    try server.configureS2s(sock_path);
+    const first_fd = try posix.accept(listener.fd, null, null, posix.SOCK.NONBLOCK);
+    try expectS2sWorkerHello(first_fd, 7);
+    posix.close(first_fd);
+
+    var change_buf: [8]posix.Kevent = undefined;
+    var changes = ChangeList.init(&change_buf);
+    server.dropS2sIpc(&changes);
+    server.tryS2sReconnect(&changes);
+    try std.testing.expect(server.s2s_ipc.connected);
+
+    const second_fd = try posix.accept(listener.fd, null, null, posix.SOCK.NONBLOCK);
+    defer posix.close(second_fd);
+    try expectS2sWorkerHello(second_fd, 7);
+}
+
 test "Server: S10 dropped S2S link arms a reconnect and recovers" {
     var server: Server = undefined;
     try server.init("localhost", "127.0.0.1", 0, std.testing.allocator);

@@ -5055,6 +5055,81 @@ test "S2sDaemon: delivery-failed goes only to the originating worker lane" {
     try std.testing.expectEqual(before + 1, delivery_failure_notice_losses.load(.monotonic));
 }
 
+test "S2sDaemon: delivery before hello or an invalid hello closes the lane" {
+    const alloc = std.testing.allocator;
+    var daemon = try S2sDaemon.init(alloc, "us.example");
+    defer daemon.deinit();
+    makeBufferOnlyClientAt(&daemon, alloc, 0);
+    makeBufferOnlyClientAt(&daemon, alloc, 1);
+
+    var scratch: [8]posix.Kevent = undefined;
+    var cl = ChangeList.init(&scratch);
+    daemon.handleCoreMessage(&cl, 0, .{ .s2s_deliver = .{
+        .from_jid = "a@us.example",
+        .to_jid = "b@them.example",
+        .stanza_xml = "<message/>",
+    } });
+    try std.testing.expect(!daemon.ipc.clients[0].active);
+
+    daemon.handleCoreMessage(&cl, 1, .{ .s2s_worker_hello = .{ .worker_id = MAX_CORE_WORKERS } });
+    try std.testing.expect(!daemon.ipc.clients[1].active);
+    try std.testing.expectEqual(@as(?u16, null), daemon.ipc_slot_workers[1]);
+}
+
+test "S2sDaemon: outbound teardown answers queued stanzas on their origin lanes" {
+    const alloc = std.testing.allocator;
+    var daemon = try S2sDaemon.init(alloc, "us.example");
+    defer daemon.deinit();
+    makeBufferOnlyClientAt(&daemon, alloc, 0);
+    makeBufferOnlyClientAt(&daemon, alloc, 1);
+    daemon.ipc_slot_workers[0] = 0;
+    daemon.worker_ipc_slots[0] = 0;
+    daemon.ipc_slot_workers[1] = 1;
+    daemon.worker_ipc_slots[1] = 1;
+
+    const conn = try daemon.pool.getOrCreate("us.example", "them.example");
+    try conn.queueStanza(alloc, 0, "a@us.example", "b@them.example", "<message><body>zero</body></message>");
+    try conn.queueStanza(alloc, 1, "c@us.example", "d@them.example", "<message><body>one</body></message>");
+    daemon.outbound[0] = conn;
+
+    var scratch: [8]posix.Kevent = undefined;
+    var cl = ChangeList.init(&scratch);
+    daemon.closeOutbound(&cl, 0);
+
+    try std.testing.expect(daemon.pool.connections.get("them.example") == null);
+    try std.testing.expect(daemon.outbound[0] == null);
+    const frame0 = (try protocol.parseFrame(daemon.ipc.clients[0].unsentBytes())) orelse return error.NoDeliveryFailedNotice;
+    const notice0 = try protocol.decode(frame0.payload);
+    try std.testing.expectEqualStrings("remote-server-timeout", notice0.s2s_delivery_failed.error_type);
+    try std.testing.expectEqualStrings("a@us.example", notice0.s2s_delivery_failed.from_jid);
+    const frame1 = (try protocol.parseFrame(daemon.ipc.clients[1].unsentBytes())) orelse return error.NoDeliveryFailedNotice;
+    const notice1 = try protocol.decode(frame1.payload);
+    try std.testing.expectEqualStrings("remote-server-timeout", notice1.s2s_delivery_failed.error_type);
+    try std.testing.expectEqualStrings("c@us.example", notice1.s2s_delivery_failed.from_jid);
+}
+
+test "S2sDaemon: a failed conn is answered before a replacement is created" {
+    const alloc = std.testing.allocator;
+    var daemon = try S2sDaemon.init(alloc, "us.example");
+    defer daemon.deinit();
+    makeBufferOnlyClient(&daemon, alloc);
+
+    const conn = try daemon.pool.getOrCreate("us.example", "them.example");
+    try conn.queueStanza(alloc, 0, "a@us.example", "b@them.example", "<message/>");
+    conn.fail("write-failed");
+
+    var scratch: [8]posix.Kevent = undefined;
+    var cl = ChangeList.init(&scratch);
+    const replacement = try daemon.getOrCreateOutbound(&cl, "them.example");
+    try std.testing.expect(replacement != conn);
+    try std.testing.expect(daemon.pool.connections.get("them.example") == replacement);
+
+    const frame = (try protocol.parseFrame(daemon.ipc.clients[0].unsentBytes())) orelse return error.NoDeliveryFailedNotice;
+    const notice = try protocol.decode(frame.payload);
+    try std.testing.expectEqualStrings("write-failed", notice.s2s_delivery_failed.error_type);
+    try std.testing.expectEqualStrings("a@us.example", notice.s2s_delivery_failed.from_jid);
+}
+
 test "S2sDaemon: an exhausted outbound slot table answers the pending verify with a dialback error" {
     const alloc = std.testing.allocator;
     var daemon = try S2sDaemon.init(alloc, "us.example");
