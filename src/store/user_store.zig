@@ -137,18 +137,27 @@ pub fn UserStore(comptime Backend: type) type {
             log.info("added user: {s}", .{username});
         }
 
-        /// Remove a user. Returns error.UserNotFound if not present.
+        /// Remove a user. Returns error.UserNotFound if not present. The
+        /// existence check and delete commit in one write transaction so
+        /// removal is serialized with password replacement on every backend.
         pub fn removeUser(self: *Self, allocator: std.mem.Allocator, username: []const u8) !void {
-            const existing = try self.backend.get(allocator, NAMESPACE, username);
+            if (builtin.is_test) {
+                if (remove_user_delete_window_hook) |hook| hook();
+            }
+
+            var batch = try self.backend.writeBatch();
+            var ended = false;
+            defer if (!ended) batch.abort();
+
+            const existing = try batch.get(allocator, NAMESPACE, username);
             if (existing) |v| {
                 allocator.free(v);
             } else {
                 return error.UserNotFound;
             }
-            if (builtin.is_test) {
-                if (remove_user_delete_window_hook) |hook| hook();
-            }
-            try self.backend.delete(NAMESPACE, username);
+            try batch.delete(NAMESPACE, username);
+            try batch.commit();
+            ended = true;
             log.info("removed user: {s}", .{username});
         }
 

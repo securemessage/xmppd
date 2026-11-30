@@ -12,6 +12,7 @@
 //! Namespace: `invites`, Key: invite code string (e.g., `INV-a1b2c3d4e5f6`)
 
 const std = @import("std");
+const builtin = @import("builtin");
 const backend_mod = @import("backend");
 
 const log = std.log.scoped(.invite_store);
@@ -25,6 +26,9 @@ pub const InviteRecord = struct {
     expires_epoch: u32,
     created_epoch: u32,
 };
+
+/// Test-only interleaving hook for the decide-and-consume window.
+var validate_consume_window_hook: ?*const fn () void = null;
 
 pub fn InviteStore(comptime Backend: type) type {
     comptime backend_mod.assertBackend(Backend);
@@ -79,6 +83,10 @@ pub fn InviteStore(comptime Backend: type) type {
             if (record.current_uses >= record.max_uses) {
                 log.info("invite exhausted: {s} ({d}/{d})", .{ code, record.current_uses, record.max_uses });
                 return false;
+            }
+
+            if (builtin.is_test) {
+                if (validate_consume_window_hook) |hook| hook();
             }
 
             // Consume one use
@@ -254,11 +262,25 @@ test "generateCode: produces 16-char code" {
 test "InviteStore: concurrent lanes consume a one-use invite exactly once" {
     const MemoryBackend = backend_mod.MemoryBackend;
     const Store = InviteStore(MemoryBackend);
+    const Race = struct {
+        var entries: std.atomic.Value(u32) = .init(0);
+
+        fn hook() void {
+            if (entries.fetchAdd(1, .acq_rel) != 0) return;
+            const deadline = std.time.milliTimestamp() + 50;
+            while (entries.load(.acquire) < 2 and std.time.milliTimestamp() < deadline) {
+                std.Thread.yield() catch {};
+            }
+        }
+    };
 
     var db = try MemoryBackend.open("", .{});
     defer db.close();
     var store = Store.init(&db);
     try store.create("INV-race", 1, 0);
+
+    validate_consume_window_hook = Race.hook;
+    defer validate_consume_window_hook = null;
 
     const N = 8;
     var arrived: std.atomic.Value(u32) = .init(0);
