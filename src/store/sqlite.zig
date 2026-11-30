@@ -440,7 +440,7 @@ pub const SqliteBackend = struct {
     }
 
     fn sqliteTableCount(db: *c.sqlite3) !u32 {
-        const sql = "SELECT count(*) FROM sqlite_master WHERE type = 'table' AND name NOT LIKE 'sqlite_%'";
+        const sql = "SELECT count(*) FROM sqlite_master WHERE type = 'table' AND substr(name, 1, 7) <> 'sqlite_'";
         var stmt: ?*c.sqlite3_stmt = null;
         var rc = c.sqlite3_prepare_v2(db, sql, sql.len, &stmt, null);
         if (rc != c.SQLITE_OK or stmt == null) return error.SqlitePrepareFailed;
@@ -940,6 +940,24 @@ test "SqliteBackend: a failed COMMIT rolls back lazy schema" {
     const v = try db.get(std.testing.allocator, "scratch", "k2");
     defer if (v) |x| std.testing.allocator.free(x);
     try std.testing.expectEqualStrings("v2", v.?);
+}
+
+test "SqliteBackend: lazy namespace cap is enforced without a shared cache" {
+    const path = "/tmp/xmppd-test-sqlite-tablecap.db";
+    cleanDb(path);
+    defer cleanDb(path);
+    var db = try openTestBackend(path);
+    defer db.close();
+
+    const extra_capacity: usize = MAX_TABLES - backend.canonical_namespaces.len;
+    var ns_bufs: [MAX_TABLES + 1][64]u8 = undefined;
+    for (0..extra_capacity) |i| {
+        const ns = std.fmt.bufPrint(&ns_bufs[i], "lazy_cap_{d}", .{i}) catch unreachable;
+        try db.put(ns, "k", "v");
+    }
+
+    const over_cap = std.fmt.bufPrint(&ns_bufs[extra_capacity], "lazy_cap_{d}", .{extra_capacity}) catch unreachable;
+    try std.testing.expectError(error.TooManyTables, db.put(over_cap, "k", "v"));
 }
 
 test "SqliteBackend: a failed COMMIT that leaves the txn open is rolled back" {
