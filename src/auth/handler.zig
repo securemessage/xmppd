@@ -221,6 +221,8 @@ pub fn AuthHandler(comptime Store: type) type {
         /// T121: optional crypto offload pool. With a pool attached, local-store
         /// PLAIN derives run on pool threads and the reply is deferred; without
         /// one the derive runs inline in the loop (OIDC daemon, tests).
+        /// Account mutations are different: their store writes never run on a
+        /// lane, so admission is rejected when no pool is attached.
         crypto_pool: ?*crypto_pool_mod.CryptoPool = null,
         /// Deferred PLAIN auths awaiting pool completion, keyed by job id.
         pending_plain: std.AutoHashMapUnmanaged(u64, plain_mech.PendingPlain) = .{},

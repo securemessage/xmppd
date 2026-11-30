@@ -29,6 +29,22 @@ pub fn handleSync(handler: anytype, msg: protocol.Message) ?protocol.Message {
     };
 }
 
+/// Drive one account mutation through the crypto pool and return its reply.
+/// Account result messages own no heap memory, unlike authentication replies.
+pub fn handleAccountPooledSync(handler: anytype, pool: *TestCryptoPool, msg: protocol.Message) !?protocol.Message {
+    return switch (handler.handleMessage(msg, 0, 1)) {
+        .reply => |m| m,
+        .none => null,
+        .deferred => blk: {
+            try waitForPoolWake(pool);
+            const completion = pool.popCompletion() orelse return error.NoCompletion;
+            var reply = handler.takeCryptoReply(completion) orelse return error.NoPendingReply;
+            defer reply.deinit(handler.allocator);
+            break :blk reply.msg;
+        },
+    };
+}
+
 /// Wait for one pool completion wake, then drain the byte and re-arm the
 /// coalescing flag. Tests that only read the pipe would leave wake_pending
 /// stuck true and would never observe a second completion.

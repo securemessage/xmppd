@@ -6,12 +6,12 @@
 //!
 //! ## Discipline
 //!
-//! Workers do crypto ONLY: no sockets, no store access, no loop-thread
-//! memory. Jobs and completions live in preallocated bounded rings, so no
-//! heap allocation happens per job. Password bytes sit in a fixed inline
-//! buffer per job slot and are wiped with `secureZero` on every exit path:
-//! after a worker pops the slot, after the derived copy is consumed, and
-//! for jobs still queued when the pool stops. put() refuses when MAX_JOBS
+//! Workers do blocking crypto and account-store mutations: no sockets and
+//! no loop-thread memory. Jobs and completions live in preallocated bounded
+//! rings, so no heap allocation happens per job. Password bytes sit in fixed
+//! inline buffers and are secureZero'd on every exit path: after a worker
+//! pops the slot, after the derived copy is consumed, and for jobs still
+//! queued when the pool stops. put() refuses when MAX_JOBS
 //! jobs are outstanding (accepted but their completion not yet popped),
 //! which is what keeps both rings within capacity. The workers wait on a
 //! condition variable over the job ring; completions are drained by the

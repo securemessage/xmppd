@@ -859,6 +859,10 @@ test "SCRAM v2: credential cache is invalidated on password change" {
     try store.addUser(allocator, "alice", "old-pass");
     var handler = try TestHandler.init(allocator, &store, testkit.test_handler_opts);
     defer handler.deinit();
+    var pool = testkit.TestCryptoPool{ .allocator = allocator };
+    try pool.start(1);
+    defer pool.stop();
+    handler.enableCryptoPool(&pool);
 
     var c1 = sasl.ScramClient.init(allocator, "alice", "old-pass");
     defer c1.deinit();
@@ -869,11 +873,12 @@ test "SCRAM v2: credential cache is invalidated on password change" {
 
     // Password rotation over the account IPC invalidates the daemon's
     // credential cache; the next verify must not see the stale entry.
-    _ = handleSync(&handler, .{ .password_change_request = .{
+    const changed = try testkit.handleAccountPooledSync(&handler, &pool, .{ .password_change_request = .{
         .conn_id = 31,
         .username = "alice",
         .new_password = "new-pass",
-    } });
+    } }) orelse return error.NoResponse;
+    try std.testing.expect(changed.password_change_result.success);
 
     var c2 = sasl.ScramClient.init(allocator, "alice", "old-pass");
     defer c2.deinit();
@@ -1329,6 +1334,10 @@ test "SCRAM v2: params stale after a password change answer scram_stale; next at
     try store.addUser(allocator, "alice", "pw1");
     var handler = try TestHandler.init(allocator, &store, testkit.test_handler_opts);
     defer handler.deinit();
+    var pool = testkit.TestCryptoPool{ .allocator = allocator };
+    try pool.start(1);
+    defer pool.stop();
+    handler.enableCryptoPool(&pool);
 
     // The pair the core cached before the password change.
     const params = handleSync(&handler, .{ .scram_params_request = .{
@@ -1343,7 +1352,7 @@ test "SCRAM v2: params stale after a password change answer scram_stale; next at
 
     // Through the message path so the daemon's credential cache is
     // invalidated exactly as a core-issued password change does it.
-    const changed = handleSync(&handler, .{ .password_change_request = .{
+    const changed = try testkit.handleAccountPooledSync(&handler, &pool, .{ .password_change_request = .{
         .conn_id = 9,
         .username = "alice",
         .new_password = "pw2",

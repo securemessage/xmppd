@@ -70,10 +70,10 @@ fn immediateResult(op: crypto_pool_mod.AccountOp, conn_id: u32, reason: []const 
     return .{ .reply = msg };
 }
 
-/// Execute the mutation and cache invalidation. This runs on a worker when
-/// a pool job is available and on the lane only for the explicit no-pool
-/// compatibility path (OIDC/tests). Logging is outside the credential-cache
-/// mutex in both cases.
+/// Execute the mutation and cache invalidation on a worker. Account writes
+/// never run on a lane: admission without a worker pool is rejected before
+/// invite validation or any store mutation. Logging is outside the
+/// credential-cache mutex.
 fn executeAccountOperation(comptime Store: type, self: *handler_mod.AuthHandler(Store), op: crypto_pool_mod.AccountOp, username: []const u8, password: []const u8, invite_code: []const u8, consume_invite: bool) crypto_pool_mod.AccountResult {
     switch (op) {
         .register_user => {
@@ -170,16 +170,15 @@ fn enqueueAccountJob(comptime Store: type, self: *handler_mod.AuthHandler(Store)
     };
 }
 
-fn deferredOrInline(comptime Store: type, self: *handler_mod.AuthHandler(Store), op: crypto_pool_mod.AccountOp, username: []const u8, password: []const u8, invite_code: []const u8, consume_invite: bool, conn_id: u32, slot: u32, slot_gen: u32) handler_mod.HandleResult {
-    if (self.crypto_pool != null) {
-        enqueueAccountJob(Store, self, op, username, password, invite_code, consume_invite, conn_id, slot, slot_gen) catch |err| {
-            const reason: []const u8 = if (err == error.QueueFull) "resource-constraint" else "internal-server-error";
-            return immediateResult(op, conn_id, reason);
-        };
-        return .deferred;
+fn deferAccountOperation(comptime Store: type, self: *handler_mod.AuthHandler(Store), op: crypto_pool_mod.AccountOp, username: []const u8, password: []const u8, invite_code: []const u8, consume_invite: bool, conn_id: u32, slot: u32, slot_gen: u32) handler_mod.HandleResult {
+    if (self.crypto_pool == null) {
+        return immediateResult(op, conn_id, "resource-constraint");
     }
-    const result = executeAccountOperation(Store, self, op, username, password, invite_code, consume_invite);
-    return .{ .reply = resultMessage(op, conn_id, result) };
+    enqueueAccountJob(Store, self, op, username, password, invite_code, consume_invite, conn_id, slot, slot_gen) catch |err| {
+        const reason: []const u8 = if (err == error.QueueFull) "resource-constraint" else "internal-server-error";
+        return immediateResult(op, conn_id, reason);
+    };
+    return .deferred;
 }
 
 /// Render a finished account job on the owning lane. Unknown ids are stale
@@ -227,7 +226,7 @@ pub fn handlePasswordChange(comptime Store: type, self: *handler_mod.AuthHandler
         return immediateResult(.password_change, req.conn_id, "not-acceptable");
     };
 
-    return deferredOrInline(Store, self, .password_change, account_username, req.new_password, "", false, req.conn_id, slot, slot_gen);
+    return deferAccountOperation(Store, self, .password_change, account_username, req.new_password, "", false, req.conn_id, slot, slot_gen);
 }
 
 pub fn handleAccountDelete(comptime Store: type, self: *handler_mod.AuthHandler(Store), req: protocol.AccountDeleteRequest, slot: u32, slot_gen: u32) handler_mod.HandleResult {
@@ -250,7 +249,7 @@ pub fn handleAccountDelete(comptime Store: type, self: *handler_mod.AuthHandler(
 
     // Lock rows are intentionally left to xmppctl unlock/expiry; the worker
     // removes only the credential row and invalidates the auth cache.
-    return deferredOrInline(Store, self, .account_delete, account_username, "", "", false, req.conn_id, slot, slot_gen);
+    return deferAccountOperation(Store, self, .account_delete, account_username, "", "", false, req.conn_id, slot, slot_gen);
 }
 
 pub fn handleRegisterRequest(comptime Store: type, self: *handler_mod.AuthHandler(Store), req: protocol.RegisterRequest, slot: u32, slot_gen: u32) handler_mod.HandleResult {
@@ -316,7 +315,7 @@ pub fn handleRegisterRequest(comptime Store: type, self: *handler_mod.AuthHandle
         consume_invite = true;
     }
 
-    return deferredOrInline(Store, self, .register_user, canon_username, req.password, invite_code, consume_invite, req.conn_id, slot, slot_gen);
+    return deferAccountOperation(Store, self, .register_user, canon_username, req.password, invite_code, consume_invite, req.conn_id, slot, slot_gen);
 }
 
 // ============================================================================
@@ -424,8 +423,12 @@ test "AuthHandler: registration counts the IP before adding a user" {
     handler.setRateLimiter(&limiter);
     handler.reg_config = .{ .enabled = true, .require_invite = false };
     defer handler.deinit();
+    var pool = testkit.TestCryptoPool{ .allocator = allocator };
+    try pool.start(1);
+    defer pool.stop();
+    handler.enableCryptoPool(&pool);
 
-    const first = handleSync(&handler, .{ .register_request = .{
+    const first = try testkit.handleAccountPooledSync(&handler, &pool, .{ .register_request = .{
         .conn_id = 180,
         .username = "new1",
         .password = "pw",
@@ -465,11 +468,15 @@ test "AuthHandler: registration stores the PRECIS canonical name" {
     handler.setRateLimiter(&limiter);
     handler.reg_config = .{ .enabled = true, .require_invite = false };
     defer handler.deinit();
+    var pool = testkit.TestCryptoPool{ .allocator = allocator };
+    try pool.start(1);
+    defer pool.stop();
+    handler.enableCryptoPool(&pool);
 
     // "ΟΔΟΣ" prepares to "οδοσ": U+03A3 folds to U+03C3 unconditionally (no
     // final-sigma rule), so the account is stored under the canonical name
     // and the typed name is not a key of its own.
-    const reply = handleSync(&handler, .{ .register_request = .{
+    const reply = try testkit.handleAccountPooledSync(&handler, &pool, .{ .register_request = .{
         .conn_id = 300,
         .username = "\u{039F}\u{0394}\u{039F}\u{03A3}",
         .password = "pw",
@@ -501,9 +508,13 @@ test "AuthHandler: registration conflict is on the canonical name" {
     handler.setRateLimiter(&limiter);
     handler.reg_config = .{ .enabled = true, .require_invite = false };
     defer handler.deinit();
+    var pool = testkit.TestCryptoPool{ .allocator = allocator };
+    try pool.start(1);
+    defer pool.stop();
+    handler.enableCryptoPool(&pool);
 
     // Case variants of one name collide on the canonical form.
-    const first = handleSync(&handler, .{ .register_request = .{
+    const first = try testkit.handleAccountPooledSync(&handler, &pool, .{ .register_request = .{
         .conn_id = 310,
         .username = "Alice",
         .password = "pw",
@@ -513,7 +524,7 @@ test "AuthHandler: registration conflict is on the canonical name" {
     if (first != .register_result or !first.register_result.success) return error.ExpectedRegisterSuccess;
 
     for ([_][]const u8{ "alice", "ALICE" }) |variant| {
-        const dup = handleSync(&handler, .{ .register_request = .{
+        const dup = try testkit.handleAccountPooledSync(&handler, &pool, .{ .register_request = .{
             .conn_id = 311,
             .username = variant,
             .password = "pw",
@@ -526,7 +537,7 @@ test "AuthHandler: registration conflict is on the canonical name" {
     }
 
     // The Kelvin sign folds to 'k': U+212A and "k" are one account name.
-    const kelvin = handleSync(&handler, .{ .register_request = .{
+    const kelvin = try testkit.handleAccountPooledSync(&handler, &pool, .{ .register_request = .{
         .conn_id = 312,
         .username = "\u{212A}",
         .password = "pw",
@@ -536,7 +547,7 @@ test "AuthHandler: registration conflict is on the canonical name" {
     if (kelvin != .register_result or !kelvin.register_result.success) return error.ExpectedRegisterSuccess;
     try std.testing.expect((try store.lookup(allocator, "k")) != null);
 
-    const kdup = handleSync(&handler, .{ .register_request = .{
+    const kdup = try testkit.handleAccountPooledSync(&handler, &pool, .{ .register_request = .{
         .conn_id = 313,
         .username = "k",
         .password = "pw",
@@ -570,8 +581,12 @@ test "AuthHandler: registration of an OIDC-bound localpart is refused" {
     handler.setRateLimiter(&limiter);
     handler.reg_config = .{ .enabled = true, .require_invite = false };
     defer handler.deinit();
+    var pool = testkit.TestCryptoPool{ .allocator = allocator };
+    try pool.start(1);
+    defer pool.stop();
+    handler.enableCryptoPool(&pool);
 
-    const reply = handleSync(&handler, .{ .register_request = .{
+    const reply = try testkit.handleAccountPooledSync(&handler, &pool, .{ .register_request = .{
         .conn_id = 320,
         .username = "bound-lp",
         .password = "pw",
@@ -594,8 +609,12 @@ test "AuthHandler: password change resolves the RFC 7622 account name" {
     try store.addUser(allocator, "naplestb", "oldpw");
     var handler = try TestHandler.init(allocator, &store, .{});
     defer handler.deinit();
+    var pool = testkit.TestCryptoPool{ .allocator = allocator };
+    try pool.start(1);
+    defer pool.stop();
+    handler.enableCryptoPool(&pool);
 
-    const changed = handleSync(&handler, .{ .password_change_request = .{
+    const changed = try testkit.handleAccountPooledSync(&handler, &pool, .{ .password_change_request = .{
         .conn_id = 330,
         .username = "NaplesTB",
         .new_password = "newpw",
@@ -603,8 +622,13 @@ test "AuthHandler: password change resolves the RFC 7622 account name" {
     try std.testing.expect(changed.password_change_result.success);
 
     var buf: [64]u8 = undefined;
-    const login = handleSync(&handler, plainRequest(331, "10.0.0.31", plainPayload(&buf, "NAPLESTB", "newpw"))) orelse return error.NoResponse;
-    try std.testing.expectEqualStrings("naplestb", login.auth_success.username);
+    try std.testing.expect(handleSync(&handler, plainRequest(331, "10.0.0.31", plainPayload(&buf, "NAPLESTB", "newpw"))) == null);
+    try testkit.waitForPoolWake(&pool);
+    const completion = pool.popCompletion() orelse return error.NoCompletion;
+    var login_reply = handler.takeCryptoReply(completion) orelse return error.NoReply;
+    defer login_reply.deinit(allocator);
+    try std.testing.expect(login_reply.msg == .auth_success);
+    try std.testing.expectEqualStrings("naplestb", login_reply.msg.auth_success.username);
 
     const invalid = handleSync(&handler, .{ .password_change_request = .{
         .conn_id = 332,
@@ -625,8 +649,12 @@ test "AuthHandler: account delete resolves the RFC 7622 account name" {
     try store.addUser(allocator, "bad name", "pw");
     var handler = try TestHandler.init(allocator, &store, .{});
     defer handler.deinit();
+    var pool = testkit.TestCryptoPool{ .allocator = allocator };
+    try pool.start(1);
+    defer pool.stop();
+    handler.enableCryptoPool(&pool);
 
-    const deleted = handleSync(&handler, .{ .account_delete_request = .{
+    const deleted = try testkit.handleAccountPooledSync(&handler, &pool, .{ .account_delete_request = .{
         .conn_id = 340,
         .username = "NaplesTB",
     } }) orelse return error.NoResponse;
@@ -652,6 +680,10 @@ test "AuthHandler: account delete drops the daemon credential cache entry" {
     try store.addUser(allocator, "alice", "pw");
     var handler = try TestHandler.init(allocator, &store, .{});
     defer handler.deinit();
+    var pool = testkit.TestCryptoPool{ .allocator = allocator };
+    try pool.start(1);
+    defer pool.stop();
+    handler.enableCryptoPool(&pool);
 
     // Populate the daemon cred cache with alice's real params.
     const real = handleSync(&handler, .{ .scram_params_request = .{
@@ -663,7 +695,7 @@ test "AuthHandler: account delete drops the daemon credential cache entry" {
     var real_salt: [32]u8 = undefined;
     @memcpy(&real_salt, real.scram_params.salt);
 
-    const deleted = handleSync(&handler, .{ .account_delete_request = .{
+    const deleted = try testkit.handleAccountPooledSync(&handler, &pool, .{ .account_delete_request = .{
         .conn_id = 351,
         .username = "alice",
     } }) orelse return error.NoResponse;
@@ -849,6 +881,61 @@ test "AuthHandler: a rejected account admission leaves the invite untouched" {
     try std.testing.expect((try store.lookup(allocator, "carol")) == null);
 }
 
+test "AuthHandler: missing crypto pool rejects mutations without consuming the invite" {
+    const allocator = std.testing.allocator;
+
+    var db = try MemoryBackend.open("", .{});
+    defer db.close();
+    var store = TestUserStore.init(&db);
+    try store.addUser(allocator, "alice", "oldpw");
+    var invites = TestInviteStore.init(&db);
+    try invites.create("INV-nopool", 1, 0);
+
+    var handler = try TestHandler.init(allocator, &store, .{});
+    defer handler.deinit();
+    handler.reg_config = .{ .enabled = true, .require_invite = true };
+    var invite_ctx = TestInviteCtx{ .store = &invites, .allocator = allocator };
+    handler.invite_validator = testInviteValidator(&invite_ctx);
+
+    const register_reply = handleSync(&handler, .{ .register_request = .{
+        .conn_id = 730,
+        .username = "dave",
+        .password = "pw",
+        .invite_code = "INV-nopool",
+        .client_ip = "10.0.0.43",
+    } }) orelse return error.NoResponse;
+    try std.testing.expect(register_reply == .register_result);
+    try std.testing.expect(!register_reply.register_result.success);
+    try std.testing.expectEqualStrings("resource-constraint", register_reply.register_result.reason);
+
+    const password_reply = handleSync(&handler, .{ .password_change_request = .{
+        .conn_id = 731,
+        .username = "alice",
+        .new_password = "newpw",
+    } }) orelse return error.NoResponse;
+    try std.testing.expect(password_reply == .password_change_result);
+    try std.testing.expect(!password_reply.password_change_result.success);
+    try std.testing.expectEqualStrings("resource-constraint", password_reply.password_change_result.reason);
+
+    const delete_reply = handleSync(&handler, .{ .account_delete_request = .{
+        .conn_id = 732,
+        .username = "alice",
+    } }) orelse return error.NoResponse;
+    try std.testing.expect(delete_reply == .account_delete_result);
+    try std.testing.expect(!delete_reply.account_delete_result.success);
+    try std.testing.expectEqualStrings("resource-constraint", delete_reply.account_delete_result.reason);
+
+    try std.testing.expectEqual(@as(u32, 0), invite_ctx.calls);
+    const record = (try invites.get(allocator, "INV-nopool")).?;
+    try std.testing.expectEqual(@as(u16, 0), record.current_uses);
+    try std.testing.expect((try store.lookup(allocator, "dave")) == null);
+    try std.testing.expect((try store.lookup(allocator, "alice")) != null);
+
+    var buf: [64]u8 = undefined;
+    const login = handleSync(&handler, plainRequest(733, "10.0.0.43", plainPayload(&buf, "alice", "oldpw"))) orelse return error.NoResponse;
+    try std.testing.expect(login == .auth_success);
+}
+
 test "AuthHandler: registration rejects PRECIS-invalid names with not-acceptable" {
     const allocator = std.testing.allocator;
 
@@ -868,6 +955,10 @@ test "AuthHandler: registration rejects PRECIS-invalid names with not-acceptable
     handler.setRateLimiter(&limiter);
     handler.reg_config = .{ .enabled = true, .require_invite = false };
     defer handler.deinit();
+    var pool = testkit.TestCryptoPool{ .allocator = allocator };
+    try pool.start(1);
+    defer pool.stop();
+    handler.enableCryptoPool(&pool);
 
     // Spaces and symbols fail the IdentifierClass; "@" is PVALID there but
     // excluded from XMPP localparts by RFC 7622 Section 3.3.1.
@@ -887,7 +978,7 @@ test "AuthHandler: registration rejects PRECIS-invalid names with not-acceptable
 
     // Printable ASCII punctuation is PVALID (RFC 8264 section 8.2 ASCII7):
     // "a!" is a valid account name and registers.
-    const ok = handleSync(&handler, .{ .register_request = .{
+    const ok = try testkit.handleAccountPooledSync(&handler, &pool, .{ .register_request = .{
         .conn_id = 321,
         .username = "a!",
         .password = "pw",

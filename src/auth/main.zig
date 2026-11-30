@@ -291,6 +291,8 @@ pub fn main() !void {
     if (pool_started) {
         handler.enableCryptoPool(&crypto_pool);
         log.info("crypto pool: {d} worker threads", .{crypto_pool.thread_count});
+    } else {
+        log.warn("crypto pool unavailable: password derives run inline; account mutations will be rejected", .{});
     }
     defer if (pool_started) crypto_pool.stop();
 

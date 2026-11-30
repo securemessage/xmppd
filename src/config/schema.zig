@@ -201,7 +201,7 @@ pub const file_spec = [_]conf.FieldSpec{
     .{ .section = "auth", .field = "rate_limit", .help = "enable rate limiting", .used_by = "auth, oidc",
         .doc = "Rate limiting master switch; `false` disables it entirely (testing/benchmarks only)" },
     .{ .section = "auth", .field = "crypto_threads", .help = "password hash threads", .used_by = "auth",
-        .doc = "Password hash threads (`0` disables the pool and derives inline)" },
+        .doc = "Password hash threads (`0` derives inline and rejects account mutations)" },
     .{ .section = "auth", .field = "lane_threads", .help = "auth IPC lane threads", .used_by = "auth",
         .doc = "Auth IPC/event lane threads; `0` follows `core.workers`" },
     .{ .section = "auth", .field = "registration", .help = "enable registration", .used_by = "auth",
