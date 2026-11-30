@@ -425,7 +425,7 @@ pub const SqliteBackend = struct {
     }
 
     fn sqliteTableExists(db: *c.sqlite3, name: []const u8) !bool {
-        const sql = "SELECT 1 FROM sqlite_master WHERE type = 'table' AND name = ?";
+        const sql = "SELECT 1 FROM sqlite_master WHERE type = 'table' AND name COLLATE NOCASE = ?";
         var stmt: ?*c.sqlite3_stmt = null;
         var rc = c.sqlite3_prepare_v2(db, sql, sql.len, &stmt, null);
         if (rc != c.SQLITE_OK or stmt == null) return error.SqlitePrepareFailed;
@@ -940,6 +940,78 @@ test "SqliteBackend: a failed COMMIT rolls back lazy schema" {
     const v = try db.get(std.testing.allocator, "scratch", "k2");
     defer if (v) |x| std.testing.allocator.free(x);
     try std.testing.expectEqualStrings("v2", v.?);
+}
+
+test "SqliteBackend: case-variant lazy namespace reads see committed rows" {
+    const path = "/tmp/xmppd-test-sqlite-lazycase.db";
+    cleanDb(path);
+    defer cleanDb(path);
+    var db = try openTestBackend(path);
+    defer db.close();
+
+    var mixed_buf: [64]u8 = undefined;
+    var variant_buf: [64]u8 = undefined;
+    const mixed = lazyTestNs("LazyCaseNs", &mixed_buf);
+    const variant = lazyTestNs("lazycasens", &variant_buf);
+
+    try db.put(mixed, "key1", "value1");
+    // SQLite resolves the quoted INSERT target to the existing mixed-case
+    // table. The schema visibility probe must use that same comparison so
+    // the row is readable rather than hidden behind an exact-case catalog miss.
+    try db.put(variant, "key2", "value2");
+
+    const first = try db.get(std.testing.allocator, variant, "key1");
+    defer if (first) |v| std.testing.allocator.free(v);
+    try std.testing.expectEqualStrings("value1", first.?);
+    const second = try db.get(std.testing.allocator, variant, "key2");
+    defer if (second) |v| std.testing.allocator.free(v);
+    try std.testing.expectEqualStrings("value2", second.?);
+
+    var iter = try db.iterator(variant, "");
+    defer iter.deinit();
+    var rows: usize = 0;
+    while (iter.next()) |entry| {
+        if (std.mem.eql(u8, entry.key, "key1")) {
+            try std.testing.expectEqualStrings("value1", entry.value);
+            rows += 1;
+        } else if (std.mem.eql(u8, entry.key, "key2")) {
+            try std.testing.expectEqualStrings("value2", entry.value);
+            rows += 1;
+        }
+    }
+    try std.testing.expectEqual(@as(usize, 2), rows);
+}
+
+test "SqliteBackend: cap does not block a case-variant existing lazy namespace" {
+    const path = "/tmp/xmppd-test-sqlite-lazycasecap.db";
+    cleanDb(path);
+    defer cleanDb(path);
+    var db = try openTestBackend(path);
+    defer db.close();
+
+    const extra_capacity: usize = MAX_TABLES - backend.canonical_namespaces.len;
+    var mixed_buf: [64]u8 = undefined;
+    var variant_buf: [64]u8 = undefined;
+    const mixed = lazyTestNs("LazyCapCase", &mixed_buf);
+    const variant = lazyTestNs("lazycapcase", &variant_buf);
+    try db.put(mixed, "key1", "value1");
+
+    var ns_bufs: [MAX_TABLES + 1][64]u8 = undefined;
+    for (1..extra_capacity) |i| {
+        const ns = std.fmt.bufPrint(&ns_bufs[i], "lazy_casecap_{d}", .{i}) catch unreachable;
+        try db.put(ns, "k", "v");
+    }
+
+    // The catalog is at MAX_TABLES here, but the case-variant namespace is
+    // the same SQLite object. Recognizing it must come before the new-table
+    // cap, so the write reaches the existing table instead of failing.
+    try db.put(variant, "key2", "value2");
+    const second = try db.get(std.testing.allocator, variant, "key2");
+    defer if (second) |v| std.testing.allocator.free(v);
+    try std.testing.expectEqualStrings("value2", second.?);
+
+    const over_cap = std.fmt.bufPrint(&ns_bufs[extra_capacity], "lazy_casecap_{d}", .{extra_capacity}) catch unreachable;
+    try std.testing.expectError(error.TooManyTables, db.put(over_cap, "k", "v"));
 }
 
 test "SqliteBackend: lazy namespace cap is enforced without a shared cache" {
