@@ -83,6 +83,8 @@ const HANDSHAKE_PIPE_UDATA: usize = DNS_UDATA - 1;
 const MAX_INBOUND_SESSIONS = 256;
 /// Maximum outbound S2S connections.
 const MAX_OUTBOUND_CONNS = 128;
+/// Matches the master's core worker cap (src/master/main.zig).
+const MAX_CORE_WORKERS = 64;
 /// Deadline for one connect attempt to a resolved target (X2b).
 const CONNECT_DEADLINE_MS: u32 = 10_000;
 
@@ -97,6 +99,12 @@ pub var inbound_dane_lookup_failures = std.atomic.Value(u64).init(0);
 /// (X1 bound, ADR-13). Process-wide like the counter above; the M1
 /// metrics task exports it later.
 pub var outbound_queue_overflows = std.atomic.Value(u64).init(0);
+
+/// Delivery-failure notices that could not reach the originating worker:
+/// its lane was already gone, or queueing/arming the notice failed. The
+/// stanza itself is still failed exactly once; this counter measures only
+/// the loss of the notification.
+pub var delivery_failure_notice_losses = std.atomic.Value(u64).init(0);
 
 /// Base ident for EVFILT_TIMER connect deadlines, same pattern as the
 /// udata bases: the low range is the lifecycle range (retry backoff
@@ -156,6 +164,11 @@ pub const S2sDaemon = struct {
 
     /// Round-robin index for IPC inbound stanza delivery.
     next_ipc_rr: usize = 0,
+
+    /// Current core worker identity for each IPC lane, and the inverse map
+    /// used only for delivery-failure notices. The s2s event loop owns both.
+    ipc_slot_workers: [ipc_server_mod.MAX_IPC_CLIENTS]?u16 = [_]?u16{null} ** ipc_server_mod.MAX_IPC_CLIENTS,
+    worker_ipc_slots: [MAX_CORE_WORKERS]?usize = [_]?usize{null} ** MAX_CORE_WORKERS,
 
     /// TLS context for outbound connections (client-side).
     tls_client_ctx: ?SslContext = null,
@@ -391,11 +404,44 @@ pub const S2sDaemon = struct {
         return slot;
     }
 
+    /// Record the worker identity carried by a lane's hello. A replacement
+    /// lane for the same worker displaces the older lane: delivery-failure
+    /// routing must never become ambiguous.
+    fn registerCoreWorker(self: *S2sDaemon, batch: *ChangeList, ipc_slot: usize, worker_id_u32: u32) void {
+        if (worker_id_u32 >= MAX_CORE_WORKERS) {
+            log.warn("core IPC slot={d} sent invalid worker id {d}", .{ ipc_slot, worker_id_u32 });
+            closeIpcClientLane(self, batch, ipc_slot);
+            return;
+        }
+        const worker_id: u16 = @intCast(worker_id_u32);
+        if (self.ipc_slot_workers[ipc_slot] == worker_id) return;
+        if (self.worker_ipc_slots[worker_id]) |old_slot| {
+            if (old_slot != ipc_slot) {
+                log.warn("core worker {d} moved IPC slot {d} -> {d}; closing old lane", .{ worker_id, old_slot, ipc_slot });
+                closeIpcClientLane(self, batch, old_slot);
+            }
+        }
+        if (self.ipc_slot_workers[ipc_slot]) |old_worker| {
+            if (self.worker_ipc_slots[old_worker] == ipc_slot) self.worker_ipc_slots[old_worker] = null;
+        }
+        self.ipc_slot_workers[ipc_slot] = worker_id;
+        self.worker_ipc_slots[worker_id] = ipc_slot;
+        log.info("core worker {d} identified on IPC slot={d}", .{ worker_id, ipc_slot });
+    }
+
     /// Process an IPC message from xmppd-core.
-    pub fn handleCoreMessage(self: *S2sDaemon, batch: *ChangeList, msg: protocol.Message) void {
+    pub fn handleCoreMessage(self: *S2sDaemon, batch: *ChangeList, ipc_slot: usize, msg: protocol.Message) void {
         switch (msg) {
+            .s2s_worker_hello => |hello| {
+                self.registerCoreWorker(batch, ipc_slot, hello.worker_id);
+            },
             .s2s_deliver => |d| {
-                self.handleDelivery(batch, d.from_jid, d.to_jid, d.stanza_xml);
+                const origin_worker = self.ipc_slot_workers[ipc_slot] orelse {
+                    log.warn("core IPC slot={d} sent delivery before worker hello", .{ipc_slot});
+                    closeIpcClientLane(self, batch, ipc_slot);
+                    return;
+                };
+                self.handleDelivery(batch, origin_worker, d.from_jid, d.to_jid, d.stanza_xml);
             },
             else => {
                 log.warn("unexpected IPC message from core", .{});
@@ -406,18 +452,20 @@ pub const S2sDaemon = struct {
     /// Handle a stanza delivery request from xmppd-core.
     /// If an established connection exists, deliver immediately.
     /// Otherwise, initiate a new outbound connection (DNS → TCP → TLS → auth).
-    fn handleDelivery(self: *S2sDaemon, batch: *ChangeList, from: []const u8, to: []const u8, stanza_xml: []const u8) void {
+    fn handleDelivery(self: *S2sDaemon, batch: *ChangeList, origin_worker: u16, from: []const u8, to: []const u8, stanza_xml: []const u8) void {
         // Extract the target domain from the 'to' JID
         const domain = extractDomain(to);
         if (domain.len == 0) {
             log.warn("delivery request with empty domain: to={s}", .{to});
-            self.sendDeliveryFailed(from, to, "invalid-jid");
+            self.sendDeliveryFailed(batch, origin_worker, from, to, "invalid-jid");
             return;
         }
 
-        // Get or create outbound connection
-        const conn = self.pool.getOrCreate(self.local_domain, domain) catch {
-            self.sendDeliveryFailed(from, to, "internal-error");
+        // Get or create outbound connection. A failed conn is never
+        // silently reaped: its queued stanzas are answered before the
+        // replacement attempt is created.
+        const conn = self.getOrCreateOutbound(batch, domain) catch {
+            self.sendDeliveryFailed(batch, origin_worker, from, to, "internal-error");
             return;
         };
 
@@ -425,18 +473,18 @@ pub const S2sDaemon = struct {
         // stream kept alive for other exchanges (XEP-0220 2.5): bounce at
         // once instead of queueing behind a verdict that will never come.
         if (conn.db_assertion_errored) {
-            self.sendDeliveryFailed(from, to, "remote-server-timeout");
+            self.sendDeliveryFailed(batch, origin_worker, from, to, "remote-server-timeout");
             return;
         }
 
         // Queue the stanza first (delivery happens when connection is established)
-        conn.queueStanza(self.allocator, from, to, stanza_xml) catch |err| {
+        conn.queueStanza(self.allocator, origin_worker, from, to, stanza_xml) catch |err| {
             switch (err) {
                 error.QueueFull => {
                     _ = outbound_queue_overflows.fetchAdd(1, .monotonic);
-                    self.sendDeliveryFailed(from, to, "resource-constraint");
+                    self.sendDeliveryFailed(batch, origin_worker, from, to, "resource-constraint");
                 },
-                else => self.sendDeliveryFailed(from, to, "internal-error"),
+                else => self.sendDeliveryFailed(batch, origin_worker, from, to, "internal-error"),
             }
             return;
         };
@@ -444,9 +492,9 @@ pub const S2sDaemon = struct {
 
         if (conn.isEstablished()) {
             // Connection ready — flush queued stanzas
-            self.flushOutboundStanzas(batch, conn);
+            _ = self.flushOutboundStanzas(batch, conn);
         } else if (conn.isFailed()) {
-            self.sendDeliveryFailed(from, to, conn.error_msg);
+            self.sendDeliveryFailed(batch, origin_worker, from, to, conn.error_msg);
         } else if (conn.state == .connecting and conn.fd < 0 and conn.dns_key == 0 and conn.retry_ident == 0) {
             // New connection — initiate DNS + TCP connect. A conn in
             // backoff (retry_ident armed) only queues: its deadline
@@ -608,7 +656,7 @@ pub const S2sDaemon = struct {
     /// connect error or the deadline advances to the next target, and an
     /// exhausted list fails the initiation as temporary.
     fn connectNextTarget(self: *S2sDaemon, batch: *ChangeList, conn: *OutboundConnection) void {
-        self.resetOutboundAttempt(conn);
+        self.resetOutboundAttempt(batch, conn);
         while (conn.next_idx < conn.targets.len) {
             const idx = conn.next_idx;
             const t = &conn.targets[idx];
@@ -750,12 +798,12 @@ pub const S2sDaemon = struct {
     /// and would strand the tail until the next stanza (T275). A stanza
     /// that can never fit the write buffer is failed to the sender instead
     /// of wedging the queue.
-    fn flushOutboundStanzas(self: *S2sDaemon, batch: *ChangeList, conn: *OutboundConnection) void {
+    fn flushOutboundStanzas(self: *S2sDaemon, batch: *ChangeList, conn: *OutboundConnection) FlushOutboundResult {
         // Stanzas never travel before TLS. A conn in .established without a
         // TLS layer is a downgrade: keep the queue where it is.
         if (conn.tls_conn == null) {
             log.warn("outbound {s}: refusing to flush stanzas without TLS", .{conn.remote_domain});
-            return;
+            return .alive;
         }
         const items = conn.pending_stanzas.items;
         var i: usize = 0;
@@ -765,15 +813,20 @@ pub const S2sDaemon = struct {
             const stanza = items[i];
             if (stanza.xml.len > conn.write_buf.len) {
                 log.warn("outbound stanza too large for {s} ({d} bytes); delivery-failed", .{ conn.remote_domain, stanza.xml.len });
-                self.sendDeliveryFailed(stanza.from_jid, stanza.to_jid, "stanza-too-large");
+                self.sendDeliveryFailed(batch, stanza.origin_worker, stanza.from_jid, stanza.to_jid, "stanza-too-large");
                 stanza.deinit(self.allocator);
                 continue;
             }
             if (!stalled) {
-                if (conn.queueWrite(stanza.xml)) {
+                if (conn.queueStanzaWrite(self.allocator, stanza.origin_worker, stanza.from_jid, stanza.to_jid, stanza.xml)) {
                     stanza.deinit(self.allocator);
                     continue;
-                } else |_| {
+                } else |err| {
+                    if (err == error.OutOfMemory) {
+                        self.sendDeliveryFailed(batch, stanza.origin_worker, stanza.from_jid, stanza.to_jid, "internal-error");
+                        stanza.deinit(self.allocator);
+                        continue;
+                    }
                     // Backpressure, not a drop: the tail stays in order and
                     // the writable edge retries it (the structural answer is
                     // X1's bounded queue with delivery-failed, T278).
@@ -787,13 +840,23 @@ pub const S2sDaemon = struct {
         conn.pending_stanzas.items.len = kept;
         if (kept == 0) conn.queue_started_ms = 0;
         _ = conn.flushWrite() catch {
-            log.err("outbound write failed for {s}", .{conn.remote_domain});
+            log.warn("outbound write failed for {s}", .{conn.remote_domain});
+            conn.fail("write-failed");
+            self.closeOutboundConn(batch, conn);
+            return .closed;
         };
         if (kept > 0 or conn.hasPendingWrite()) {
             if (self.findOutboundSlot(conn)) |slot| {
-                batch.addWriteOnce(conn.fd, OUTBOUND_UDATA_BASE + slot) catch {};
+                batch.addWriteOnce(conn.fd, OUTBOUND_UDATA_BASE + slot) catch {
+                    // With no writable edge the kept tail can never resume.
+                    log.warn("outbound write re-arm failed for {s}", .{conn.remote_domain});
+                    conn.fail("write-failed");
+                    self.closeOutboundConn(batch, conn);
+                    return .closed;
+                };
             }
         }
+        return .alive;
     }
 
     /// Find the outbound slot for a given connection pointer.
@@ -825,6 +888,55 @@ pub const S2sDaemon = struct {
         if (self.outbound_gens[slot] == 0) self.outbound_gens[slot] = 1;
     }
 
+    /// Answer every stanza still owned by an outbound conn. The conn owns
+    /// and frees the stanza copies; this only emits their one terminal
+    /// notice while those slices are still valid.
+    fn failQueuedStanzas(self: *S2sDaemon, batch: *ChangeList, conn: *OutboundConnection, reason: []const u8) void {
+        for (conn.pending_stanzas.items) |*stanza| {
+            self.sendDeliveryFailed(batch, stanza.origin_worker, stanza.from_jid, stanza.to_jid, reason);
+        }
+    }
+
+    /// Answer stanzas copied into the write buffer whose final byte the
+    /// write cursor never passed. Their order precedes every stanza still
+    /// in the pending queue.
+    fn failWriteCompletions(self: *S2sDaemon, batch: *ChangeList, conn: *OutboundConnection, reason: []const u8) void {
+        while (conn.popWriteCompletion()) |completion| {
+            self.sendDeliveryFailed(batch, completion.origin_worker, completion.from_jid, completion.to_jid, reason);
+            completion.deinit(self.allocator);
+        }
+    }
+
+    /// The one outbound teardown path. Every queued stanza is answered
+    /// exactly once, every pending dialback exchange receives a verdict,
+    /// resolver/timer state is disarmed, fd-keyed staged changes are purged
+    /// before close, and only then is the conn removed from the pool.
+    fn destroyOutbound(self: *S2sDaemon, batch: *ChangeList, conn: *OutboundConnection, stanza_reason: []const u8, db_verdict: DbVerdict) void {
+        self.cancelResolve(conn);
+        self.clearConnectDeadline(batch, conn);
+        self.clearRetryDeadline(batch, conn);
+        self.failWriteCompletions(batch, conn, stanza_reason);
+        self.failQueuedStanzas(batch, conn, stanza_reason);
+        for (0..conn.db_pending.len) |idx| {
+            if (conn.db_pending[idx].in_use) handleDbVerifyResponse(self, batch, conn, idx, db_verdict);
+        }
+        if (self.findOutboundSlot(conn)) |_| {
+            self.releaseOutboundSlot(batch, conn);
+        } else if (conn.fd >= 0) {
+            batch.purgeFd(conn.fd);
+        }
+        log.info("closing outbound S2S to {s}", .{conn.remote_domain});
+        self.pool.remove(conn.remote_domain);
+    }
+
+    /// Close an outbound conn. A conn that carried no explicit failure
+    /// (EOF or peer stream close) reports unfinished stanzas as a timeout;
+    /// a conn that already failed keeps that reason.
+    fn closeOutboundConn(self: *S2sDaemon, batch: *ChangeList, conn: *OutboundConnection) void {
+        const reason = if (conn.error_msg.len > 0) conn.error_msg else "remote-server-timeout";
+        self.destroyOutbound(batch, conn, reason, .error_timeout);
+    }
+
     /// Close an outbound connection slot. Purges its staged kevent entries
     /// first: a same-iteration accept can reuse the fd number (T238/T277).
     /// Every exchange the conn still carries is answered before teardown,
@@ -833,17 +945,7 @@ pub const S2sDaemon = struct {
     fn closeOutbound(self: *S2sDaemon, batch: *ChangeList, slot: usize) void {
         if (slot >= MAX_OUTBOUND_CONNS) return;
         if (self.outbound[slot]) |conn| {
-            for (0..conn.db_pending.len) |idx| {
-                // A conn going away with exchanges in flight fails them
-                // like an error response (XEP-0220 2.1.2 note).
-                if (conn.db_pending[idx].in_use) handleDbVerifyResponse(self, batch, conn, idx, .error_timeout);
-            }
-            self.cancelResolve(conn);
-            self.clearConnectDeadline(batch, conn);
-            self.clearRetryDeadline(batch, conn);
-            self.releaseOutboundSlot(batch, conn);
-            log.info("closing outbound S2S to {s}", .{conn.remote_domain});
-            self.pool.remove(conn.remote_domain);
+            self.closeOutboundConn(batch, conn);
         } else if (self.outbound_readers[slot]) |reader| {
             reader.deinit();
             self.allocator.destroy(reader);
@@ -851,30 +953,34 @@ pub const S2sDaemon = struct {
         }
     }
 
+    /// Return a conn for `domain`, first tearing down a failed predecessor
+    /// through the shared path. ConnectionPool cannot answer queued stanzas
+    /// itself, so the daemon must reap before asking it for a replacement.
+    fn getOrCreateOutbound(self: *S2sDaemon, batch: *ChangeList, domain: []const u8) !*OutboundConnection {
+        if (self.pool.connections.get(domain)) |existing| {
+            if (existing.isFailed()) self.closeOutboundConn(batch, existing);
+        }
+        return self.pool.getOrCreate(self.local_domain, domain);
+    }
+
     /// Fail an outbound connection that never reached the wire. Every
     /// stanza queued on it is failed back to the core with `reason`, every
     /// pending db:verify is answered invalid, and the conn leaves the pool
     /// so the next delivery starts a fresh attempt.
     fn failOutboundInitiation(self: *S2sDaemon, batch: *ChangeList, conn: *OutboundConnection, reason: []const u8) void {
-        self.cancelResolve(conn);
-        self.clearConnectDeadline(batch, conn);
-        self.clearRetryDeadline(batch, conn);
         conn.fail(reason);
-        for (conn.pending_stanzas.items) |*stanza| {
-            self.sendDeliveryFailed(stanza.from_jid, stanza.to_jid, reason);
-        }
-        for (0..conn.db_pending.len) |idx| {
-            const verdict: DbVerdict = if (std.mem.eql(u8, reason, "remote-server-not-found")) .error_not_found else .error_timeout;
-            if (conn.db_pending[idx].in_use) handleDbVerifyResponse(self, batch, conn, idx, verdict);
-        }
-        self.releaseOutboundSlot(batch, conn);
-        self.pool.remove(conn.remote_domain);
+        const verdict: DbVerdict = if (std.mem.eql(u8, reason, "remote-server-not-found")) .error_not_found else .error_timeout;
+        self.destroyOutbound(batch, conn, reason, verdict);
     }
 
     /// Return one outbound conn to the pre-connect baseline while preserving
     /// domain-lifetime queued work. The XML parser is slot-owned, so its
     /// reset lives here rather than on the conn.
-    fn resetOutboundAttempt(self: *S2sDaemon, conn: *OutboundConnection) void {
+    fn resetOutboundAttempt(self: *S2sDaemon, batch: *ChangeList, conn: *OutboundConnection) void {
+        // A reset drops the wire buffer before its cursor can pass any
+        // unfinished stanza; those stanzas cannot safely be retried because
+        // a partial prefix may already have reached the peer.
+        self.failWriteCompletions(batch, conn, "write-failed");
         conn.resetAttemptState();
         if (self.findOutboundSlot(conn)) |slot| {
             if (self.outbound_readers[slot]) |reader| reader.reset();
@@ -891,7 +997,7 @@ pub const S2sDaemon = struct {
         if (conn.fd >= 0) self.abortConnectAttempt(batch, conn);
         self.clearConnectDeadline(batch, conn);
         self.clearRetryDeadline(batch, conn);
-        self.resetOutboundAttempt(conn);
+        self.resetOutboundAttempt(batch, conn);
         const now = self.now_ms();
         // Callback-only conns carry no stanza: stamp the queue so its
         // lifetime is still bounded.
@@ -957,21 +1063,41 @@ pub const S2sDaemon = struct {
         return null;
     }
 
-    /// Send a delivery failure notification back to xmppd-core.
-    fn sendDeliveryFailed(self: *S2sDaemon, from: []const u8, to: []const u8, reason: []const u8) void {
+    /// Send one delivery failure notification back to the originating
+    /// xmppd-core worker. Worker lanes may reconnect while a stanza is
+    /// queued, so the origin id rather than the accepting lane is the
+    /// durable provenance. A missing or unusable lane is counted: copying
+    /// the notice to other workers would recreate the fan-out bug.
+    fn sendDeliveryFailed(self: *S2sDaemon, batch: *ChangeList, origin_worker: u16, from: []const u8, to: []const u8, reason: []const u8) void {
         const msg = protocol.Message{ .s2s_delivery_failed = .{
             .from_jid = from,
             .to_jid = to,
             .error_type = reason,
         } };
-        // Send to all connected core clients
-        var i: usize = 0;
-        while (i < ipc_server_mod.MAX_IPC_CLIENTS) : (i += 1) {
-            if (self.ipc.getClient(i)) |client| {
-                client.queueSend(msg) catch {
-                    log.err("failed to queue delivery-failed to IPC client {d}", .{i});
-                };
-            }
+        const ipc_slot = self.worker_ipc_slots[origin_worker] orelse {
+            _ = delivery_failure_notice_losses.fetchAdd(1, .monotonic);
+            log.warn("delivery-failed notice for worker {d} lost: no current IPC lane", .{origin_worker});
+            return;
+        };
+        const client = self.ipc.getClient(ipc_slot) orelse {
+            self.worker_ipc_slots[origin_worker] = null;
+            self.ipc_slot_workers[ipc_slot] = null;
+            _ = delivery_failure_notice_losses.fetchAdd(1, .monotonic);
+            log.warn("delivery-failed notice for worker {d} lost: stale IPC lane {d}", .{ origin_worker, ipc_slot });
+            return;
+        };
+        client.queueSend(msg) catch {
+            _ = delivery_failure_notice_losses.fetchAdd(1, .monotonic);
+            log.err("failed to queue delivery-failed to worker {d} IPC slot {d}", .{ origin_worker, ipc_slot });
+            closeIpcClientLane(self, batch, ipc_slot);
+            return;
+        };
+        if (client.fd >= 0 and client.hasPendingSend()) {
+            batch.addWriteOnce(client.fd, IPC_CLIENT_UDATA_BASE + ipc_slot) catch {
+                _ = delivery_failure_notice_losses.fetchAdd(1, .monotonic);
+                log.err("failed to arm delivery-failed write to worker {d} IPC slot {d}", .{ origin_worker, ipc_slot });
+                closeIpcClientLane(self, batch, ipc_slot);
+            };
         }
     }
 
@@ -2012,8 +2138,9 @@ fn initiateDialbackCallback(daemon: *S2sDaemon, batch: *ChangeList, session: *S2
     // Store the dialback state on the inbound session
     session.inbound_dialback.receiveResult(origin, stream_id, key);
 
-    // Get or create an outbound connection to the origin domain
-    const conn = daemon.pool.getOrCreate(daemon.local_domain, origin) catch {
+    // Get or create an outbound connection to the origin domain. A failed
+    // predecessor is torn down through the stanza-answering path first.
+    const conn = daemon.getOrCreateOutbound(batch, origin) catch {
         log.warn("dialback callback: failed to create outbound connection to {s}; answering type=invalid", .{origin});
         answerDbResultInvalid(daemon, batch, session, target, origin);
         return;
@@ -2151,6 +2278,10 @@ fn failDbResultAnswer(daemon: *S2sDaemon, batch: *ChangeList, session: *S2sSessi
 /// remote-server-not-found and our own failure to complete verification
 /// maps to remote-server-timeout.
 const DbVerdict = enum { valid, invalid, error_not_found, error_timeout };
+
+/// flushOutboundStanzas can close its conn on a write or re-arm failure.
+/// Callers must treat .closed as terminal for that dispatch.
+const FlushOutboundResult = enum { alive, closed };
 
 /// Handle a db:verify verdict that matched a pending callback entry.
 /// Answers db:result on the original inbound session, addressed to the
@@ -2434,7 +2565,10 @@ fn handleOutboundWritable(daemon: *S2sDaemon, batch: *ChangeList, slot: usize) v
             } else {
                 // STARTTLS path — send stream open first via write buffer
                 var buf: [2048]u8 = undefined;
-                const stream_open = conn.buildStreamOpen(&buf) catch return;
+                const stream_open = conn.buildStreamOpen(&buf) catch {
+                    failOutboundWritePath(daemon, batch, conn, "internal-error", "stream-open build");
+                    return;
+                };
                 conn.queueWrite(stream_open) catch {
                     conn.fail("write-failed");
                     daemon.closeOutbound(batch, slot);
@@ -2445,10 +2579,18 @@ fn handleOutboundWritable(daemon: *S2sDaemon, batch: *ChangeList, slot: usize) v
                     daemon.closeOutbound(batch, slot);
                     return;
                 };
-                // Wait for remote stream open + features
-                batch.addRead(conn.fd, OUTBOUND_UDATA_BASE + slot) catch {};
+                // Wait for remote stream open + features. The connect
+                // deadline is already gone, so losing this arm strands the
+                // conn and every stanza queued behind the stream restart.
+                batch.addRead(conn.fd, OUTBOUND_UDATA_BASE + slot) catch {
+                    failOutboundReadPath(daemon, batch, conn, "stream-open read arm");
+                    return;
+                };
                 if (conn.hasPendingWrite()) {
-                    batch.addWriteOnce(conn.fd, OUTBOUND_UDATA_BASE + slot) catch {};
+                    batch.addWriteOnce(conn.fd, OUTBOUND_UDATA_BASE + slot) catch {
+                        failOutboundWritePath(daemon, batch, conn, "write-failed", "stream-open write arm");
+                        return;
+                    };
                 }
             }
         },
@@ -2475,10 +2617,13 @@ fn handleOutboundWritable(daemon: *S2sDaemon, batch: *ChangeList, slot: usize) v
             // T275: resume a kept stanza tail on the writable edge
             // even when no new stanza arrives; an idle link stranded it.
             if (conn.state == .established and !conn.hasPendingWrite() and conn.pendingCount() > 0) {
-                daemon.flushOutboundStanzas(batch, conn);
+                if (daemon.flushOutboundStanzas(batch, conn) == .closed) return;
             }
             if (conn.hasPendingWrite()) {
-                batch.addWriteOnce(conn.fd, OUTBOUND_UDATA_BASE + slot) catch {};
+                batch.addWriteOnce(conn.fd, OUTBOUND_UDATA_BASE + slot) catch {
+                    failOutboundWritePath(daemon, batch, conn, "write-failed", "writable re-arm");
+                    return;
+                };
             }
         },
     }
@@ -2553,8 +2698,29 @@ fn handleOutboundReadable(daemon: *S2sDaemon, batch: *ChangeList, slot: usize) v
 
     // Request write notification if there's data to flush
     if (conn.hasPendingWrite()) {
-        batch.addWriteOnce(conn.fd, OUTBOUND_UDATA_BASE + slot) catch {};
+        batch.addWriteOnce(conn.fd, OUTBOUND_UDATA_BASE + slot) catch {
+            failOutboundWritePath(daemon, batch, conn, "write-failed", "readable write arm");
+            return;
+        };
     }
+}
+
+/// Fail an outbound conn whose protocol write or write-arm cannot be
+/// completed. Without the writable edge the conn would otherwise look alive
+/// while every queued stanza stranded behind it.
+fn failOutboundWritePath(daemon: *S2sDaemon, batch: *ChangeList, conn: *OutboundConnection, reason: []const u8, op: []const u8) void {
+    log.warn("outbound {s}: {s} failed; closing the conn", .{ conn.remote_domain, op });
+    conn.fail(reason);
+    daemon.closeOutboundConn(batch, conn);
+}
+
+/// A lost read arm is terminal in the same way as a lost write arm: no
+/// later event can restart the stream exchange, so close while the conn's
+/// queued and half-written stanzas can still be answered.
+fn failOutboundReadPath(daemon: *S2sDaemon, batch: *ChangeList, conn: *OutboundConnection, op: []const u8) void {
+    log.warn("outbound {s}: {s} failed; closing the conn", .{ conn.remote_domain, op });
+    conn.fail("read-failed");
+    daemon.closeOutboundConn(batch, conn);
 }
 
 /// Process a single XML event from a remote server on an outbound connection.
@@ -2647,9 +2813,18 @@ fn processOutboundEvent(
                 // Stream restart after SASL — must open new stream
                 reader.reset();
                 var rst_buf: [2048]u8 = undefined;
-                const stream_open = conn.buildStreamOpen(&rst_buf) catch return;
-                conn.queueWrite(stream_open) catch return;
-                _ = conn.flushWrite() catch return;
+                const stream_open = conn.buildStreamOpen(&rst_buf) catch {
+                    failOutboundWritePath(daemon, batch, conn, "internal-error", "stream restart build");
+                    return;
+                };
+                conn.queueWrite(stream_open) catch {
+                    failOutboundWritePath(daemon, batch, conn, "write-failed", "stream restart queue");
+                    return;
+                };
+                _ = conn.flushWrite() catch {
+                    failOutboundWritePath(daemon, batch, conn, "write-failed", "stream restart write");
+                    return;
+                };
             } else if (std.mem.eql(u8, elem.local_name, "failure") and
                 std.mem.eql(u8, elem.namespace_uri, xml.ns.sasl))
             {
@@ -2710,7 +2885,7 @@ fn processOutboundEvent(
                     if (std.mem.eql(u8, result_type, "valid")) {
                         log.info("outbound dialback verified by {s}", .{conn.remote_domain});
                         conn.handleAuthSuccess();
-                        daemon.flushOutboundStanzas(batch, conn);
+                        _ = daemon.flushOutboundStanzas(batch, conn);
                     } else if (is_error) {
                         // XEP-0220 2.5: non-fatal for the stream; only this
                         // domain pair's queued stanzas bounce, and the conn
@@ -2719,7 +2894,7 @@ fn processOutboundEvent(
                         conn.db_assertion_errored = true;
                         log.warn("outbound dialback errored by {s}; bouncing the pair's queue", .{conn.remote_domain});
                         for (conn.pending_stanzas.items) |*stanza| {
-                            daemon.sendDeliveryFailed(stanza.from_jid, stanza.to_jid, "remote-server-timeout");
+                            daemon.sendDeliveryFailed(batch, stanza.origin_worker, stanza.from_jid, stanza.to_jid, "remote-server-timeout");
                             stanza.deinit(daemon.allocator);
                         }
                         conn.pending_stanzas.clearRetainingCapacity();
@@ -2800,7 +2975,7 @@ fn processOutboundEvent(
                 // Post-auth features: connection is established, flush queued stanzas
                 if (conn.state == .established) {
                     log.info("outbound S2S to {s} fully established", .{conn.remote_domain});
-                    daemon.flushOutboundStanzas(batch, conn);
+                    _ = daemon.flushOutboundStanzas(batch, conn);
                     return;
                 }
 
@@ -2821,16 +2996,34 @@ fn processOutboundEvent(
                 switch (action) {
                     .send_starttls => {
                         var act_buf: [256]u8 = undefined;
-                        const starttls = conn.buildStarttls(&act_buf) catch return;
-                        conn.queueWrite(starttls) catch return;
-                        _ = conn.flushWrite() catch return;
+                        const starttls = conn.buildStarttls(&act_buf) catch {
+                            failOutboundWritePath(daemon, batch, conn, "internal-error", "STARTTLS build");
+                            return;
+                        };
+                        conn.queueWrite(starttls) catch {
+                            failOutboundWritePath(daemon, batch, conn, "write-failed", "STARTTLS queue");
+                            return;
+                        };
+                        _ = conn.flushWrite() catch {
+                            failOutboundWritePath(daemon, batch, conn, "write-failed", "STARTTLS write");
+                            return;
+                        };
                     },
                     .send_sasl_external => {
                         var act_buf: [512]u8 = undefined;
-                        const ext = conn.buildSaslExternal(&act_buf) catch return;
-                        conn.queueWrite(ext) catch return;
+                        const ext = conn.buildSaslExternal(&act_buf) catch {
+                            failOutboundWritePath(daemon, batch, conn, "internal-error", "SASL EXTERNAL build");
+                            return;
+                        };
+                        conn.queueWrite(ext) catch {
+                            failOutboundWritePath(daemon, batch, conn, "write-failed", "SASL EXTERNAL queue");
+                            return;
+                        };
                         conn.sasl_auth_sent = true;
-                        _ = conn.flushWrite() catch return;
+                        _ = conn.flushWrite() catch {
+                            failOutboundWritePath(daemon, batch, conn, "write-failed", "SASL EXTERNAL write");
+                            return;
+                        };
                     },
                     .begin_dialback => {
                         // The dialback key is authentication material: it
@@ -2858,9 +3051,18 @@ fn processOutboundEvent(
                             conn.local_domain,
                             conn.remote_domain,
                             &key_hex,
-                        ) catch return;
-                        conn.queueWrite(db_result) catch return;
-                        _ = conn.flushWrite() catch return;
+                        ) catch {
+                            failOutboundWritePath(daemon, batch, conn, "internal-error", "dialback key build");
+                            return;
+                        };
+                        conn.queueWrite(db_result) catch {
+                            failOutboundWritePath(daemon, batch, conn, "write-failed", "dialback key queue");
+                            return;
+                        };
+                        _ = conn.flushWrite() catch {
+                            failOutboundWritePath(daemon, batch, conn, "write-failed", "dialback key write");
+                            return;
+                        };
                         conn.db_assertion_pending = true;
                         log.info("outbound dialback key sent to {s}", .{conn.remote_domain});
                     },
@@ -3283,7 +3485,10 @@ fn completeOutboundTls(daemon: *S2sDaemon, batch: *ChangeList, slot: usize, conn
 
     // Send post-TLS stream open.
     var buf: [2048]u8 = undefined;
-    const stream_open = conn.buildStreamOpen(&buf) catch return;
+    const stream_open = conn.buildStreamOpen(&buf) catch {
+        failOutboundWritePath(daemon, batch, conn, "internal-error", "post-TLS stream-open build");
+        return;
+    };
     conn.queueWrite(stream_open) catch {
         conn.fail("write-failed");
         daemon.closeOutbound(batch, slot);
@@ -3295,10 +3500,18 @@ fn completeOutboundTls(daemon: *S2sDaemon, batch: *ChangeList, slot: usize, conn
         return;
     };
 
-    // Wait for remote stream open + features.
-    batch.addRead(conn.fd, OUTBOUND_UDATA_BASE + slot) catch {};
+    // Wait for remote stream open + features. The pooled handshake path
+    // explicitly removed this read filter before another thread owned the
+    // fd, so failing to restore it here must be terminal for the conn.
+    batch.addRead(conn.fd, OUTBOUND_UDATA_BASE + slot) catch {
+        failOutboundReadPath(daemon, batch, conn, "post-TLS stream-open read arm");
+        return;
+    };
     if (conn.hasPendingWrite()) {
-        batch.addWriteOnce(conn.fd, OUTBOUND_UDATA_BASE + slot) catch {};
+        batch.addWriteOnce(conn.fd, OUTBOUND_UDATA_BASE + slot) catch {
+            failOutboundWritePath(daemon, batch, conn, "write-failed", "post-TLS stream-open write arm");
+            return;
+        };
     }
 }
 
@@ -3691,6 +3904,10 @@ fn handleIpcAccept(daemon: *S2sDaemon, batch: *ChangeList) void {
 fn closeIpcClientLane(daemon: *S2sDaemon, batch: *ChangeList, ipc_slot: usize) void {
     const client = daemon.ipc.getClient(ipc_slot) orelse return;
     batch.purgeFd(client.fd);
+    if (daemon.ipc_slot_workers[ipc_slot]) |worker_id| {
+        if (daemon.worker_ipc_slots[worker_id] == ipc_slot) daemon.worker_ipc_slots[worker_id] = null;
+        daemon.ipc_slot_workers[ipc_slot] = null;
+    }
     daemon.ipc.closeClient(ipc_slot);
 }
 
@@ -3717,7 +3934,7 @@ fn handleIpcReadable(daemon: *S2sDaemon, batch: *ChangeList, ipc_slot: usize) vo
             return;
         };
         if (msg == null) break;
-        daemon.handleCoreMessage(batch, msg.?);
+        daemon.handleCoreMessage(batch, ipc_slot, msg.?);
     }
 
     // If there's IPC response data to send, request write notification
@@ -4565,13 +4782,13 @@ test "S2sDaemon: flushOutboundStanzas frees from/to/xml and keeps the overflow t
     const big = try std.fmt.allocPrint(alloc, "<message from='a@us.example' to='b@them.example'><body>{s}</body></message>", .{pad});
     defer alloc.free(big);
 
-    try conn.queueStanza(alloc, "a@us.example", "b@them.example", "<message to='b@them.example'><body>small</body></message>");
-    try conn.queueStanza(alloc, "a@us.example", "b@them.example", big);
-    try conn.queueStanza(alloc, "a@us.example", "b@them.example", big); // third does not fit the 16 KiB buffer
+    try conn.queueStanza(alloc, 0, "a@us.example", "b@them.example", "<message to='b@them.example'><body>small</body></message>");
+    try conn.queueStanza(alloc, 0, "a@us.example", "b@them.example", big);
+    try conn.queueStanza(alloc, 0, "a@us.example", "b@them.example", big); // third does not fit the 16 KiB buffer
 
     var scratch: [8]posix.Kevent = undefined;
     var cl = ChangeList.init(&scratch);
-    daemon.flushOutboundStanzas(&cl, conn);
+    _ = daemon.flushOutboundStanzas(&cl, conn);
     // One stanza must survive queued for the next flush, in order.
     try std.testing.expectEqual(@as(usize, 1), conn.pendingCount());
     try std.testing.expectEqualStrings("b@them.example", conn.pending_stanzas.items[0].to_jid);
@@ -4595,13 +4812,13 @@ test "S2sDaemon: a kept tail resumes on the writable edge of an idle link (T275)
     const big = try std.fmt.allocPrint(alloc, "<message to='b@them.example'><body>{s}</body></message>", .{pad});
     defer alloc.free(big);
 
-    try conn.queueStanza(alloc, "a@us.example", "b@them.example", "<message to='b@them.example'><body>small</body></message>");
-    try conn.queueStanza(alloc, "a@us.example", "b@them.example", big);
-    try conn.queueStanza(alloc, "a@us.example", "b@them.example", big);
+    try conn.queueStanza(alloc, 0, "a@us.example", "b@them.example", "<message to='b@them.example'><body>small</body></message>");
+    try conn.queueStanza(alloc, 0, "a@us.example", "b@them.example", big);
+    try conn.queueStanza(alloc, 0, "a@us.example", "b@them.example", big);
 
     var scratch: [8]posix.Kevent = undefined;
     var cl = ChangeList.init(&scratch);
-    daemon.flushOutboundStanzas(&cl, conn);
+    _ = daemon.flushOutboundStanzas(&cl, conn);
     try std.testing.expectEqual(@as(usize, 1), conn.pendingCount()); // tail kept
 
     // The drained socket left hasPendingWrite() false, so the kept tail
@@ -4644,19 +4861,16 @@ test "S2sDaemon: an oversize stanza is delivery-failed instead of wedging the qu
     const huge = try std.fmt.allocPrint(alloc, "<message to='b@them.example'><body>{s}</body></message>", .{huge_pad});
     defer alloc.free(huge);
 
-    try conn.queueStanza(alloc, "a@us.example", "b@them.example", huge);
-    try conn.queueStanza(alloc, "a@us.example", "b@them.example", "<message to='b@them.example'><body>after</body></message>");
+    try conn.queueStanza(alloc, 0, "a@us.example", "b@them.example", huge);
+    try conn.queueStanza(alloc, 0, "a@us.example", "b@them.example", "<message to='b@them.example'><body>after</body></message>");
 
     // A connected core client makes the delivery-failure notice observable.
+    makeBufferOnlyClient(&daemon, alloc);
     const client = &daemon.ipc.clients[0];
-    client.* = .{};
-    client.fd = -1; // buffer-only; never flushed
-    client.alloc = alloc;
-    client.active = true;
 
     var scratch: [8]posix.Kevent = undefined;
     var cl = ChangeList.init(&scratch);
-    daemon.flushOutboundStanzas(&cl, conn);
+    _ = daemon.flushOutboundStanzas(&cl, conn);
 
     // The queue drains: oversize failed to the sender, the follower went out.
     try std.testing.expectEqual(@as(usize, 0), conn.pendingCount());
@@ -4687,15 +4901,12 @@ test "S2sDaemon: an initiation failure answers every queued stanza" {
     defer alloc.free(to);
 
     // A connected core client makes the delivery-failure notice observable.
+    makeBufferOnlyClient(&daemon, alloc);
     const client = &daemon.ipc.clients[0];
-    client.* = .{};
-    client.fd = -1; // buffer-only; never flushed
-    client.alloc = alloc;
-    client.active = true;
 
     var scratch: [8]posix.Kevent = undefined;
     var cl = ChangeList.init(&scratch);
-    daemon.handleDelivery(&cl, "a@us.example", to, "<message to='b@them.example'><body>x</body></message>");
+    daemon.handleDelivery(&cl, 0, "a@us.example", to, "<message to='b@them.example'><body>x</body></message>");
 
     // The queued stanza is failed back to its sender instead of vanishing
     // with the connection.
@@ -4793,7 +5004,7 @@ fn makeVerifyRig(alloc: std.mem.Allocator, daemon: *S2sDaemon, origin: []const u
     const conn = try daemon.pool.getOrCreate(daemon.local_domain, origin);
     if (conn.addPendingVerify(1, daemon.inbound_gens[1], "sid-1", origin, daemon.local_domain, "aaaa") == null)
         return error.PendingVerifyNotRegistered;
-    try conn.queueStanza(alloc, "a@us.example", "b@them.example", "<message to='b@them.example'><body>x</body></message>");
+    try conn.queueStanza(alloc, 0, "a@us.example", "b@them.example", "<message to='b@them.example'><body>x</body></message>");
 
     return .{
         .submitter = in1.session,
@@ -4837,6 +5048,285 @@ fn makeBufferOnlyClient(daemon: *S2sDaemon, alloc: std.mem.Allocator) void {
     client.fd = -1; // buffer-only; never flushed
     client.alloc = alloc;
     client.active = true;
+    daemon.ipc_slot_workers[0] = 0;
+    daemon.worker_ipc_slots[0] = 0;
+}
+
+fn makeBufferOnlyClientAt(daemon: *S2sDaemon, alloc: std.mem.Allocator, slot: usize) void {
+    const client = &daemon.ipc.clients[slot];
+    client.* = .{};
+    client.fd = -1;
+    client.alloc = alloc;
+    client.active = true;
+}
+
+/// Exactly one delivery-failed frame is queued, with the expected routing
+/// provenance. `consumed == bytes.len` catches both a missing suffix notice
+/// and a duplicate notice for a stanza already written.
+fn expectSingleDeliveryFailed(bytes: []const u8, reason: []const u8, from: []const u8, to: []const u8) !void {
+    const frame = (try protocol.parseFrame(bytes)) orelse return error.NoDeliveryFailedNotice;
+    try std.testing.expectEqual(bytes.len, frame.consumed);
+    const notice = try protocol.decode(frame.payload);
+    try std.testing.expectEqualStrings(reason, notice.s2s_delivery_failed.error_type);
+    try std.testing.expectEqualStrings(from, notice.s2s_delivery_failed.from_jid);
+    try std.testing.expectEqualStrings(to, notice.s2s_delivery_failed.to_jid);
+}
+
+test "S2sDaemon: worker hello maps a lane and replacement displaces the old lane" {
+    const alloc = std.testing.allocator;
+    var daemon = try S2sDaemon.init(alloc, "us.example");
+    defer daemon.deinit();
+    makeBufferOnlyClientAt(&daemon, alloc, 0);
+    makeBufferOnlyClientAt(&daemon, alloc, 1);
+
+    var scratch: [8]posix.Kevent = undefined;
+    var cl = ChangeList.init(&scratch);
+    daemon.handleCoreMessage(&cl, 0, .{ .s2s_worker_hello = .{ .worker_id = 2 } });
+    try std.testing.expectEqual(@as(?u16, 2), daemon.ipc_slot_workers[0]);
+    try std.testing.expectEqual(@as(?usize, 0), daemon.worker_ipc_slots[2]);
+
+    daemon.handleCoreMessage(&cl, 1, .{ .s2s_worker_hello = .{ .worker_id = 2 } });
+    try std.testing.expect(!daemon.ipc.clients[0].active);
+    try std.testing.expectEqual(@as(?u16, null), daemon.ipc_slot_workers[0]);
+    try std.testing.expectEqual(@as(?u16, 2), daemon.ipc_slot_workers[1]);
+    try std.testing.expectEqual(@as(?usize, 1), daemon.worker_ipc_slots[2]);
+
+    closeIpcClientLane(&daemon, &cl, 1);
+    try std.testing.expectEqual(@as(?usize, null), daemon.worker_ipc_slots[2]);
+}
+
+test "S2sDaemon: delivery-failed goes only to the originating worker lane" {
+    const alloc = std.testing.allocator;
+    var daemon = try S2sDaemon.init(alloc, "us.example");
+    defer daemon.deinit();
+    makeBufferOnlyClientAt(&daemon, alloc, 0);
+    makeBufferOnlyClientAt(&daemon, alloc, 1);
+    daemon.ipc_slot_workers[0] = 0;
+    daemon.worker_ipc_slots[0] = 0;
+    daemon.ipc_slot_workers[1] = 1;
+    daemon.worker_ipc_slots[1] = 1;
+
+    var scratch: [8]posix.Kevent = undefined;
+    var cl = ChangeList.init(&scratch);
+    daemon.sendDeliveryFailed(&cl, 1, "a@us.example", "b@them.example", "remote-server-timeout");
+
+    try std.testing.expectEqual(@as(usize, 0), daemon.ipc.clients[0].unsentBytes().len);
+    const frame = (try protocol.parseFrame(daemon.ipc.clients[1].unsentBytes())) orelse return error.NoDeliveryFailedNotice;
+    const notice = try protocol.decode(frame.payload);
+    try std.testing.expectEqualStrings("remote-server-timeout", notice.s2s_delivery_failed.error_type);
+
+    const before = delivery_failure_notice_losses.load(.monotonic);
+    daemon.sendDeliveryFailed(&cl, 3, "a@us.example", "b@them.example", "remote-server-timeout");
+    try std.testing.expectEqual(before + 1, delivery_failure_notice_losses.load(.monotonic));
+}
+
+test "S2sDaemon: delivery before hello or an invalid hello closes the lane" {
+    const alloc = std.testing.allocator;
+    var daemon = try S2sDaemon.init(alloc, "us.example");
+    defer daemon.deinit();
+    makeBufferOnlyClientAt(&daemon, alloc, 0);
+    makeBufferOnlyClientAt(&daemon, alloc, 1);
+
+    var scratch: [8]posix.Kevent = undefined;
+    var cl = ChangeList.init(&scratch);
+    daemon.handleCoreMessage(&cl, 0, .{ .s2s_deliver = .{
+        .from_jid = "a@us.example",
+        .to_jid = "b@them.example",
+        .stanza_xml = "<message/>",
+    } });
+    try std.testing.expect(!daemon.ipc.clients[0].active);
+
+    daemon.handleCoreMessage(&cl, 1, .{ .s2s_worker_hello = .{ .worker_id = MAX_CORE_WORKERS } });
+    try std.testing.expect(!daemon.ipc.clients[1].active);
+    try std.testing.expectEqual(@as(?u16, null), daemon.ipc_slot_workers[1]);
+}
+
+test "S2sDaemon: outbound teardown answers queued stanzas on their origin lanes" {
+    const alloc = std.testing.allocator;
+    var daemon = try S2sDaemon.init(alloc, "us.example");
+    defer daemon.deinit();
+    makeBufferOnlyClientAt(&daemon, alloc, 0);
+    makeBufferOnlyClientAt(&daemon, alloc, 1);
+    daemon.ipc_slot_workers[0] = 0;
+    daemon.worker_ipc_slots[0] = 0;
+    daemon.ipc_slot_workers[1] = 1;
+    daemon.worker_ipc_slots[1] = 1;
+
+    const conn = try daemon.pool.getOrCreate("us.example", "them.example");
+    try conn.queueStanza(alloc, 0, "a@us.example", "b@them.example", "<message><body>zero</body></message>");
+    try conn.queueStanza(alloc, 1, "c@us.example", "d@them.example", "<message><body>one</body></message>");
+    daemon.outbound[0] = conn;
+
+    var scratch: [8]posix.Kevent = undefined;
+    var cl = ChangeList.init(&scratch);
+    daemon.closeOutbound(&cl, 0);
+
+    try std.testing.expect(daemon.pool.connections.get("them.example") == null);
+    try std.testing.expect(daemon.outbound[0] == null);
+    const frame0 = (try protocol.parseFrame(daemon.ipc.clients[0].unsentBytes())) orelse return error.NoDeliveryFailedNotice;
+    const notice0 = try protocol.decode(frame0.payload);
+    try std.testing.expectEqualStrings("remote-server-timeout", notice0.s2s_delivery_failed.error_type);
+    try std.testing.expectEqualStrings("a@us.example", notice0.s2s_delivery_failed.from_jid);
+    const frame1 = (try protocol.parseFrame(daemon.ipc.clients[1].unsentBytes())) orelse return error.NoDeliveryFailedNotice;
+    const notice1 = try protocol.decode(frame1.payload);
+    try std.testing.expectEqualStrings("remote-server-timeout", notice1.s2s_delivery_failed.error_type);
+    try std.testing.expectEqualStrings("c@us.example", notice1.s2s_delivery_failed.from_jid);
+}
+
+test "S2sDaemon: writable tail teardown is terminal for writable dispatch" {
+    const alloc = std.testing.allocator;
+    var daemon = try S2sDaemon.init(alloc, "us.example");
+    defer daemon.deinit();
+
+    var link = try makeTestTlsLink(&daemon, "them.example");
+    defer link.deinit();
+    const conn = link.conn;
+    conn.handleAuthSuccess();
+    daemon.outbound[0] = conn;
+
+    // A small kernel send buffer makes the first TLS flush stall with bytes
+    // still in the userspace write buffer; the oversized tail then requires
+    // the writable re-arm inside flushOutboundStanzas.
+    const sndbuf: c_int = 1024;
+    try posix.setsockopt(conn.fd, posix.SOL.SOCKET, posix.SO.SNDBUF, std.mem.asBytes(&sndbuf));
+    const pad = try alloc.alloc(u8, 9000);
+    defer alloc.free(pad);
+    @memset(pad, 'x');
+    const big = try std.fmt.allocPrint(alloc, "<message to='b@them.example'><body>{s}</body></message>", .{pad});
+    defer alloc.free(big);
+    try conn.queueStanza(alloc, 0, "a@us.example", "b@them.example", "<message><body>small</body></message>");
+    try conn.queueStanza(alloc, 0, "a@us.example", "b@them.example", big);
+    try conn.queueStanza(alloc, 0, "a@us.example", "b@them.example", big);
+
+    // The full changelist rejects the re-arm. Closing the conn must be the
+    // terminal operation: the writable dispatcher may not even ask the old
+    // pointer whether bytes remain (observed here as a closed-fd stage).
+    var scratch: [0]posix.Kevent = undefined;
+    var cl = ChangeList.init(&scratch);
+    handleOutboundWritable(&daemon, &cl, 0);
+
+    try std.testing.expect(daemon.outbound[0] == null);
+    try std.testing.expect(daemon.pool.connections.get("them.example") == null);
+    try std.testing.expectEqual(@as(u64, 0), cl.closed_fd_skips);
+}
+
+test "S2sDaemon: teardown reports only stanzas the write cursor did not finish" {
+    const alloc = std.testing.allocator;
+    var daemon = try S2sDaemon.init(alloc, "us.example");
+    defer daemon.deinit();
+    makeBufferOnlyClientAt(&daemon, alloc, 0);
+    makeBufferOnlyClientAt(&daemon, alloc, 1);
+    daemon.ipc_slot_workers[0] = 0;
+    daemon.worker_ipc_slots[0] = 0;
+    daemon.ipc_slot_workers[1] = 1;
+    daemon.worker_ipc_slots[1] = 1;
+
+    var link = try makeTestTlsLink(&daemon, "them.example");
+    defer link.deinit();
+    const conn = link.conn;
+    conn.handleAuthSuccess();
+    daemon.outbound[0] = conn;
+
+    var scratch: [8]posix.Kevent = undefined;
+    var cl = ChangeList.init(&scratch);
+    try conn.queueStanza(alloc, 0, "written@us.example", "b@them.example", "<message><body>written</body></message>");
+    _ = daemon.flushOutboundStanzas(&cl, conn);
+    try std.testing.expectEqual(@as(usize, 0), conn.pendingCount());
+    try std.testing.expect(!conn.hasPendingWrite());
+    var wire: [2048]u8 = undefined;
+    try std.testing.expect(drainTlsPeer(&link.peer, &wire) > 0);
+
+    // The prefix is complete. A small kernel send buffer stalls the next
+    // TLS write with two suffix stanzas in the userspace buffer; teardown
+    // still owes each unfinished suffix exactly one failure notice.
+    const sndbuf: c_int = 1024;
+    try posix.setsockopt(conn.fd, posix.SOL.SOCKET, posix.SO.SNDBUF, std.mem.asBytes(&sndbuf));
+    const pad = try alloc.alloc(u8, 9000);
+    defer alloc.free(pad);
+    @memset(pad, 'x');
+    const big = try std.fmt.allocPrint(alloc, "<message to='b@them.example'><body>{s}</body></message>", .{pad});
+    defer alloc.free(big);
+    try conn.queueStanza(alloc, 1, "unsent1@us.example", "b@them.example", big);
+    try conn.queueStanza(alloc, 0, "unsent0@us.example", "b@them.example", "<message><body>zero</body></message>");
+    _ = daemon.flushOutboundStanzas(&cl, conn);
+    try std.testing.expect(conn.hasPendingWrite());
+    daemon.closeOutboundConn(&cl, conn);
+
+    try std.testing.expect(daemon.outbound[0] == null);
+    try expectSingleDeliveryFailed(
+        daemon.ipc.clients[0].unsentBytes(),
+        "remote-server-timeout",
+        "unsent0@us.example",
+        "b@them.example",
+    );
+    try expectSingleDeliveryFailed(
+        daemon.ipc.clients[1].unsentBytes(),
+        "remote-server-timeout",
+        "unsent1@us.example",
+        "b@them.example",
+    );
+}
+
+test "S2sDaemon: initial stream-open read-arm failure closes the outbound conn" {
+    const alloc = std.testing.allocator;
+    var daemon = try S2sDaemon.init(alloc, "us.example");
+    defer daemon.deinit();
+
+    const t = try makeTestCleartextConn(&daemon, "them.example");
+    defer posix.close(t.peer_fd);
+    daemon.outbound[0] = t.conn;
+
+    // The stream-open write drains, then the first read arm has no slot in
+    // the changelist. The connect deadline was already cleared, so losing
+    // this arm would strand the conn permanently.
+    var scratch: [0]posix.Kevent = undefined;
+    var cl = ChangeList.init(&scratch);
+    handleOutboundWritable(&daemon, &cl, 0);
+
+    try std.testing.expect(daemon.outbound[0] == null);
+    try std.testing.expect(daemon.pool.connections.get("them.example") == null);
+}
+
+test "S2sDaemon: post-TLS stream-open read-arm failure closes the outbound conn" {
+    const alloc = std.testing.allocator;
+    var daemon = try S2sDaemon.init(alloc, "us.example");
+    defer daemon.deinit();
+
+    var link = try makeTestTlsLink(&daemon, "them.example");
+    defer link.deinit();
+    daemon.outbound[0] = link.conn;
+
+    // completeOutboundTls is also the pooled-handshake completion path. Its
+    // read arm is mandatory because the pool handoff explicitly removed the
+    // filter while another thread owned the fd.
+    var scratch: [0]posix.Kevent = undefined;
+    var cl = ChangeList.init(&scratch);
+    completeOutboundTls(&daemon, &cl, 0, link.conn);
+
+    try std.testing.expect(daemon.outbound[0] == null);
+    try std.testing.expect(daemon.pool.connections.get("them.example") == null);
+}
+
+test "S2sDaemon: a failed conn is answered before a replacement is created" {
+    const alloc = std.testing.allocator;
+    var daemon = try S2sDaemon.init(alloc, "us.example");
+    defer daemon.deinit();
+    makeBufferOnlyClient(&daemon, alloc);
+
+    const conn = try daemon.pool.getOrCreate("us.example", "them.example");
+    try conn.queueStanza(alloc, 0, "a@us.example", "b@them.example", "<message/>");
+    conn.fail("write-failed");
+
+    var scratch: [8]posix.Kevent = undefined;
+    var cl = ChangeList.init(&scratch);
+    const replacement = try daemon.getOrCreateOutbound(&cl, "them.example");
+    try std.testing.expect(replacement != conn);
+    try std.testing.expect(daemon.pool.connections.get("them.example") == replacement);
+
+    const frame = (try protocol.parseFrame(daemon.ipc.clients[0].unsentBytes())) orelse return error.NoDeliveryFailedNotice;
+    const notice = try protocol.decode(frame.payload);
+    try std.testing.expectEqualStrings("write-failed", notice.s2s_delivery_failed.error_type);
+    try std.testing.expectEqualStrings("a@us.example", notice.s2s_delivery_failed.from_jid);
 }
 
 test "S2sDaemon: an exhausted outbound slot table answers the pending verify with a dialback error" {
@@ -4970,7 +5460,7 @@ test "S2sDaemon: a stanza for a domain in backoff joins the queue" {
     try std.testing.expect(rig.conn.retry_ident != 0);
 
     // A backoff conn only queues: no fresh resolve, no early bounce.
-    daemon.handleDelivery(&cl, "a@us.example", "c@them.example", "<presence/>");
+    daemon.handleDelivery(&cl, 0, "a@us.example", "c@them.example", "<presence/>");
     try std.testing.expect(daemon.pool.count() == 1);
     try std.testing.expect(daemon.pool.connections.get("them.example") == rig.conn);
     try std.testing.expectEqual(@as(usize, 2), rig.conn.pendingCount());
@@ -5147,13 +5637,13 @@ test "S2sDaemon: a full pending queue bounces the overflow stanza" {
     const conn = try daemon.pool.getOrCreate(daemon.local_domain, "them.example");
     var i: usize = 0;
     while (i < OutboundConnection.MAX_PENDING_STANZAS) : (i += 1) {
-        try conn.queueStanza(alloc, "a@us.example", "b@them.example", "<message/>");
+        try conn.queueStanza(alloc, 0, "a@us.example", "b@them.example", "<message/>");
     }
 
     const before = outbound_queue_overflows.load(.monotonic);
     var scratch: [8]posix.Kevent = undefined;
     var cl = ChangeList.init(&scratch);
-    daemon.handleDelivery(&cl, "a@us.example", "b@them.example", "<message><body>overflow</body></message>");
+    daemon.handleDelivery(&cl, 0, "a@us.example", "b@them.example", "<message><body>overflow</body></message>");
 
     // The overflowing stanza is failed back, counted, and the queue is
     // otherwise untouched.
@@ -5562,7 +6052,13 @@ test "S2sDaemon: startOutboundTls arms DANE from the adopted target" {
             peer_done = (peer.doHandshake() catch break) == .complete;
         }
         if (conn.tls_state != .established and !conn.isFailed()) {
+            // Each continue is one simulated event-loop dispatch: the real
+            // loop submits the batch before the next event.
+            cl.reset();
             continueOutboundTls(&daemon, &cl, 0, conn);
+            // The dispatch can close and free the conn; the slot is the only
+            // safe proof of life before the next dereference.
+            try std.testing.expect(daemon.outbound[0] == conn);
         }
     }
     if (conn.isFailed()) std.debug.print("startOutboundTls rig failed: {s}\n", .{conn.error_msg});
@@ -6574,7 +7070,7 @@ test "S2sDaemon: a full handshake pool backs off instead of closing the outbound
     const fds = try makeS2sTestTcpPair();
     defer posix.close(fds[1]);
     const conn = try daemon.pool.getOrCreate("us.example", "them.example");
-    try conn.queueStanza(alloc, "juliet@us.example", "romeo@them.example", "<message><body>held</body></message>");
+    try conn.queueStanza(alloc, 0, "juliet@us.example", "romeo@them.example", "<message><body>held</body></message>");
     conn.fd = fds[0];
     conn.tls_conn = try SslConn.initClient(client_ctx, fds[0], "localhost");
     conn.tls_state = .handshake_want_read;
@@ -6683,7 +7179,7 @@ test "S2sDaemon: pooled TLS timeout resets transport state before the second tar
     defer posix.close(first_fds[1]);
 
     const conn = try daemon.pool.getOrCreate("us.example", "them.example");
-    try conn.queueStanza(alloc, "juliet@us.example", "romeo@them.example", "<message><body>held</body></message>");
+    try conn.queueStanza(alloc, 0, "juliet@us.example", "romeo@them.example", "<message><body>held</body></message>");
     const targets = try alloc.alloc(dns_async.Target, 2);
     targets[0] = .{
         .addr = try std.net.Address.parseIp("127.0.0.1", 1),
@@ -6752,7 +7248,7 @@ fn makePooledDaneAttempt(daemon: *S2sDaemon, records: []const ssl.DaneRecord, st
     const alloc = daemon.allocator;
     const fds = try makeS2sTestTcpPair();
     const conn = try daemon.pool.getOrCreate("us.example", "them.example");
-    try conn.queueStanza(alloc, "juliet@us.example", "romeo@them.example", stanza_xml);
+    try conn.queueStanza(alloc, 0, "juliet@us.example", "romeo@them.example", stanza_xml);
     try adoptTestTarget(conn, records);
     conn.next_idx = 1;
     conn.fd = fds[0];
@@ -6822,7 +7318,7 @@ test "S2sDaemon: F7 local failure with DANE armed retries as transient internal 
     const fds = try makeS2sTestTcpPair();
     defer posix.close(fds[1]);
     const conn = try daemon.pool.getOrCreate("us.example", "them.example");
-    try conn.queueStanza(alloc, "juliet@us.example", "romeo@them.example", "<message><body>held</body></message>");
+    try conn.queueStanza(alloc, 0, "juliet@us.example", "romeo@them.example", "<message><body>held</body></message>");
     conn.fd = fds[0];
     conn.tls_conn = try SslConn.initClient(daemon.tls_client_ctx_dane.?, fds[0], "localhost");
     conn.dane_state = try ssl.initDane(alloc, .{ .names = &.{"them.example"} }, &records);
@@ -7207,7 +7703,7 @@ test "S2sDaemon: pooled production-path DANE mismatch stays permanent" {
     }
 
     const conn = try daemon.pool.getOrCreate("us.example", "them.example");
-    try conn.queueStanza(alloc, "juliet@us.example", "romeo@them.example", "<message><body>bounce</body></message>");
+    try conn.queueStanza(alloc, 0, "juliet@us.example", "romeo@them.example", "<message><body>bounce</body></message>");
     conn.fd = fds[0];
     try adoptTestTarget(conn, &records);
     conn.tls_conn = try SslConn.initClient(daemon.tls_client_ctx_dane.?, fds[0], "localhost");
@@ -7905,11 +8401,11 @@ test "S2sDaemon: stanzas are never flushed on a cleartext outbound conn" {
     defer posix.close(t.peer_fd);
     t.conn.handleAuthSuccess(); // established state without a TLS layer
 
-    try t.conn.queueStanza(alloc, "a@us.example", "b@them.example", "<message to='b@them.example'><body>secret</body></message>");
+    try t.conn.queueStanza(alloc, 0, "a@us.example", "b@them.example", "<message to='b@them.example'><body>secret</body></message>");
 
     var scratch: [8]posix.Kevent = undefined;
     var cl = ChangeList.init(&scratch);
-    daemon.flushOutboundStanzas(&cl, t.conn);
+    _ = daemon.flushOutboundStanzas(&cl, t.conn);
 
     try std.testing.expectEqual(@as(usize, 1), t.conn.pendingCount());
     var wire: [256]u8 = undefined;
@@ -8184,7 +8680,7 @@ test "S2sDaemon: a db:result error verdict on our key bounces only that pair" {
     ob.conn.handleRemoteStreamOpen("them.example", "streamid-88");
     processOutboundEvent(&daemon, &cl, 0, ob.conn, &reader, .{ .element_end = "features" });
     try std.testing.expect(ob.conn.db_assertion_pending);
-    try ob.conn.queueStanza(alloc, "a@us.example", "b@them.example", "<message to='b@them.example'><body>x</body></message>");
+    try ob.conn.queueStanza(alloc, 0, "a@us.example", "b@them.example", "<message to='b@them.example'><body>x</body></message>");
 
     // An inbound session's pending verify multiplexes on the same conn:
     // the other domain pair that must survive the error verdict.
@@ -8215,7 +8711,7 @@ test "S2sDaemon: a db:result error verdict on our key bounces only that pair" {
     try std.testing.expectEqualStrings("b@them.example", notice.s2s_delivery_failed.to_jid);
 
     // New stanzas for the dead pair bounce at once, never queue.
-    daemon.handleDelivery(&cl, "a@us.example", "b@them.example", "<message to='b@them.example'><body>y</body></message>");
+    daemon.handleDelivery(&cl, 0, "a@us.example", "b@them.example", "<message to='b@them.example'><body>y</body></message>");
     const frame2 = (try protocol.parseFrame(client.unsentBytes()[first_len..])) orelse return error.NoDeliveryFailedNotice;
     const notice2 = try protocol.decode(frame2.payload);
     try std.testing.expectEqualStrings("remote-server-timeout", notice2.s2s_delivery_failed.error_type);
@@ -8243,7 +8739,7 @@ test "S2sDaemon: a db:result error verdict with nothing left closes the conn" {
     var reader = XmlReader.init(alloc);
     defer reader.deinit();
     ob.conn.db_assertion_pending = true;
-    try ob.conn.queueStanza(alloc, "a@us.example", "b@them.example", "<message to='b@them.example'><body>x</body></message>");
+    try ob.conn.queueStanza(alloc, 0, "a@us.example", "b@them.example", "<message to='b@them.example'><body>x</body></message>");
 
     feedDbResultVerdict(&daemon, ob.conn, &cl, &reader, "error", "them.example", "us.example");
 
@@ -9488,7 +9984,7 @@ test "S2sDaemon: targets that all failed TLSA lookup bounce temporary" {
     makeBufferOnlyClient(&daemon, alloc);
 
     const conn = try daemon.pool.getOrCreate(daemon.local_domain, "them.example");
-    try conn.queueStanza(alloc, "a@us.example", "b@them.example", "<message/>");
+    try conn.queueStanza(alloc, 0, "a@us.example", "b@them.example", "<message/>");
 
     var scratch: [8]posix.Kevent = undefined;
     var cl = ChangeList.init(&scratch);
@@ -9520,7 +10016,7 @@ test "S2sDaemon: a TLSA SERVFAIL skips the target and fails temporary" {
     daemon.resolver.setServer(try std.net.Address.parseIp("127.0.0.1", ns.port));
 
     const conn = try daemon.pool.getOrCreate(daemon.local_domain, "gone.example");
-    try conn.queueStanza(alloc, "a@us.example", "b@gone.example", "<message/>");
+    try conn.queueStanza(alloc, 0, "a@us.example", "b@gone.example", "<message/>");
 
     var scratch: [8]posix.Kevent = undefined;
     var cl = ChangeList.init(&scratch);
@@ -9566,7 +10062,7 @@ test "S2sDaemon: a silent nameserver leaves the loop responsive" {
     daemon.resolver.chain_deadline_ms = 100;
 
     const conn1 = try daemon.pool.getOrCreate(daemon.local_domain, "gone.example");
-    try conn1.queueStanza(alloc, "a@us.example", "b@gone.example", "<message/>");
+    try conn1.queueStanza(alloc, 0, "a@us.example", "b@gone.example", "<message/>");
     var scratch: [8]posix.Kevent = undefined;
     var cl = ChangeList.init(&scratch);
     daemon.initiateOutbound(&cl, conn1, "gone.example");
@@ -10036,7 +10532,7 @@ test "S2sDaemon: a full changelist cannot stall a pending resolve" {
     }
 
     const conn = try daemon.pool.getOrCreate(daemon.local_domain, "gone.example");
-    try conn.queueStanza(alloc, "a@us.example", "b@gone.example", "<message/>");
+    try conn.queueStanza(alloc, 0, "a@us.example", "b@gone.example", "<message/>");
     daemon.initiateOutbound(&cl, conn, "gone.example");
     try std.testing.expect(conn.dns_key != 0);
 

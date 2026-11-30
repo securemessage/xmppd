@@ -133,7 +133,11 @@ pub const OutboundConnection = struct {
     dane_status: DaneStatus = .pending,
     /// Stanzas queued for delivery while connection is establishing.
     pending_stanzas: PendingQueue,
-    /// Allocator used for pending stanzas.
+    /// Origin metadata for stanzas already copied into the write buffer.
+    /// Entries survive until the write cursor passes their end offset, so
+    /// teardown can still answer bytes the kernel never accepted.
+    write_stanzas: WriteCompletionQueue,
+    /// Allocator used for pending stanzas and write completion metadata.
     alloc: std.mem.Allocator,
     /// Stream ID assigned by the remote server.
     remote_stream_id: [64]u8 = undefined,
@@ -186,6 +190,11 @@ pub const OutboundConnection = struct {
     write_buf: [WRITE_BUF_SIZE]u8 = undefined,
     write_start: usize = 0,
     write_end: usize = 0,
+    /// Logical byte positions for every byte ever queued and for the write
+    /// cursor. They let stanza completion be tracked independently of
+    /// write_start/write_end resets.
+    write_stream_pos: u64 = 0,
+    write_flushed_pos: u64 = 0,
     /// Length of the pinned TLS write starting at write_start. While > 0,
     /// flushWrite retries exactly that slice: OpenSSL retains the caller
     /// buffer across WANT_READ/WANT_WRITE (AGENTS.md identical pointer and
@@ -221,6 +230,7 @@ pub const OutboundConnection = struct {
     /// bounced and counted by the daemon.
     pub const MAX_PENDING_STANZAS = 256;
     const PendingQueue = std.ArrayList(PendingStanza);
+    const WriteCompletionQueue = std.ArrayList(WriteCompletion);
 
     pub fn init(
         allocator: std.mem.Allocator,
@@ -236,6 +246,7 @@ pub const OutboundConnection = struct {
             .state = .connecting,
             .stream = S2sStream.init(.initiating, local_domain),
             .pending_stanzas = PendingQueue{},
+            .write_stanzas = WriteCompletionQueue{},
             .alloc = allocator,
         };
     }
@@ -245,6 +256,10 @@ pub const OutboundConnection = struct {
             stanza.deinit(allocator);
         }
         self.pending_stanzas.deinit(allocator);
+        for (self.write_stanzas.items) |completion| {
+            completion.deinit(allocator);
+        }
+        self.write_stanzas.deinit(allocator);
         allocator.free(self.remote_domain);
         // dropTargets below frees the DANE state too (it borrows target data).
         if (self.tls_conn) |*tls| {
@@ -300,7 +315,9 @@ pub const OutboundConnection = struct {
     /// Reset every transport and stream artifact of one target attempt while
     /// preserving domain-lifetime work: queued stanzas and registered
     /// dialback exchanges survive, but wire-specific proof that a verify or
-    /// SASL request was sent does not.
+    /// SASL request was sent does not. The caller must first give any
+    /// unfinished stanza represented in write_stanzas its terminal answer;
+    /// this reset drops the wire bytes those entries describe.
     pub fn resetAttemptState(self: *OutboundConnection) void {
         std.debug.assert(!self.tls_pool_inflight);
         if (self.tls_conn) |*tls| {
@@ -323,8 +340,11 @@ pub const OutboundConnection = struct {
         for (&self.db_pending) |*p| p.verify_sent = false;
         self.read_start = 0;
         self.read_end = 0;
+        std.debug.assert(self.write_stanzas.items.len == 0);
         self.write_start = 0;
         self.write_end = 0;
+        self.write_stream_pos = 0;
+        self.write_flushed_pos = 0;
         self.pinned_tls_len = 0;
     }
 
@@ -480,6 +500,7 @@ pub const OutboundConnection = struct {
         if (data.len > available) return error.BufferFull;
         @memcpy(self.write_buf[self.write_end .. self.write_end + data.len], data);
         self.write_end += data.len;
+        self.write_stream_pos += data.len;
     }
 
     /// Flush the write buffer to the socket (TLS-aware).
@@ -503,6 +524,7 @@ pub const OutboundConnection = struct {
             switch (result) {
                 .ok => |n| {
                     self.write_start += n;
+                    self.noteWriteBytes(n);
                     self.pinned_tls_len -|= n;
                     if (self.write_start >= self.write_end) {
                         self.write_start = 0;
@@ -528,12 +550,52 @@ pub const OutboundConnection = struct {
             };
         };
         self.write_start += n;
+        self.noteWriteBytes(n);
         if (self.write_start >= self.write_end) {
             self.write_start = 0;
             self.write_end = 0;
             return true;
         }
         return false;
+    }
+
+    /// Advance the logical write cursor and retire stanza provenance only
+    /// after the cursor has passed that stanza's final byte.
+    fn noteWriteBytes(self: *OutboundConnection, n: usize) void {
+        self.write_flushed_pos += n;
+        while (self.write_stanzas.items.len > 0 and
+            self.write_stanzas.items[0].end_pos <= self.write_flushed_pos)
+        {
+            const completion = self.write_stanzas.orderedRemove(0);
+            completion.deinit(self.alloc);
+        }
+    }
+
+    /// Copy a stanza into the write buffer while retaining its origin
+    /// provenance until every byte reaches the transport. The copies are
+    /// made before queueWrite: a failure cannot leave bytes without metadata.
+    pub fn queueStanzaWrite(self: *OutboundConnection, allocator: std.mem.Allocator, origin_worker: u16, from: []const u8, to: []const u8, stanza_xml: []const u8) !void {
+        if (self.write_stanzas.items.len >= MAX_PENDING_STANZAS) return error.QueueFull;
+        try self.write_stanzas.ensureUnusedCapacity(allocator, 1);
+        const from_copy = try allocator.dupe(u8, from);
+        errdefer allocator.free(from_copy);
+        const to_copy = try allocator.dupe(u8, to);
+        errdefer allocator.free(to_copy);
+
+        try self.queueWrite(stanza_xml);
+        self.write_stanzas.appendAssumeCapacity(.{
+            .origin_worker = origin_worker,
+            .from_jid = from_copy,
+            .to_jid = to_copy,
+            .end_pos = self.write_stream_pos,
+        });
+    }
+
+    /// Remove the oldest unfinished stanza completion. Ownership of its
+    /// provenance copies passes to the caller.
+    pub fn popWriteCompletion(self: *OutboundConnection) ?WriteCompletion {
+        if (self.write_stanzas.items.len == 0) return null;
+        return self.write_stanzas.orderedRemove(0);
     }
 
     /// Whether there is pending write data.
@@ -544,8 +606,10 @@ pub const OutboundConnection = struct {
     /// Queue a stanza for delivery once the connection is established.
     /// from/to/xml are all copied: the caller's slices borrow the IPC recv
     /// buffer whose next frame rewrites them (T275).
-    pub fn queueStanza(self: *OutboundConnection, allocator: std.mem.Allocator, from: []const u8, to: []const u8, xml: []const u8) !void {
-        if (self.pending_stanzas.items.len >= MAX_PENDING_STANZAS) return error.QueueFull;
+    pub fn queueStanza(self: *OutboundConnection, allocator: std.mem.Allocator, origin_worker: u16, from: []const u8, to: []const u8, xml: []const u8) !void {
+        // Bytes already copied but not yet written still carry provenance
+        // and memory, so they count against the same per-domain bound.
+        if (self.pending_stanzas.items.len + self.write_stanzas.items.len >= MAX_PENDING_STANZAS) return error.QueueFull;
         const from_copy = try allocator.dupe(u8, from);
         errdefer allocator.free(from_copy);
         const to_copy = try allocator.dupe(u8, to);
@@ -553,6 +617,7 @@ pub const OutboundConnection = struct {
         const xml_copy = try allocator.dupe(u8, xml);
         errdefer allocator.free(xml_copy);
         try self.pending_stanzas.append(allocator, .{
+            .origin_worker = origin_worker,
             .from_jid = from_copy,
             .to_jid = to_copy,
             .xml = xml_copy,
@@ -874,6 +939,7 @@ pub const OutboundConnection = struct {
 
 /// A stanza queued for delivery. Owns all three slices.
 pub const PendingStanza = struct {
+    origin_worker: u16,
     from_jid: []const u8,
     to_jid: []const u8,
     xml: []const u8,
@@ -882,6 +948,21 @@ pub const PendingStanza = struct {
         allocator.free(self.from_jid);
         allocator.free(self.to_jid);
         allocator.free(self.xml);
+    }
+};
+
+/// Provenance for one stanza copied into the userspace write buffer. The
+/// stanza payload itself lives in write_buf; end_pos is the logical write
+/// position just after its final byte. Owns from_jid and to_jid.
+pub const WriteCompletion = struct {
+    origin_worker: u16,
+    from_jid: []const u8,
+    to_jid: []const u8,
+    end_pos: u64,
+
+    pub fn deinit(self: WriteCompletion, allocator: std.mem.Allocator) void {
+        allocator.free(self.from_jid);
+        allocator.free(self.to_jid);
     }
 };
 
@@ -926,8 +1007,11 @@ pub const ConnectionPool = struct {
         remote_domain: []const u8,
     ) !*OutboundConnection {
         if (self.connections.get(remote_domain)) |conn| {
-            // If the existing connection has failed, remove and create fresh
+            // If the existing connection has failed, remove and create fresh.
+            // A failed conn that still carries work is not silent-reapable:
+            // only the daemon can answer its stanzas and dialback exchanges.
             if (conn.isFailed()) {
+                if (conn.pendingCount() > 0 or conn.hasPendingVerify()) return error.FailedConnectionPendingWork;
                 _ = self.connections.remove(remote_domain);
                 conn.deinit(self.allocator);
                 self.allocator.destroy(conn);
@@ -1158,8 +1242,8 @@ test "OutboundConnection: queue and count pending stanzas" {
     var conn = try OutboundConnection.init(alloc, "a.example", "b.example");
     defer conn.deinit(alloc);
 
-    try conn.queueStanza(alloc, "alice@a.example", "bob@b.example", "<message><body>hi</body></message>");
-    try conn.queueStanza(alloc, "carol@a.example", "dave@b.example", "<message><body>hey</body></message>");
+    try conn.queueStanza(alloc, 0, "alice@a.example", "bob@b.example", "<message><body>hi</body></message>");
+    try conn.queueStanza(alloc, 0, "carol@a.example", "dave@b.example", "<message><body>hey</body></message>");
     try std.testing.expectEqual(@as(usize, 2), conn.pendingCount());
 }
 
