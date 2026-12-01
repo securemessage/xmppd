@@ -1329,6 +1329,82 @@ test "Server: valid non-canonical inbound S2S message is held offline" {
     try std.testing.expectEqual(@as(usize, 0), got);
 }
 
+test "Server: attribute-limit S2S message with a materialized binding is held offline" {
+    const allocator = std.testing.allocator;
+
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    try tmp.dir.makePath("op");
+    var dir_path: [std.fs.max_path_bytes]u8 = undefined;
+    const dir = try tmp.dir.realpath(".", &dir_path);
+    var sock_buf: [std.fs.max_path_bytes]u8 = undefined;
+    const sock_path = try std.fmt.bufPrint(&sock_buf, "{s}/s2s.sock", .{dir});
+
+    const op_path = try tmp.dir.realpathAlloc(allocator, "op");
+    defer allocator.free(op_path);
+    var op_db = try OpBackendMod.Backend.open(op_path, .{});
+    defer op_db.close();
+    var offline_store = GenericOfflineStore(OpBackendType).init(&op_db, allocator);
+
+    var sm = try SessionMap.init(allocator, 2, 0);
+    defer sm.deinit();
+    var delivery_sys = try DeliverySystem.init(allocator, 1);
+    defer delivery_sys.deinit();
+
+    var listener = try TestIpcListener.init(sock_path);
+    defer listener.deinit();
+
+    var server: Server = undefined;
+    try server.initWithMaxSessions("localhost", "127.0.0.1", 0, allocator, 64);
+    defer server.deinit();
+    server.worker_id = 0;
+    try server.configureSessionMap(&sm);
+    server.delivery_system = &delivery_sys;
+    server.offline = &offline_store;
+    try server.configureS2s(sock_path);
+
+    const daemon_fd = try posix.accept(listener.fd, null, null, posix.SOCK.NONBLOCK);
+    defer posix.close(daemon_fd);
+    try drainS2sWorkerHello(daemon_fd);
+
+    // The ingress reader accepts the 64 attributes on the original root:
+    // from/to/type/id plus 60 extension attributes. Namespace reconstruction
+    // then materializes the inherited ext binding as attribute 65.
+    var stanza_builder: std.ArrayList(u8) = .{};
+    defer stanza_builder.deinit(allocator);
+    try stanza_builder.appendSlice(allocator, "<message from='carol@example.com/res' to='bob@localhost' type='chat' id='boundary-1'");
+    for (0..60) |i| {
+        var attr_buf: [32]u8 = undefined;
+        const attr = try std.fmt.bufPrint(&attr_buf, " a{d}='v{d}'", .{ i, i });
+        try stanza_builder.appendSlice(allocator, attr);
+    }
+    try stanza_builder.appendSlice(allocator, " xmlns:ext='urn:ext'><ext:child/><body>federated</body></message>");
+    const stanza = stanza_builder.items;
+
+    var change_buf: [64]posix.Kevent = undefined;
+    var changes = ChangeList.init(&change_buf);
+    server.dispatchS2sResponse(.{ .s2s_inbound = .{
+        .from_jid = "carol@example.com/res",
+        .to_jid = "bob@localhost",
+        .stanza_xml = stanza,
+    } }, &changes);
+
+    try std.testing.expectEqual(@as(usize, 1), try offline_store.countMessages("bob@localhost"));
+    const ptrs = try offline_store.getPointers("bob@localhost");
+    defer offline_store.freePointers(ptrs);
+    try std.testing.expectEqual(@as(usize, 1), ptrs.len);
+    try std.testing.expectEqualStrings("boundary-1", ptrs[0].stanza_id);
+    const held = try offline_store.getHeldStanza(ptrs[0]);
+    try std.testing.expect(held != null);
+    defer if (held) |h| allocator.free(h);
+    try std.testing.expectEqualStrings(stanza, held.?);
+
+    _ = server.s2s_ipc.flush() catch {};
+    var frame_buf: [4096]u8 = undefined;
+    const got = posix.read(daemon_fd, &frame_buf) catch 0;
+    try std.testing.expectEqual(@as(usize, 0), got);
+}
+
 // H2: a message that cannot be held behind a draining offline tail has to
 // bounce (and count) on every path, so the sender is never told nothing.
 test "Server: H2 a cross-worker hold failure bounces to the sender on the same worker" {
