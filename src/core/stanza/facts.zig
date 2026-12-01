@@ -141,3 +141,20 @@ test "extractAttrValue: finds attribute" {
     try std.testing.expectEqualStrings("msg1", extractAttrValue("<message from='a' id='msg1' to='b'>", "id"));
     try std.testing.expectEqualStrings("", extractAttrValue("<message from='a'>", "type"));
 }
+
+test "extractStanzaParts: legal non-canonical root syntax" {
+    const stanza = "<message\nfrom='alice@remote.test' to='bob@local.test' type = \"groupchat\" id = 'm&amp;1'><body>hello</body></message>";
+    const parts = extractStanzaParts(stanza);
+    try std.testing.expect(parts.is_message);
+    try std.testing.expectEqualStrings("groupchat", parts.msg_type);
+    try std.testing.expectEqualStrings("m&1", parts.msg_id);
+    try std.testing.expectEqualStrings("<body>hello</body>", parts.inner_xml);
+}
+
+test "extractStanzaParts: prefixed server namespace root" {
+    const stanza = "<s:message xmlns:s='jabber:server' type='chat' id='p1'><body>hello</body></s:message>";
+    const parts = extractStanzaParts(stanza);
+    try std.testing.expect(parts.is_message);
+    try std.testing.expectEqualStrings("chat", parts.msg_type);
+    try std.testing.expectEqualStrings("p1", parts.msg_id);
+}

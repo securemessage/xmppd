@@ -4480,6 +4480,42 @@ test "S2sDaemon: X1 an inherited extension prefix is bound on the forwarded root
     );
 }
 
+test "S2sDaemon: X1 an extension binding spelled stream survives an alternate stream root prefix" {
+    const alloc = std.testing.allocator;
+    var daemon = try S2sDaemon.init(alloc, "a.example");
+    defer daemon.deinit();
+    const peer_fd = try attachInboundSocketpairForTest(&daemon, 0);
+    defer posix.close(peer_fd);
+
+    var ipc_fds: [2]posix.fd_t = undefined;
+    if (std.c.socketpair(std.c.AF.UNIX, std.c.SOCK.STREAM | std.c.SOCK.NONBLOCK, 0, &ipc_fds) != 0) {
+        return error.SocketPairFailed;
+    }
+    defer posix.close(ipc_fds[1]);
+    daemon.ipc.clients[0] = .{
+        .fd = ipc_fds[0],
+        .alloc = alloc,
+        .active = true,
+    };
+
+    var scratch: [8]posix.Kevent = undefined;
+    var batch = ChangeList.init(&scratch);
+    const stream_open = "<s:stream xmlns='jabber:server' xmlns:s='http://etherx.jabber.org/streams' xmlns:stream='urn:ext' from='b.example' to='a.example' version='1.0'>";
+    try feedInboundForTest(&daemon, &batch, peer_fd, stream_open);
+    daemon.getInbound(0).?.stream.setAuthenticated();
+    try std.testing.expect(daemon.getInbound(0).?.addAuthenticatedDomain("b.example"));
+
+    try feedInboundForTest(&daemon, &batch, peer_fd, "<message from='bob@b.example' to='alice@a.example'><stream:child stream:a='1'/></message>");
+
+    const ipc = daemon.ipc.getClient(0).?;
+    const frame = (try protocol.parseFrame(ipc.unsentBytes())) orelse return error.NoIPCFrame;
+    const msg = try protocol.decode(frame.payload);
+    try std.testing.expectEqualStrings(
+        "<message from='bob@b.example' to='alice@a.example' xmlns:stream='urn:ext'><stream:child stream:a='1'/></message>",
+        msg.s2s_inbound.stanza_xml,
+    );
+}
+
 test "F6: inbound S2S stanza to= on the local domain is prepared before forwarding" {
     const alloc = std.testing.allocator;
     var daemon = try S2sDaemon.init(alloc, "localhost");
