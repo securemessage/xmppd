@@ -2294,8 +2294,13 @@ pub const Server = struct {
                 // Single timestamp for all S2S archive operations (T123)
                 const s2s_archive_ts: u64 = @intCast(std.time.timestamp());
 
+                var parts = stanza_facts.extractStanzaParts(self.allocator, m.stanza_xml) catch |err| {
+                    log.warn("S2S inbound to {s}: routing facts unavailable: {s}", .{ m.to_jid, @errorName(err) });
+                    return;
+                };
+                defer parts.deinit(self.allocator);
+
                 if (!has_target) {
-                    const parts = stanza_facts.extractStanzaParts(m.stanza_xml);
                     if (parts.is_message and std.mem.eql(u8, parts.msg_type, "groupchat")) {
                         log.warn("S2S groupchat to {s}: recipient unavailable, bouncing", .{m.to_jid});
                         routing_deliver.bounceS2sInbound(self, m.from_jid, m.to_jid, "message", parts.msg_id);
@@ -2349,10 +2354,9 @@ pub const Server = struct {
                     return;
                 }
 
-                const live_parts = stanza_facts.extractStanzaParts(m.stanza_xml);
                 // Archive S2S inbound messages delivered to online recipients (T81)
                 if (self.archive != null) {
-                    if (live_parts.is_message and std.mem.indexOf(u8, live_parts.inner_xml, "<body") != null) archive_msg: {
+                    if (parts.is_message and std.mem.indexOf(u8, parts.inner_xml, "<body") != null) archive_msg: {
                         var recip_buf: [router.BARE_JID_MAX]u8 = undefined;
                         const recipient_bare = router.buildBareJid(to_jid.local, to_jid.domain, &recip_buf) catch {
                             noteDrop("S2S inbound to {s} archived nowhere: recipient bare JID exceeds {d} bytes", .{ m.to_jid, router.BARE_JID_MAX });
@@ -2375,7 +2379,9 @@ pub const Server = struct {
                     server: *Server,
                     to_jid: xmpp.Jid,
                     m: @TypeOf(m),
-                    live_parts: @TypeOf(live_parts),
+                    is_message: bool,
+                    msg_type: []const u8,
+                    msg_id: []const u8,
                     archive_ts: u64,
                     hold_token: offline_store_mod.HoldToken,
                     hold_stored: bool = false,
@@ -2386,11 +2392,11 @@ pub const Server = struct {
                         const srv = ctx.server;
                         if (entry.worker_id == srv.worker_id) {
                             const target_session = srv.sessionForEventToken(entry.token) orelse return;
-                            if (target_session.offline_pending and ctx.live_parts.is_message and !std.mem.eql(u8, ctx.live_parts.msg_type, "error")) {
+                            if (target_session.offline_pending and ctx.is_message and !std.mem.eql(u8, ctx.msg_type, "error")) {
                                 // One bare JID, one row: every draining resource on
                                 // this worker asks, and the store collapses them.
                                 if (ctx.hold_stored) return;
-                                const hold_id = if (ctx.live_parts.msg_id.len > 0) ctx.live_parts.msg_id else "s2s-offline";
+                                const hold_id = if (ctx.msg_id.len > 0) ctx.msg_id else "s2s-offline";
                                 if (routing_deliver.holdBehindOfflineTail(srv, target_session, ctx.to_jid.local, ctx.to_jid.domain, ctx.m.from_jid, hold_id, ctx.archive_ts, ctx.m.stanza_xml, ctx.hold_token)) {
                                     ctx.hold_stored = true;
                                     return;
@@ -2398,7 +2404,7 @@ pub const Server = struct {
                                 // Held neither in the queue nor on the wire: tell
                                 // the remote sender instead of dropping (H2).
                                 log.warn("S2S message to {s} not held, bouncing to the sender", .{ctx.m.to_jid});
-                                if (routing_deliver.sendS2sError(srv, ctx.m.from_jid, ctx.m.to_jid, "message", ctx.live_parts.msg_id)) {
+                                if (routing_deliver.sendS2sError(srv, ctx.m.from_jid, ctx.m.to_jid, "message", ctx.msg_id)) {
                                     _ = delivery_queue_mod.offline_hold_bounces.fetchAdd(1, .monotonic);
                                 }
                                 return;
@@ -2418,7 +2424,9 @@ pub const Server = struct {
                     .server = self,
                     .to_jid = to_jid,
                     .m = m,
-                    .live_parts = live_parts,
+                    .is_message = parts.is_message,
+                    .msg_type = parts.msg_type,
+                    .msg_id = parts.msg_id,
                     .archive_ts = s2s_archive_ts,
                     .hold_token = s2s_hold_token,
                 };

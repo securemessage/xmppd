@@ -85,17 +85,17 @@ pub fn b64EncodeWrite(writer: anytype, data: []const u8) !void {
     try writer.writeAll(encoded);
 }
 
-/// attribute value from extractAttrValue: it is decoded and then escaped once,
-/// so an entity in the id is not double-escaped and a quote cannot break the
-/// attribute (G7). from/to are plain JIDs and are escaped once. Serialization
-/// errors propagate so the caller can log them.
+/// stanza_id is the semantic XML attribute value produced by stanza facts:
+/// it is escaped once, so an entity in the wire spelling is not double-escaped
+/// and a quote cannot break the attribute (G7). from/to are plain JIDs and are
+/// escaped once. Serialization errors propagate so the caller can log them.
 pub fn writeS2sBounce(w: anytype, local_to: []const u8, remote_from: []const u8, msg_id: []const u8) !void {
     return writeS2sError(w, "message", local_to, remote_from, msg_id);
 }
 
 /// Serialize a service-unavailable bounce for a stanza whose sender lives on
-/// the local server. Mirrors `writeS2sError`: the id is decoded and escaped
-/// once so an entity in the id is not double-escaped (G7).
+/// the local server. Mirrors `writeS2sError`: the semantic id is escaped once
+/// so an entity in its wire spelling is not double-escaped (G7).
 pub fn writeCrossWorkerError(w: anytype, tag_name: []const u8, recipient: []const u8, sender: []const u8, stanza_id: []const u8) !void {
     try w.writeByte('<');
     try w.writeAll(tag_name);
@@ -106,10 +106,7 @@ pub fn writeCrossWorkerError(w: anytype, tag_name: []const u8, recipient: []cons
     try w.writeByte('\'');
     if (stanza_id.len > 0) {
         try w.writeAll(" id='");
-        var id_buf: [1024]u8 = undefined;
-        var id_fbs = std.io.fixedBufferStream(&id_buf);
-        try xml.decodeWrite(id_fbs.writer(), stanza_id);
-        try xml.escapeWrite(w, id_fbs.getWritten());
+        try xml.escapeWrite(w, stanza_id);
         try w.writeByte('\'');
     }
     try w.writeAll("><error type='cancel'><service-unavailable xmlns='urn:ietf:params:xml:ns:xmpp-stanzas'/></error></");
@@ -127,10 +124,7 @@ pub fn writeS2sError(w: anytype, tag_name: []const u8, local_to: []const u8, rem
     try w.writeByte('\'');
     if (stanza_id.len > 0) {
         try w.writeAll(" id='");
-        var id_buf: [1024]u8 = undefined;
-        var id_fbs = std.io.fixedBufferStream(&id_buf);
-        try xml.decodeWrite(id_fbs.writer(), stanza_id);
-        try xml.escapeWrite(w, id_fbs.getWritten());
+        try xml.escapeWrite(w, stanza_id);
         try w.writeByte('\'');
     }
     try w.writeAll("><error type='cancel'><service-unavailable xmlns='urn:ietf:params:xml:ns:xmpp-stanzas'/></error></");
@@ -141,9 +135,9 @@ pub fn writeS2sError(w: anytype, tag_name: []const u8, local_to: []const u8, rem
 test "G7: the S2S bounce escapes the id once and from/to once" {
     var buf: [2048]u8 = undefined;
     var fbs = std.io.fixedBufferStream(&buf);
-    // msg_id is the raw on-wire form: an entity is decoded then escaped once,
-    // not double-escaped. from/to are plain JIDs, escaped once.
-    try writeS2sBounce(fbs.writer(), "b&b@localhost", "carol@example.com/res", "a&amp;b");
+    // msg_id is the semantic form: it is escaped once, not double-escaped.
+    // from/to are plain JIDs, escaped once.
+    try writeS2sBounce(fbs.writer(), "b&b@localhost", "carol@example.com/res", "a&b");
     const out = fbs.getWritten();
     try std.testing.expect(std.mem.indexOf(u8, out, "id='a&amp;b'") != null);
     try std.testing.expect(std.mem.indexOf(u8, out, "a&amp;amp;") == null);

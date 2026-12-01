@@ -8,7 +8,6 @@
 const std = @import("std");
 const builtin = @import("builtin");
 const posix = std.posix;
-const xml = @import("xml");
 const xmpp = @import("xmpp");
 const ipc_protocol = @import("ipc_protocol");
 const server_mod = @import("../worker/worker.zig");
@@ -139,14 +138,7 @@ fn bounceCrossWorkerUnavailable(
 ) void {
     _ = changes; // Sends dirty-link the conn for the batch-tail flush (ADR-2).
     const sm = self.session_map orelse return;
-    // sender_wire is the raw on-wire attribute, still entity-encoded.
-    var sender_buf: [512]u8 = undefined;
-    var sender_fbs = std.io.fixedBufferStream(&sender_buf);
-    xml.decodeWrite(sender_fbs.writer(), sender_wire) catch {
-        log.warn("cross-worker bounce dropped: sender attribute does not decode", .{});
-        return;
-    };
-    const sender_full = sender_fbs.getWritten();
+    const sender_full = sender_wire;
     const sender = xmpp.Jid.parse(sender_full) catch {
         log.warn("cross-worker bounce for {s} dropped: unparsable sender", .{sender_full});
         return;
@@ -244,7 +236,8 @@ pub fn drainDeliveryQueue(self: *Server, changes: *ChangeList) void {
             // scan. A token minted for a freed-then-reused slot fails here.
             const target_session = c.server.sessionForEventToken(target) orelse return;
             const local_session_id = target.index;
-            const parts = stanza_facts.extractStanzaParts(payload);
+            var parts = stanza_facts.extractStanzaParts(c.server.allocator, payload) catch return;
+            defer parts.deinit(c.server.allocator);
             // XEP-0280 sections 2 and 7: a carbon copy reaches only a
             // Carbons-enabled resource, live or not at all. The producer
             // tags the slot so the same per-session policy the local
@@ -273,7 +266,9 @@ pub fn drainDeliveryQueue(self: *Server, changes: *ChangeList) void {
                     c.queue.current_slot_receipt_ts
                 else
                     @intCast(std.time.timestamp());
-                const from_jid = stanza_facts.extractAttrValue(payload, "from");
+                var from_attr = stanza_facts.extractAttrValue(c.server.allocator, payload, "from") catch return;
+                defer from_attr.deinit(c.server.allocator);
+                const from_jid = from_attr.value;
                 const bound = target_session.stream.bound_jid orelse {
                     log.warn("cross-worker message to session {d} has no bound recipient for its offline hold", .{local_session_id});
                     return;

@@ -1940,6 +1940,7 @@ const RootOpenScan = struct {
     name: []const u8 = "",
     end: usize = 0,
     insert_pos: usize,
+    self_closing: bool = false,
     attrs: [64]RootOpenAttr = undefined,
     attr_count: usize = 0,
 
@@ -1979,6 +1980,7 @@ fn scanCapturedRootOpen(raw: []const u8) !RootOpenScan {
             if (i + 1 >= raw.len or raw[i + 1] != '>') return error.InvalidCapturedStanza;
             scan.insert_pos = i;
             scan.end = i + 2;
+            scan.self_closing = true;
             return scan;
         }
 
@@ -2020,26 +2022,86 @@ fn scannedTagUsesPrefix(scan: *const RootOpenScan, prefix: []const u8) bool {
     return false;
 }
 
-/// Whether a prefix is used by any element or attribute name in the captured
-/// stanza. XML character data cannot contain a raw '<', so every raw '<' in
-/// validated input starts markup.
-fn capturedStanzaUsesPrefix(raw: []const u8, prefix: []const u8) bool {
+fn prefixBit(index: usize) u16 {
+    const shift: u4 = @intCast(index);
+    return @as(u16, 1) << shift;
+}
+
+fn popPrefixScope(frame: u16, counts: *[xml.max_ns_bindings]u16) void {
+    for (0..xml.max_ns_bindings) |bi| {
+        if ((frame & prefixBit(bi)) != 0) counts[bi] -= 1;
+    }
+}
+
+/// One namespace-aware pass over the captured stanza. A use counts only when
+/// the prefix has no element-scoped local declaration, meaning it resolves to
+/// the inherited stream binding being considered for reconstruction. XML
+/// character data cannot contain a raw '<', so every raw '<' in validated
+/// input starts markup.
+fn capturedStanzaPrefixNeeds(
+    raw: []const u8,
+    bindings: *const [xml.max_ns_bindings]xml.NamespaceBinding,
+    binding_count: usize,
+) ![xml.max_ns_bindings]bool {
+    var needed = [_]bool{false} ** xml.max_ns_bindings;
+    var local_counts = [_]u16{0} ** xml.max_ns_bindings;
+    var scope_frames: [xml.max_ns_depth]u16 = undefined;
+    var depth: usize = 0;
     var i: usize = 0;
+
     while (i + 1 < raw.len) {
         if (raw[i] != '<') {
             i += 1;
             continue;
         }
+        if (raw[i + 1] == '!') {
+            const end: usize = if (std.mem.startsWith(u8, raw[i..], "<!--"))
+                (std.mem.indexOfPos(u8, raw, i + 4, "-->") orelse return error.InvalidCapturedStanza) + 3
+            else if (std.mem.startsWith(u8, raw[i..], "<![CDATA["))
+                (std.mem.indexOfPos(u8, raw, i + 9, "]]>") orelse return error.InvalidCapturedStanza) + 3
+            else
+                (std.mem.indexOfScalarPos(u8, raw, i + 2, '>') orelse return error.InvalidCapturedStanza) + 1;
+            i = end;
+            continue;
+        }
+        if (raw[i + 1] == '?') {
+            i = (std.mem.indexOfPos(u8, raw, i + 2, "?>") orelse return error.InvalidCapturedStanza) + 2;
+            continue;
+        }
         if (raw[i + 1] == '/') {
-            const gt = std.mem.indexOfScalarPos(u8, raw, i + 2, '>') orelse return false;
+            const gt = std.mem.indexOfScalarPos(u8, raw, i + 2, '>') orelse return error.InvalidCapturedStanza;
+            if (depth == 0) return error.InvalidCapturedStanza;
+            depth -= 1;
+            popPrefixScope(scope_frames[depth], &local_counts);
             i = gt + 1;
             continue;
         }
-        const scan = scanCapturedRootOpen(raw[i..]) catch return true;
-        if (scannedTagUsesPrefix(&scan, prefix)) return true;
+
+        const scan = try scanCapturedRootOpen(raw[i..]);
+        var frame: u16 = 0;
+        for (bindings[0..binding_count], 0..) |binding, bi| {
+            if (binding.prefix.len > 0 and scan.declaresPrefix(binding.prefix)) {
+                local_counts[bi] += 1;
+                frame |= prefixBit(bi);
+            }
+        }
+        for (bindings[0..binding_count], 0..) |binding, bi| {
+            if (binding.prefix.len > 0 and local_counts[bi] == 0 and scannedTagUsesPrefix(&scan, binding.prefix)) {
+                needed[bi] = true;
+            }
+        }
+
+        if (scan.self_closing) {
+            popPrefixScope(frame, &local_counts);
+        } else {
+            if (depth >= scope_frames.len) return error.InvalidCapturedStanza;
+            scope_frames[depth] = frame;
+            depth += 1;
+        }
         i += scan.end;
     }
-    return false;
+    if (depth != 0) return error.InvalidCapturedStanza;
+    return needed;
 }
 
 fn appendXmlEscaped(out: *std.ArrayList(u8), allocator: std.mem.Allocator, value: []const u8) !void {
@@ -2062,11 +2124,11 @@ fn appendXmlEscaped(out: *std.ArrayList(u8), allocator: std.mem.Allocator, value
     try out.appendSlice(allocator, value[start..]);
 }
 
-fn prefixNeedsInjection(prefix: []const u8) bool {
-    return prefix.len > 0 and
-        !std.mem.eql(u8, prefix, "stream") and
-        !std.mem.eql(u8, prefix, "xml") and
-        !std.mem.eql(u8, prefix, "xmlns");
+fn bindingNeedsInjection(binding: xml.NamespaceBinding) bool {
+    return binding.prefix.len > 0 and
+        !std.mem.eql(u8, binding.prefix, "xml") and
+        !std.mem.eql(u8, binding.prefix, "xmlns") and
+        !std.mem.eql(u8, binding.uri, xml.ns.streams);
 }
 
 /// Adapt captured bytes only where stream extraction requires it: inherited
@@ -2088,11 +2150,12 @@ fn adaptRawStanza(
 
     var bindings: [xml.max_ns_bindings]xml.NamespaceBinding = undefined;
     const binding_count = reader.activeNamespaceBindings(&bindings);
+    const prefix_needs = try capturedStanzaPrefixNeeds(raw, &bindings, binding_count);
     var inject = [_]bool{false} ** xml.max_ns_bindings;
     var inject_count: usize = 0;
     for (bindings[0..binding_count], 0..) |binding, bi| {
-        if (prefixNeedsInjection(binding.prefix) and
-            capturedStanzaUsesPrefix(raw, binding.prefix) and
+        if (bindingNeedsInjection(binding) and
+            prefix_needs[bi] and
             !scan.declaresPrefix(binding.prefix))
         {
             inject[bi] = true;

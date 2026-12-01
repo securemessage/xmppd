@@ -817,7 +817,14 @@ fn settleDrainJob(server: *Server, job: *sm_drain_exec_mod.Job) void {
 /// gone, delivery refusal, no S2S daemon.
 fn bounceUnackedStanza(server: *Server, recipient: []const u8, head: []const u8, tag_name: []const u8) bool {
     const from_wire = c2s_session.headAttr(head, "from") orelse return false;
-    const stanza_id = c2s_session.headAttr(head, "id") orelse "";
+    const stanza_id_wire = c2s_session.headAttr(head, "id") orelse "";
+    var stanza_id_buf: [1024]u8 = undefined;
+    var stanza_id_fbs = std.io.fixedBufferStream(&stanza_id_buf);
+    xml.decodeWrite(stanza_id_fbs.writer(), stanza_id_wire) catch |err| {
+        noteDrop("unacked drain: undecodable 'id' attribute: {s}", .{@errorName(err)});
+        return false;
+    };
+    const stanza_id = stanza_id_fbs.getWritten();
 
     var sender_buf: [512]u8 = undefined;
     var sender_fbs = std.io.fixedBufferStream(&sender_buf);
