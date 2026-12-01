@@ -91,6 +91,7 @@ const room_store_mod = @import("room_store");
 const GenericRoomStore = room_store_mod.RoomStore(OpBackendType);
 const fanout_mod = @import("../muc/fanout.zig");
 const FanoutQueue = fanout_mod.FanoutQueue;
+const routed_payload_mod = @import("../routing/routed_payload.zig");
 const actor_message = @import("../xworker/envelope.zig");
 pub const sm_state = @import("../c2s/sm_state.zig");
 const sm_handoff = @import("../c2s/sm_handoff.zig");
@@ -2294,37 +2295,62 @@ pub const Server = struct {
                 // Single timestamp for all S2S archive operations (T123)
                 const s2s_archive_ts: u64 = @intCast(std.time.timestamp());
 
-                var parts = stanza_facts.extractStanzaParts(self.allocator, m.stanza_xml) catch |err| {
-                    log.warn("S2S inbound to {s}: routing facts unavailable: {s}", .{ m.to_jid, @errorName(err) });
-                    return;
-                };
-                defer parts.deinit(self.allocator);
+                // S2S carries the root facts it validated before namespace
+                // reconstruction. Only a pre-metadata IPC peer needs the
+                // serialized-root fallback.
+                var parsed_parts: ?stanza_facts.StanzaParts = null;
+                defer if (parsed_parts) |*p| p.deinit(self.allocator);
+
+                var is_message = false;
+                var is_iq = false;
+                var msg_type: []const u8 = "";
+                var msg_id: []const u8 = "";
+                var body_scan: []const u8 = m.stanza_xml;
+                if (m.stanza_tag.len != 0) {
+                    const in_stanza_ns = std.mem.eql(u8, m.stanza_namespace, xml.ns.server) or
+                        std.mem.eql(u8, m.stanza_namespace, xml.ns.client);
+                    is_message = in_stanza_ns and std.mem.eql(u8, m.stanza_tag, "message");
+                    is_iq = in_stanza_ns and std.mem.eql(u8, m.stanza_tag, "iq");
+                    msg_type = m.stanza_type;
+                    msg_id = m.stanza_id;
+                } else {
+                    parsed_parts = stanza_facts.extractStanzaParts(self.allocator, m.stanza_xml) catch |err| {
+                        log.warn("S2S inbound to {s}: routing facts unavailable: {s}", .{ m.to_jid, @errorName(err) });
+                        return;
+                    };
+                    const facts = &parsed_parts.?;
+                    is_message = facts.is_message;
+                    is_iq = facts.is_iq;
+                    msg_type = facts.msg_type;
+                    msg_id = facts.msg_id;
+                    body_scan = facts.inner_xml;
+                }
 
                 if (!has_target) {
-                    if (parts.is_message and std.mem.eql(u8, parts.msg_type, "groupchat")) {
+                    if (is_message and std.mem.eql(u8, msg_type, "groupchat")) {
                         log.warn("S2S groupchat to {s}: recipient unavailable, bouncing", .{m.to_jid});
-                        routing_deliver.bounceS2sInbound(self, m.from_jid, m.to_jid, "message", parts.msg_id);
+                        routing_deliver.bounceS2sInbound(self, m.from_jid, m.to_jid, "message", msg_id);
                         return;
                     }
-                    if (parts.is_iq) {
-                        if (std.mem.eql(u8, parts.msg_type, "get") or std.mem.eql(u8, parts.msg_type, "set")) {
+                    if (is_iq) {
+                        if (std.mem.eql(u8, msg_type, "get") or std.mem.eql(u8, msg_type, "set")) {
                             log.warn("S2S IQ to {s}: recipient unavailable, bouncing", .{m.to_jid});
-                            routing_deliver.bounceS2sInbound(self, m.from_jid, m.to_jid, "iq", parts.msg_id);
+                            routing_deliver.bounceS2sInbound(self, m.from_jid, m.to_jid, "iq", msg_id);
                         }
                         return;
                     }
                     // An error stanza is never stored and never bounced back, or
                     // two servers could bounce it at each other.
-                    if (parts.is_message and !std.mem.eql(u8, parts.msg_type, "error")) {
+                    if (is_message and !std.mem.eql(u8, msg_type, "error")) {
                         if (self.offline) |store| {
                             var recip_buf: [router.BARE_JID_MAX]u8 = undefined;
                             const recipient_bare = router.buildBareJid(to_jid.local, to_jid.domain, &recip_buf) catch |err| {
                                 log.warn("S2S message to {s} has an invalid offline key: {s}", .{ m.to_jid, @errorName(err) });
-                                routing_deliver.bounceS2sInbound(self, m.from_jid, m.to_jid, "message", parts.msg_id);
+                                routing_deliver.bounceS2sInbound(self, m.from_jid, m.to_jid, "message", msg_id);
                                 return;
                             };
 
-                            const stanza_id = if (parts.msg_id.len > 0) parts.msg_id else "s2s-offline";
+                            const stanza_id = if (msg_id.len > 0) msg_id else "s2s-offline";
 
                             // Payload goes down with the pointer. The archive row is
                             // also written here, but a failed write must not leave a
@@ -2347,7 +2373,7 @@ pub const Server = struct {
                         // Quota reached, or no offline store at all: tell the remote
                         // sender instead of dropping the stanza on the floor (E2b).
                         log.warn("S2S inbound to {s}: recipient offline and not storable, bouncing", .{m.to_jid});
-                        routing_deliver.bounceS2sInbound(self, m.from_jid, m.to_jid, "message", parts.msg_id);
+                        routing_deliver.bounceS2sInbound(self, m.from_jid, m.to_jid, "message", msg_id);
                         return;
                     }
                     log.info("S2S inbound to {s}: recipient unavailable, nothing stored", .{m.to_jid});
@@ -2356,7 +2382,7 @@ pub const Server = struct {
 
                 // Archive S2S inbound messages delivered to online recipients (T81)
                 if (self.archive != null) {
-                    if (parts.is_message and std.mem.indexOf(u8, parts.inner_xml, "<body") != null) archive_msg: {
+                    if (is_message and std.mem.indexOf(u8, body_scan, "<body") != null) archive_msg: {
                         var recip_buf: [router.BARE_JID_MAX]u8 = undefined;
                         const recipient_bare = router.buildBareJid(to_jid.local, to_jid.domain, &recip_buf) catch {
                             noteDrop("S2S inbound to {s} archived nowhere: recipient bare JID exceeds {d} bytes", .{ m.to_jid, router.BARE_JID_MAX });
@@ -2413,10 +2439,36 @@ pub const Server = struct {
                         } else if (srv.delivery_system) |ds| {
                             // Carry this dispatch's token: the receiving worker holds
                             // under the same identity, so the store writes one row
-                            // whichever worker reaches it first.
-                            ds.deliverDelivery(srv.worker_id, entry.worker_id, entry.token, ctx.m.stanza_xml, ctx.hold_token, ctx.archive_ts, .normal) catch {
-                                _ = delivery_queue_mod.cross_worker_drops.fetchAdd(1, .monotonic);
-                            };
+                            // whichever worker reaches it first. Validated routing
+                            // facts ride in an internal frame because namespace
+                            // reconstruction can make the serialized root exceed
+                            // the receiver's attribute scan.
+                            if (ctx.m.stanza_tag.len != 0) {
+                                const facts: routed_payload_mod.Facts = .{
+                                    .stanza_tag = ctx.m.stanza_tag,
+                                    .stanza_namespace = ctx.m.stanza_namespace,
+                                    .stanza_type = ctx.m.stanza_type,
+                                    .stanza_id = ctx.m.stanza_id,
+                                    .from_jid = ctx.m.from_jid,
+                                    .to_jid = ctx.m.to_jid,
+                                };
+                                var routed_header: [routed_payload_mod.header_len]u8 = undefined;
+                                routed_payload_mod.writeHeader(&routed_header, facts);
+                                var routed_parts: [routed_payload_mod.part_count][]const u8 = undefined;
+                                routed_payload_mod.fillParts(&routed_parts, &routed_header, facts, ctx.m.stanza_xml);
+                                const blob = ds.produceBlobParts(srv.worker_id, &routed_parts) catch {
+                                    _ = delivery_queue_mod.cross_worker_drops.fetchAdd(1, .monotonic);
+                                    return;
+                                };
+                                defer blob.release();
+                                ds.deliverBlob(entry.worker_id, entry.token, blob, ctx.hold_token, ctx.archive_ts, .normal) catch {
+                                    _ = delivery_queue_mod.cross_worker_drops.fetchAdd(1, .monotonic);
+                                };
+                            } else {
+                                ds.deliverDelivery(srv.worker_id, entry.worker_id, entry.token, ctx.m.stanza_xml, ctx.hold_token, ctx.archive_ts, .normal) catch {
+                                    _ = delivery_queue_mod.cross_worker_drops.fetchAdd(1, .monotonic);
+                                };
+                            }
                         }
                     }
                 };
@@ -2424,9 +2476,9 @@ pub const Server = struct {
                     .server = self,
                     .to_jid = to_jid,
                     .m = m,
-                    .is_message = parts.is_message,
-                    .msg_type = parts.msg_type,
-                    .msg_id = parts.msg_id,
+                    .is_message = is_message,
+                    .msg_type = msg_type,
+                    .msg_id = msg_id,
                     .archive_ts = s2s_archive_ts,
                     .hold_token = s2s_hold_token,
                 };

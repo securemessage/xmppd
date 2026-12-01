@@ -154,10 +154,12 @@ pub const S2sSession = struct {
     stanza_from_len: usize = 0,
     stanza_to_buf: [xmpp.max_jid_octets]u8 = undefined,
     stanza_to_len: usize = 0,
-    stanza_type_buf: [32]u8 = undefined,
-    stanza_type_len: usize = 0,
-    stanza_id_buf: [128]u8 = undefined,
-    stanza_id_len: usize = 0,
+    /// Namespace URI, type and id are borrowed reader-arena slices. They stay
+    /// valid for the stanza being parsed and are cleared by resetStanza before
+    /// the next top-level item can reuse that arena.
+    stanza_namespace: []const u8 = "",
+    stanza_type: []const u8 = "",
+    stanza_id: []const u8 = "",
     /// A from=/to= longer than its buffer is an overflow, not a JID: the
     /// truncated prefix must never reach address validation or
     /// preparation. dispatch drops the stanza (to=) or fails the stream
@@ -640,8 +642,9 @@ pub const S2sSession = struct {
         // dispatch rejects the stanza instead of preparing a clipped JID.
         self.stanza_from_len = 0;
         self.stanza_to_len = 0;
-        self.stanza_type_len = 0;
-        self.stanza_id_len = 0;
+        self.stanza_namespace = elem.namespace_uri;
+        self.stanza_type = "";
+        self.stanza_id = "";
         self.stanza_from_overflowed = false;
         self.stanza_to_overflowed = false;
         for (elem.attributes) |attr| {
@@ -656,13 +659,9 @@ pub const S2sSession = struct {
                 self.stanza_to_len = tol;
                 self.stanza_to_overflowed = attr.value.len > self.stanza_to_buf.len;
             } else if (attr.prefix.len == 0 and std.mem.eql(u8, attr.local_name, "type")) {
-                const tyl = @min(attr.value.len, self.stanza_type_buf.len);
-                @memcpy(self.stanza_type_buf[0..tyl], attr.value[0..tyl]);
-                self.stanza_type_len = tyl;
+                self.stanza_type = attr.value;
             } else if (attr.prefix.len == 0 and std.mem.eql(u8, attr.local_name, "id")) {
-                const il = @min(attr.value.len, self.stanza_id_buf.len);
-                @memcpy(self.stanza_id_buf[0..il], attr.value[0..il]);
-                self.stanza_id_len = il;
+                self.stanza_id = attr.value;
             }
         }
     }
@@ -673,8 +672,9 @@ pub const S2sSession = struct {
         self.stanza_tag_len = 0;
         self.stanza_from_len = 0;
         self.stanza_to_len = 0;
-        self.stanza_type_len = 0;
-        self.stanza_id_len = 0;
+        self.stanza_namespace = "";
+        self.stanza_type = "";
+        self.stanza_id = "";
         self.stanza_from_overflowed = false;
         self.stanza_to_overflowed = false;
     }
@@ -694,14 +694,19 @@ pub const S2sSession = struct {
         return self.stanza_to_buf[0..self.stanza_to_len];
     }
 
+    /// Get the stanza root namespace URI resolved by the XML reader.
+    pub fn getStanzaNamespace(self: *const S2sSession) []const u8 {
+        return self.stanza_namespace;
+    }
+
     /// Get the stanza root 'type' attribute.
     pub fn getStanzaType(self: *const S2sSession) []const u8 {
-        return self.stanza_type_buf[0..self.stanza_type_len];
+        return self.stanza_type;
     }
 
     /// Get the stanza root 'id' attribute.
     pub fn getStanzaId(self: *const S2sSession) []const u8 {
-        return self.stanza_id_buf[0..self.stanza_id_len];
+        return self.stanza_id;
     }
 };
 

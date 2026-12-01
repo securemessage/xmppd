@@ -8,6 +8,7 @@
 const std = @import("std");
 const builtin = @import("builtin");
 const posix = std.posix;
+const xml = @import("xml");
 const xmpp = @import("xmpp");
 const ipc_protocol = @import("ipc_protocol");
 const server_mod = @import("../worker/worker.zig");
@@ -51,6 +52,7 @@ const OpBackendMod = @import("op_backend");
 const OpBackendType = OpBackendMod.Backend;
 const ArchiveBackendMod = @import("archive_backend");
 const router = @import("router.zig");
+const routed_payload_mod = @import("routed_payload.zig");
 const muc_actor = @import("../muc/actor.zig");
 
 const log = std.log.scoped(.xmppd);
@@ -236,8 +238,31 @@ pub fn drainDeliveryQueue(self: *Server, changes: *ChangeList) void {
             // scan. A token minted for a freed-then-reused slot fails here.
             const target_session = c.server.sessionForEventToken(target) orelse return;
             const local_session_id = target.index;
-            var parts = stanza_facts.extractStanzaParts(c.server.allocator, payload) catch return;
-            defer parts.deinit(c.server.allocator);
+
+            // S2S producers can attach facts validated before namespace
+            // reconstruction. The internal frame is stripped here; every
+            // hold, replay and client write uses only the stanza bytes.
+            const routed = routed_payload_mod.decode(payload);
+            const stanza_payload = if (routed) |r| r.stanza_xml else payload;
+            var parsed_parts: ?stanza_facts.StanzaParts = null;
+            defer if (parsed_parts) |*p| p.deinit(c.server.allocator);
+            var is_message = false;
+            var msg_type: []const u8 = "";
+            var msg_id: []const u8 = "";
+            if (routed) |r| {
+                const in_stanza_ns = std.mem.eql(u8, r.stanza_namespace, xml.ns.server) or
+                    std.mem.eql(u8, r.stanza_namespace, xml.ns.client);
+                is_message = in_stanza_ns and std.mem.eql(u8, r.stanza_tag, "message");
+                msg_type = r.stanza_type;
+                msg_id = r.stanza_id;
+            } else {
+                parsed_parts = stanza_facts.extractStanzaParts(c.server.allocator, stanza_payload) catch return;
+                const facts = &parsed_parts.?;
+                is_message = facts.is_message;
+                msg_type = facts.msg_type;
+                msg_id = facts.msg_id;
+            }
+
             // XEP-0280 sections 2 and 7: a carbon copy reaches only a
             // Carbons-enabled resource, live or not at all. The producer
             // tags the slot so the same per-session policy the local
@@ -258,17 +283,23 @@ pub fn drainDeliveryQueue(self: *Server, changes: *ChangeList) void {
             // message pushed into its replay queue would be replayed
             // ahead of that tail (H3). The c2s router orders them the
             // same way.
-            if (target_session.offline_pending and !is_carbon and parts.is_message and !std.mem.eql(u8, parts.msg_type, "error")) {
-                const hold_id = if (parts.msg_id.len > 0) parts.msg_id else "offline";
+            if (target_session.offline_pending and !is_carbon and is_message and !std.mem.eql(u8, msg_type, "error")) {
+                const hold_id = if (msg_id.len > 0) msg_id else "offline";
                 // Stamp the producer's receipt time, not the time a busy
                 // consumer worker got to the slot.
                 const timestamp: u64 = if (c.queue.current_slot_receipt_ts != 0)
                     c.queue.current_slot_receipt_ts
                 else
                     @intCast(std.time.timestamp());
-                var from_attr = stanza_facts.extractAttrValue(c.server.allocator, payload, "from") catch return;
+                var from_attr: stanza_facts.AttrValue = .{};
                 defer from_attr.deinit(c.server.allocator);
-                const from_jid = from_attr.value;
+                var from_jid: []const u8 = "";
+                if (routed) |r| {
+                    from_jid = r.from_jid;
+                } else {
+                    from_attr = stanza_facts.extractAttrValue(c.server.allocator, stanza_payload, "from") catch return;
+                    from_jid = from_attr.value;
+                }
                 const bound = target_session.stream.bound_jid orelse {
                     log.warn("cross-worker message to session {d} has no bound recipient for its offline hold", .{local_session_id});
                     return;
@@ -282,18 +313,21 @@ pub fn drainDeliveryQueue(self: *Server, changes: *ChangeList) void {
                     c.queue.current_slot_token
                 else
                     c.server.mintHoldToken();
-                if (holdBehindOfflineTail(c.server, target_session, bound.local, bound.domain, from_jid, hold_id, timestamp, payload, token)) return;
+                if (holdBehindOfflineTail(c.server, target_session, bound.local, bound.domain, from_jid, hold_id, timestamp, stanza_payload, token)) return;
                 // The stanza can neither be held nor sent without
                 // overtaking the draining tail. Tell the sender rather
                 // than dropping it (H2), as the c2s router does.
                 log.warn("cross-worker message to session {d} not held, bouncing to the sender", .{local_session_id});
-                bounceCrossWorkerUnavailable(c.server, from_jid, target_session.stream.boundBare(), parts.msg_id, "message", c.changes);
+                bounceCrossWorkerUnavailable(c.server, from_jid, target_session.stream.boundBare(), msg_id, "message", c.changes);
                 return;
             }
             // stanzaBlob() covers the T153 detached case itself: it tracks
             // for resume replay and reports tracked_detached. A resumable
             // target stores the ring slot's blob, not a private copy (C11).
-            if (target_session.stanzaBlob(payload, c.queue.current_slot_blob) == .failed_closed) return;
+            // A routed frame cannot share its blob because those bytes include
+            // the internal header; the stripped stanza is copied instead.
+            const shared_blob: ?*delivery_queue_mod.Blob = if (routed == null) c.queue.current_slot_blob else null;
+            if (target_session.stanzaBlob(stanza_payload, shared_blob) == .failed_closed) return;
         }
     }.handle);
 }
@@ -1387,6 +1421,10 @@ test "Server: attribute-limit S2S message with a materialized binding is held of
         .from_jid = "carol@example.com/res",
         .to_jid = "bob@localhost",
         .stanza_xml = stanza,
+        .stanza_tag = "message",
+        .stanza_namespace = "jabber:server",
+        .stanza_type = "chat",
+        .stanza_id = "boundary-1",
     } }, &changes);
 
     try std.testing.expectEqual(@as(usize, 1), try offline_store.countMessages("bob@localhost"));
@@ -2557,6 +2595,89 @@ test "S2S: one inbound stanza to two draining workers holds one row" {
     drainDeliveryQueue(&w0, &w0_changes);
 
     try std.testing.expectEqual(@as(usize, 1), try offline_store.countMessages("bob@localhost"));
+}
+
+// The routed-facts frame must survive the MPSC hop as well as the initial
+// S2S dispatch: the receiving worker never re-scans the 65-attribute root.
+test "S2S: attribute-limit stanza keeps facts across a cross-worker hop" {
+    const allocator = std.testing.allocator;
+
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    try tmp.dir.makePath("op");
+    const op_path = try tmp.dir.realpathAlloc(allocator, "op");
+    defer allocator.free(op_path);
+    var op_db = try OpBackendMod.Backend.open(op_path, .{});
+    defer op_db.close();
+    var offline_store = GenericOfflineStore(OpBackendType).init(&op_db, allocator);
+
+    var sm = try SessionMap.init(allocator, 2, 0);
+    defer sm.deinit();
+    var delivery_sys = try DeliverySystem.init(allocator, 2);
+    defer delivery_sys.deinit();
+
+    var w1: Server = undefined;
+    try w1.initWithMaxSessions("localhost", "127.0.0.1", 0, allocator, 64);
+    defer w1.deinit();
+    w1.worker_id = 1;
+    try w1.configureSessionMap(&sm);
+    w1.delivery_system = &delivery_sys;
+    w1.offline = &offline_store;
+
+    var w0: Server = undefined;
+    try w0.initWithMaxSessions("localhost", "127.0.0.1", 0, allocator, 64);
+    defer w0.deinit();
+    w0.worker_id = 0;
+    try w0.configureSessionMap(&sm);
+    w0.delivery_system = &delivery_sys;
+    w0.offline = &offline_store;
+
+    const phone_fds = try makeSocketPair();
+    defer posix.close(phone_fds[1]);
+    const phone = try allocator.create(Session);
+    phone.init(phone_fds[0], 6, "localhost", false, allocator);
+    phone.offline_pending = true;
+    phone.stream.setBoundJid(.{ .local = "bob", .domain = "localhost", .resource = "phone" });
+    w0.sessions[6] = phone;
+    _ = try sm.bind(0, w0.sessionToken(6), "bob", "localhost", "phone");
+    sm.setPresenceAvailable("bob", "localhost", "phone", true);
+
+    var stanza_builder: std.ArrayList(u8) = .{};
+    defer stanza_builder.deinit(allocator);
+    try stanza_builder.appendSlice(allocator, "<message from='carol@example.com/res' to='bob@localhost' type='chat' id='boundary-cross'");
+    for (0..60) |i| {
+        var attr_buf: [32]u8 = undefined;
+        const attr = try std.fmt.bufPrint(&attr_buf, " a{d}='v{d}'", .{ i, i });
+        try stanza_builder.appendSlice(allocator, attr);
+    }
+    try stanza_builder.appendSlice(allocator, " xmlns:ext='urn:ext'><ext:child/><body>cross</body></message>");
+    const stanza = stanza_builder.items;
+
+    var w1_changes_buf: [32]posix.Kevent = undefined;
+    var w1_changes = ChangeList.init(&w1_changes_buf);
+    w1.dispatchS2sResponse(.{ .s2s_inbound = .{
+        .from_jid = "carol@example.com/res",
+        .to_jid = "bob@localhost",
+        .stanza_xml = stanza,
+        .stanza_tag = "message",
+        .stanza_namespace = "jabber:server",
+        .stanza_type = "chat",
+        .stanza_id = "boundary-cross",
+    } }, &w1_changes);
+
+    var w0_changes_buf: [32]posix.Kevent = undefined;
+    var w0_changes = ChangeList.init(&w0_changes_buf);
+    drainDeliveryQueue(&w0, &w0_changes);
+
+    try std.testing.expectEqual(@as(usize, 1), try offline_store.countMessages("bob@localhost"));
+    const ptrs = try offline_store.getPointers("bob@localhost");
+    defer offline_store.freePointers(ptrs);
+    try std.testing.expectEqual(@as(usize, 1), ptrs.len);
+    try std.testing.expectEqualStrings("boundary-cross", ptrs[0].stanza_id);
+    const held = try offline_store.getHeldStanza(ptrs[0]);
+    try std.testing.expect(held != null);
+    defer if (held) |h| allocator.free(h);
+    try std.testing.expectEqualStrings(stanza, held.?);
 }
 
 test "N1: two workers draining one bare JID hold a message once" {

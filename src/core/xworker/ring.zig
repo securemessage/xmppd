@@ -271,11 +271,22 @@ pub const BlobBudget = struct {
     /// budget exhaustion, allocation failure, or payloads over
     /// MAX_BLOB_SIZE.
     pub fn produce(self: *BlobBudget, payload: []const u8) !*Blob {
-        if (payload.len > MAX_BLOB_SIZE) {
-            _ = ring_drops_payload.fetchAdd(1, .monotonic);
-            return error.PayloadTooLarge;
+        return self.produceParts(&.{payload});
+    }
+
+    /// Copy concatenated `parts` into one blob without an intermediate
+    /// contiguous serialization. The caller owns the initial transport
+    /// reference and the input slices may go out of scope when this returns.
+    pub fn produceParts(self: *BlobBudget, parts: []const []const u8) !*Blob {
+        var payload_len: usize = 0;
+        for (parts) |part| {
+            if (part.len > MAX_BLOB_SIZE - payload_len) {
+                _ = ring_drops_payload.fetchAdd(1, .monotonic);
+                return error.PayloadTooLarge;
+            }
+            payload_len += part.len;
         }
-        const size: usize = @sizeOf(Blob) + payload.len;
+        const size: usize = @sizeOf(Blob) + payload_len;
         if (self.bytes_in_flight.fetchAdd(size, .acq_rel) + size > self.limit) {
             _ = self.bytes_in_flight.fetchSub(size, .acq_rel);
             _ = blob_budget_denials.fetchAdd(1, .monotonic);
@@ -290,9 +301,13 @@ pub const BlobBudget = struct {
             .charge_refs = std.atomic.Value(u32).init(1),
             .budget = self,
             .alloc = self.allocator,
-            .len = @intCast(payload.len),
+            .len = @intCast(payload_len),
         };
-        @memcpy(raw.ptr[@sizeOf(Blob)..size], payload);
+        var pos: usize = @sizeOf(Blob);
+        for (parts) |part| {
+            @memcpy(raw.ptr[pos .. pos + part.len], part);
+            pos += part.len;
+        }
         return blob;
     }
 };
@@ -776,6 +791,13 @@ pub const DeliverySystem = struct {
     pub fn produceBlob(self: *DeliverySystem, producer_worker: u16, payload: []const u8) !*Blob {
         if (producer_worker >= self.worker_count) return error.InvalidWorker;
         return self.budgets[producer_worker].produce(payload);
+    }
+
+    /// Serialize concatenated parts into one refcounted blob charged to the
+    /// producing worker's budget. The caller owns the returned reference.
+    pub fn produceBlobParts(self: *DeliverySystem, producer_worker: u16, parts: []const []const u8) !*Blob {
+        if (producer_worker >= self.worker_count) return error.InvalidWorker;
+        return self.budgets[producer_worker].produceParts(parts);
     }
 
     /// Enqueue a stanza for delivery to a target worker.

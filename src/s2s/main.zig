@@ -2333,6 +2333,10 @@ fn dispatchInboundStanza(daemon: *S2sDaemon, session: *S2sSession, reader: *XmlR
         .from_jid = fwd_from,
         .to_jid = fwd_to,
         .stanza_xml = stanza_xml,
+        .stanza_tag = session.getStanzaTag(),
+        .stanza_namespace = session.getStanzaNamespace(),
+        .stanza_type = session.getStanzaType(),
+        .stanza_id = session.getStanzaId(),
     } };
 
     // Find next connected client via round-robin
@@ -4541,6 +4545,62 @@ test "S2sDaemon: X1 an inherited extension prefix is bound on the forwarded root
         "<message from='bob@b.example' to='alice@a.example' xmlns:ext='urn:ext'><ext:child ext:a='1'><ext:leaf>exact  bytes</ext:leaf></ext:child></message>",
         msg.s2s_inbound.stanza_xml,
     );
+}
+
+test "S2sDaemon: X1 an attribute-limit stanza keeps validated facts across namespace materialization" {
+    const alloc = std.testing.allocator;
+    var daemon = try S2sDaemon.init(alloc, "a.example");
+    defer daemon.deinit();
+    const peer_fd = try attachInboundSocketpairForTest(&daemon, 0);
+    defer posix.close(peer_fd);
+
+    var ipc_fds: [2]posix.fd_t = undefined;
+    if (std.c.socketpair(std.c.AF.UNIX, std.c.SOCK.STREAM | std.c.SOCK.NONBLOCK, 0, &ipc_fds) != 0) {
+        return error.SocketPairFailed;
+    }
+    defer posix.close(ipc_fds[1]);
+    daemon.ipc.clients[0] = .{
+        .fd = ipc_fds[0],
+        .alloc = alloc,
+        .active = true,
+    };
+
+    var scratch: [8]posix.Kevent = undefined;
+    var batch = ChangeList.init(&scratch);
+    const stream_open = "<stream:stream xmlns='jabber:server' xmlns:stream='http://etherx.jabber.org/streams' xmlns:ext='urn:ext' from='b.example' to='a.example' version='1.0'>";
+    try feedInboundForTest(&daemon, &batch, peer_fd, stream_open);
+    daemon.getInbound(0).?.stream.setAuthenticated();
+    try std.testing.expect(daemon.getInbound(0).?.addAuthenticatedDomain("b.example"));
+
+    // from/to/type/id plus 60 extension attributes are exactly the ingress
+    // reader's 64-attribute acceptance boundary. Materializing the inherited
+    // ext binding then creates a 65-attribute root on the IPC payload.
+    var stanza_builder: std.ArrayList(u8) = .{};
+    defer stanza_builder.deinit(alloc);
+    var expected_builder: std.ArrayList(u8) = .{};
+    defer expected_builder.deinit(alloc);
+    const root_open = "<message from='bob@b.example' to='alice@a.example' type='chat' id='boundary&#x31;'";
+    try stanza_builder.appendSlice(alloc, root_open);
+    try expected_builder.appendSlice(alloc, root_open);
+    for (0..60) |i| {
+        var attr_buf: [32]u8 = undefined;
+        const attr = try std.fmt.bufPrint(&attr_buf, " a{d}='v{d}'", .{ i, i });
+        try stanza_builder.appendSlice(alloc, attr);
+        try expected_builder.appendSlice(alloc, attr);
+    }
+    try stanza_builder.appendSlice(alloc, "><ext:child/><body>federated</body></message>");
+    try expected_builder.appendSlice(alloc, " xmlns:ext='urn:ext'><ext:child/><body>federated</body></message>");
+
+    try feedInboundForTest(&daemon, &batch, peer_fd, stanza_builder.items);
+
+    const ipc = daemon.ipc.getClient(0).?;
+    const frame = (try protocol.parseFrame(ipc.unsentBytes())) orelse return error.NoIPCFrame;
+    const msg = try protocol.decode(frame.payload);
+    try std.testing.expectEqualStrings(expected_builder.items, msg.s2s_inbound.stanza_xml);
+    try std.testing.expectEqualStrings("message", msg.s2s_inbound.stanza_tag);
+    try std.testing.expectEqualStrings("jabber:server", msg.s2s_inbound.stanza_namespace);
+    try std.testing.expectEqualStrings("chat", msg.s2s_inbound.stanza_type);
+    try std.testing.expectEqualStrings("boundary1", msg.s2s_inbound.stanza_id);
 }
 
 test "S2sDaemon: X1 an extension binding spelled stream survives an alternate stream root prefix" {
