@@ -1679,6 +1679,11 @@ test "Server: a cross-worker delivery to a resumable session shares the ring blo
     c2s_sm.smIdMapInsert(&server, &target.sm_id, 5);
     try sm.bind(0, server.sessionToken(5), "bob", "localhost", "desktop");
 
+    // Retention must be reference-only. If the queue copies the payload,
+    // this allocator refuses the copy and the session is marked for teardown.
+    var retention_failing = std.testing.FailingAllocator.init(allocator, .{ .fail_index = 0 });
+    queue.allocator = retention_failing.allocator();
+
     const payload = "<message from='alice@localhost/mobile' to='bob@localhost' id='s1' type='chat'><body>live</body></message>";
     try delivery_sys.deliver(0, 0, server.sessionToken(5), payload);
 
@@ -1697,6 +1702,87 @@ test "Server: a cross-worker delivery to a resumable session shares the ring blo
     try std.testing.expectEqual(@as(u32, 0), entry.charge_refs.load(.monotonic));
     try std.testing.expectEqual(@as(u64, 0), delivery_sys.budgets[0].bytes_in_flight.load(.monotonic));
     try std.testing.expectEqualStrings(payload, entry.bytes());
+    try std.testing.expect(!target.sm_overflow);
+}
+
+// C11: routed S2S metadata rides outside the stanza bytes, so the SM
+// replay queue can retain the same refcounted XML blob without copying it.
+test "Server: routed S2S delivery to a resumable session shares the XML blob" {
+    const allocator = std.testing.allocator;
+
+    var sm = try SessionMap.init(allocator, 2, 0);
+    defer sm.deinit();
+    var delivery_sys = try DeliverySystem.init(allocator, 2);
+    defer delivery_sys.deinit();
+
+    var consumer: Server = undefined;
+    try consumer.initWithMaxSessions("localhost", "127.0.0.1", 0, allocator, 64);
+    defer consumer.deinit();
+    consumer.worker_id = 0;
+    try consumer.configureSessionMap(&sm);
+    consumer.delivery_system = &delivery_sys;
+
+    var producer: Server = undefined;
+    try producer.initWithMaxSessions("localhost", "127.0.0.1", 0, allocator, 64);
+    defer producer.deinit();
+    producer.worker_id = 1;
+    try producer.configureSessionMap(&sm);
+    producer.delivery_system = &delivery_sys;
+
+    const fds = try makeSocketPair();
+    defer posix.close(fds[1]);
+    const target = try allocator.create(Session);
+    target.init(fds[0], 5, "localhost", false, allocator);
+    target.stream.setBoundJid(xmpp.Jid.parse("bob@localhost/desktop") catch null);
+    target.sm_enabled = true;
+    target.sm_detached = true;
+    target.sm_resume_enabled = true;
+    target.sm_detach_time = sm_state.monotonicSeconds();
+    target.sm_id_len = sm_state.SM_ID_HEX_LEN;
+    const sm_id = "11112222333344445555666677778888";
+    @memcpy(&target.sm_id, sm_id);
+    const queue = try allocator.create(sm_state.SmUnackedQueue);
+    queue.* = sm_state.SmUnackedQueue.init(allocator, sm_state.DEFAULT_MAX_UNACKED_BYTES);
+    queue.base_seq = 1;
+    target.sm_unacked = queue;
+    consumer.sessions[5] = target;
+    consumer.detached_count = 1;
+    c2s_sm.smIdMapInsert(&consumer, &target.sm_id, 5);
+    try sm.bind(0, consumer.sessionToken(5), "bob", "localhost", "desktop");
+
+    // Once the transport accepted the stanza there is no correct allocation
+    // failure left to report. Any queue copy attempt is refused here and must
+    // not happen at all.
+    var retention_failing = std.testing.FailingAllocator.init(allocator, .{ .fail_index = 0 });
+    queue.allocator = retention_failing.allocator();
+
+    const payload = "<message from='carol@example.com/res' to='bob@localhost/desktop' id='s2s-retain' type='chat'><body>federated</body></message>";
+    var producer_change_buf: [16]posix.Kevent = undefined;
+    var producer_changes = ChangeList.init(&producer_change_buf);
+    producer.dispatchS2sResponse(.{ .s2s_inbound = .{
+        .from_jid = "carol@example.com/res",
+        .to_jid = "bob@localhost/desktop",
+        .stanza_xml = payload,
+        .stanza_tag = "message",
+        .stanza_namespace = "jabber:server",
+        .stanza_type = "chat",
+        .stanza_id = "s2s-retain",
+    } }, &producer_changes);
+
+    var change_buf: [16]posix.Kevent = undefined;
+    var changes = ChangeList.init(&change_buf);
+    drainDeliveryQueue(&consumer, &changes);
+
+    // The queue entry is the producer's XML blob after the ring released its
+    // transport reference: one live retention reference, no copy, no charge.
+    try std.testing.expectEqual(@as(u32, 1), queue.count);
+    const entry = queue.entries[queue.head].?;
+    try std.testing.expect(entry.budget == &delivery_sys.budgets[1]);
+    try std.testing.expectEqual(@as(u32, 1), entry.refs.load(.monotonic));
+    try std.testing.expectEqual(@as(u32, 0), entry.charge_refs.load(.monotonic));
+    try std.testing.expectEqual(@as(u64, 0), delivery_sys.budgets[1].bytes_in_flight.load(.monotonic));
+    try std.testing.expectEqualStrings(payload, entry.bytes());
+    try std.testing.expect(!target.sm_overflow);
 }
 
 // C11: live SM retention is charged to the holding session, never the
