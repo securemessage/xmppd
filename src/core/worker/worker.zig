@@ -2440,7 +2440,7 @@ pub const Server = struct {
                             // Carry this dispatch's token: the receiving worker holds
                             // under the same identity, so the store writes one row
                             // whichever worker reaches it first. Validated routing
-                            // facts ride in an internal frame because namespace
+                            // facts ride outside the blob's XML view because namespace
                             // reconstruction can make the serialized root exceed
                             // the receiver's attribute scan.
                             if (ctx.m.stanza_tag.len != 0) {
@@ -2454,9 +2454,9 @@ pub const Server = struct {
                                 };
                                 var routed_header: [routed_payload_mod.header_len]u8 = undefined;
                                 routed_payload_mod.writeHeader(&routed_header, facts);
-                                var routed_parts: [routed_payload_mod.part_count][]const u8 = undefined;
-                                routed_payload_mod.fillParts(&routed_parts, &routed_header, facts, ctx.m.stanza_xml);
-                                const blob = ds.produceBlobParts(srv.worker_id, &routed_parts) catch {
+                                var routed_parts: [routed_payload_mod.aux_part_count][]const u8 = undefined;
+                                routed_payload_mod.fillAuxParts(&routed_parts, &routed_header, facts);
+                                const blob = ds.produceBlobPartsWithAux(srv.worker_id, &.{ctx.m.stanza_xml}, &routed_parts) catch {
                                     _ = delivery_queue_mod.cross_worker_drops.fetchAdd(1, .monotonic);
                                     return;
                                 };

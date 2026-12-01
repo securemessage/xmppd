@@ -102,8 +102,8 @@ pub const SmUnackedQueue = struct {
     /// is owned by one worker thread at a time (a resume handoff moves
     /// the whole object).
     allocator: std.mem.Allocator,
-    /// Retained payload bytes (`blob.len` summed over entries). Charged
-    /// on push, refunded on ack, discard or drain.
+    /// Retained allocation bytes (`blob.retentionLen()` summed over
+    /// entries). Charged on push, refunded on ack, discard or drain.
     bytes: u64 = 0,
     /// Per-session bound on `bytes` ([core] sm_max_unacked_bytes). A
     /// refusal fails this session only; shared multicast payloads count
@@ -119,7 +119,7 @@ pub const SmUnackedQueue = struct {
         while (i < self.count) : (i += 1) {
             const idx = (self.head + i) % UNACKED_CAPACITY;
             if (self.entries[idx]) |blob| {
-                self.bytes -= blob.len;
+                self.bytes -= blob.retentionLen();
                 blob.releaseRetention();
                 self.entries[idx] = null;
             }
@@ -156,18 +156,19 @@ pub const SmUnackedQueue = struct {
         self.entries[self.tail] = blob;
         self.tail = (self.tail + 1) % UNACKED_CAPACITY;
         self.count += 1;
-        self.bytes += blob.len;
+        self.bytes += blob.retentionLen();
         return result;
     }
 
     /// Buffer a retention reference on an existing blob instead of
     /// copying (C11): ring-slot payloads and handoff bundles share the
-    /// one allocation. The entry charges `blob.len` to this queue's own
-    /// bound; the producing worker's transport charge ends with the last
-    /// transport reference and is never extended by SM retention.
+    /// one allocation. The entry charges the bytes that allocation keeps
+    /// alive to this queue's own bound; the producing worker's transport
+    /// charge ends with the last transport reference and is never extended
+    /// by SM retention.
     pub fn pushBlob(self: *SmUnackedQueue, blob: *delivery_queue.Blob) PushResult {
-        if (self.bytes + blob.len > self.byte_limit) {
-            log.warn("SM unacked queue: byte bound reached ({d} + {d} > {d})", .{ self.bytes, blob.len, self.byte_limit });
+        if (self.bytes + blob.retentionLen() > self.byte_limit) {
+            log.warn("SM unacked queue: byte bound reached ({d} + {d} > {d})", .{ self.bytes, blob.retentionLen(), self.byte_limit });
             return .bytes_refused;
         }
         const result = self.evictForPush();
@@ -175,7 +176,7 @@ pub const SmUnackedQueue = struct {
         self.entries[self.tail] = blob;
         self.tail = (self.tail + 1) % UNACKED_CAPACITY;
         self.count += 1;
-        self.bytes += blob.len;
+        self.bytes += blob.retentionLen();
         return result;
     }
 
@@ -246,7 +247,7 @@ pub const SmUnackedQueue = struct {
     fn discardHead(self: *SmUnackedQueue) void {
         if (self.count == 0) return;
         if (self.entries[self.head]) |blob| {
-            self.bytes -= blob.len;
+            self.bytes -= blob.retentionLen();
             blob.releaseRetention();
             self.entries[self.head] = null;
         }

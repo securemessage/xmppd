@@ -240,10 +240,19 @@ pub fn drainDeliveryQueue(self: *Server, changes: *ChangeList) void {
             const local_session_id = target.index;
 
             // S2S producers can attach facts validated before namespace
-            // reconstruction. The internal frame is stripped here; every
-            // hold, replay and client write uses only the stanza bytes.
-            const routed = routed_payload_mod.decode(payload);
-            const stanza_payload = if (routed) |r| r.stanza_xml else payload;
+            // reconstruction. They ride behind the blob's XML view, so every
+            // hold, replay and client write already sees only stanza bytes.
+            var routed: ?routed_payload_mod.Facts = null;
+            if (c.queue.current_slot_blob) |slot_blob| {
+                const aux = slot_blob.auxBytes();
+                if (aux.len != 0) {
+                    routed = routed_payload_mod.decodeAux(aux) orelse {
+                        log.warn("cross-worker delivery has malformed routed-facts auxiliary data; dropping", .{});
+                        return;
+                    };
+                }
+            }
+            const stanza_payload = payload;
             var parsed_parts: ?stanza_facts.StanzaParts = null;
             defer if (parsed_parts) |*p| p.deinit(c.server.allocator);
             var is_message = false;
@@ -324,9 +333,9 @@ pub fn drainDeliveryQueue(self: *Server, changes: *ChangeList) void {
             // stanzaBlob() covers the T153 detached case itself: it tracks
             // for resume replay and reports tracked_detached. A resumable
             // target stores the ring slot's blob, not a private copy (C11).
-            // A routed frame cannot share its blob because those bytes include
-            // the internal header; the stripped stanza is copied instead.
-            const shared_blob: ?*delivery_queue_mod.Blob = if (routed == null) c.queue.current_slot_blob else null;
+            // Routing facts live outside the blob's XML view, so routed S2S
+            // payloads share the same allocation-free retention path.
+            const shared_blob: ?*delivery_queue_mod.Blob = c.queue.current_slot_blob;
             if (target_session.stanzaBlob(stanza_payload, shared_blob) == .failed_closed) return;
         }
     }.handle);
@@ -1782,6 +1791,8 @@ test "Server: routed S2S delivery to a resumable session shares the XML blob" {
     try std.testing.expectEqual(@as(u32, 0), entry.charge_refs.load(.monotonic));
     try std.testing.expectEqual(@as(u64, 0), delivery_sys.budgets[1].bytes_in_flight.load(.monotonic));
     try std.testing.expectEqualStrings(payload, entry.bytes());
+    try std.testing.expect(entry.retentionLen() > entry.len);
+    try std.testing.expectEqual(@as(u64, entry.retentionLen()), queue.bytes);
     try std.testing.expect(!target.sm_overflow);
 }
 
@@ -2683,8 +2694,9 @@ test "S2S: one inbound stanza to two draining workers holds one row" {
     try std.testing.expectEqual(@as(usize, 1), try offline_store.countMessages("bob@localhost"));
 }
 
-// The routed-facts frame must survive the MPSC hop as well as the initial
-// S2S dispatch: the receiving worker never re-scans the 65-attribute root.
+// The routed-facts auxiliary metadata must survive the MPSC hop as well as
+// the initial S2S dispatch: the receiving worker never re-scans the
+// 65-attribute root.
 test "S2S: attribute-limit stanza keeps facts across a cross-worker hop" {
     const allocator = std.testing.allocator;
 

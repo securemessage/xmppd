@@ -651,8 +651,8 @@ pub fn drainSmUnackedTick(server: *Server) void {
         } else {
             drainOneUnacked(server, blob, node.recipient[0..node.recipient_len], now);
         }
-        node.queue.bytes -= blob.len;
-        server.sm_drain_parked_bytes -= blob.len;
+        node.queue.bytes -= blob.retentionLen();
+        server.sm_drain_parked_bytes -= blob.retentionLen();
         blob.releaseRetention();
     }
     if (server.sm_drain_head != null) {
