@@ -149,8 +149,10 @@ pub const DeliveryClass = enum(u8) {
 };
 
 /// A refcounted payload shared between ring slots, room mailboxes, SM
-/// replay queues and actor retry lists (ADR-3). One allocation: header
-/// followed by `len` payload bytes.
+/// replay queues and actor retry lists (ADR-3). One allocation: header,
+/// `len` payload-view bytes, then `aux_len` internal auxiliary bytes.
+/// The auxiliary region travels with transport but is outside the payload
+/// view delivered to clients or replayed by SM.
 ///
 /// References come in two kinds. Transport references (ring slots, room
 /// mailbox entries, actor retries and the producer's own handle) carry
@@ -159,8 +161,8 @@ pub const DeliveryClass = enum(u8) {
 /// reference ends, whoever still holds the bytes. Retention references
 /// (SM unacked entries, resume handoff bundles) keep the allocation
 /// alive with no copy and no producer charge; the holding session pays
-/// for them on its own bound. The last release of either kind frees the
-/// allocation through `alloc`.
+/// for the retained allocation on its own bound. The last release of
+/// either kind frees the allocation through `alloc`.
 pub const Blob = struct {
     /// Open references of both kinds.
     refs: std.atomic.Value(u32),
@@ -174,14 +176,39 @@ pub const Blob = struct {
     /// Allocator that made this allocation. Recorded on the blob so the
     /// last release frees correctly on any thread.
     alloc: std.mem.Allocator,
-    /// Payload length in bytes.
+    /// Payload length in bytes. This is the refcounted view handed to
+    /// transport consumers and SM replay retention.
     len: u32,
+    /// Internal auxiliary byte length. Auxiliary bytes live after the
+    /// payload view in the same allocation (routing facts for an S2S stanza);
+    /// they are transported and budgeted with the blob but are never part of
+    /// the XML view SM retains.
+    aux_len: u32,
 
     /// Payload bytes, which live immediately after the header in the same
     /// allocation. Never call after the last release.
     pub fn bytes(self: *Blob) []u8 {
         const raw: [*]u8 = @ptrCast(self);
         return raw[@sizeOf(Blob) .. @sizeOf(Blob) + self.len];
+    }
+
+    /// Auxiliary bytes trailing the payload view. The ring uses them for
+    /// internal routing metadata; they are not client-visible stanza bytes.
+    pub fn auxBytes(self: *Blob) []u8 {
+        const raw: [*]u8 = @ptrCast(self);
+        const start = @sizeOf(Blob) + self.len;
+        return raw[start .. start + self.aux_len];
+    }
+
+    /// Bytes physically kept alive by a retention reference. Auxiliary
+    /// bytes are not replayable payload, but they share the allocation and
+    /// therefore count against the holder's memory bound.
+    pub fn retentionLen(self: *const Blob) u32 {
+        return self.len + self.aux_len;
+    }
+
+    fn storageLen(self: *const Blob) usize {
+        return @as(usize, self.retentionLen());
     }
 
     /// Take a transport reference (a new slot, mailbox entry or actor
@@ -207,7 +234,7 @@ pub const Blob = struct {
         const prev = self.charge_refs.fetchSub(1, .acq_rel);
         std.debug.assert(prev > 0);
         if (prev == 1) {
-            const size = @sizeOf(Blob) + self.len;
+            const size = @sizeOf(Blob) + self.storageLen();
             _ = self.budget.?.bytes_in_flight.fetchSub(size, .acq_rel);
         }
         self.releaseRef();
@@ -221,7 +248,7 @@ pub const Blob = struct {
     fn releaseRef(self: *Blob) void {
         if (self.refs.fetchSub(1, .acq_rel) != 1) return;
         std.debug.assert(self.charge_refs.load(.acquire) == 0);
-        const size = @sizeOf(Blob) + self.len;
+        const size = @sizeOf(Blob) + self.storageLen();
         const raw: [*]align(@alignOf(Blob)) u8 = @ptrCast(@alignCast(self));
         self.alloc.free(raw[0..size]);
     }
@@ -246,6 +273,7 @@ pub const Blob = struct {
             .budget = null,
             .alloc = allocator,
             .len = @intCast(payload.len),
+            .aux_len = 0,
         };
         @memcpy(raw.ptr[@sizeOf(Blob)..size], payload);
         return blob;
@@ -271,11 +299,41 @@ pub const BlobBudget = struct {
     /// budget exhaustion, allocation failure, or payloads over
     /// MAX_BLOB_SIZE.
     pub fn produce(self: *BlobBudget, payload: []const u8) !*Blob {
-        if (payload.len > MAX_BLOB_SIZE) {
-            _ = ring_drops_payload.fetchAdd(1, .monotonic);
-            return error.PayloadTooLarge;
+        return self.produceParts(&.{payload});
+    }
+
+    /// Copy concatenated `parts` into one blob without an intermediate
+    /// contiguous serialization. The caller owns the initial transport
+    /// reference and the input slices may go out of scope when this returns.
+    pub fn produceParts(self: *BlobBudget, parts: []const []const u8) !*Blob {
+        return self.producePartsWithAux(parts, &.{});
+    }
+
+    /// Copy concatenated payload parts into the blob's public view and
+    /// concatenated auxiliary parts behind that view in the same allocation.
+    /// The full allocation is transport-budgeted and capped, while `bytes()`
+    /// exposes only the payload view. This lets internal routing facts cross
+    /// the ring without becoming bytes an SM queue would have to strip or copy.
+    pub fn producePartsWithAux(self: *BlobBudget, parts: []const []const u8, aux_parts: []const []const u8) !*Blob {
+        var payload_len: usize = 0;
+        for (parts) |part| {
+            if (part.len > MAX_BLOB_SIZE - payload_len) {
+                _ = ring_drops_payload.fetchAdd(1, .monotonic);
+                return error.PayloadTooLarge;
+            }
+            payload_len += part.len;
         }
-        const size: usize = @sizeOf(Blob) + payload.len;
+        var storage_len: usize = payload_len;
+        var aux_len: usize = 0;
+        for (aux_parts) |part| {
+            if (part.len > MAX_BLOB_SIZE - storage_len) {
+                _ = ring_drops_payload.fetchAdd(1, .monotonic);
+                return error.PayloadTooLarge;
+            }
+            aux_len += part.len;
+            storage_len += part.len;
+        }
+        const size: usize = @sizeOf(Blob) + storage_len;
         if (self.bytes_in_flight.fetchAdd(size, .acq_rel) + size > self.limit) {
             _ = self.bytes_in_flight.fetchSub(size, .acq_rel);
             _ = blob_budget_denials.fetchAdd(1, .monotonic);
@@ -290,9 +348,18 @@ pub const BlobBudget = struct {
             .charge_refs = std.atomic.Value(u32).init(1),
             .budget = self,
             .alloc = self.allocator,
-            .len = @intCast(payload.len),
+            .len = @intCast(payload_len),
+            .aux_len = @intCast(aux_len),
         };
-        @memcpy(raw.ptr[@sizeOf(Blob)..size], payload);
+        var pos: usize = @sizeOf(Blob);
+        for (parts) |part| {
+            @memcpy(raw.ptr[pos .. pos + part.len], part);
+            pos += part.len;
+        }
+        for (aux_parts) |part| {
+            @memcpy(raw.ptr[pos .. pos + part.len], part);
+            pos += part.len;
+        }
         return blob;
     }
 };
@@ -778,6 +845,20 @@ pub const DeliverySystem = struct {
         return self.budgets[producer_worker].produce(payload);
     }
 
+    /// Serialize concatenated parts into one refcounted blob charged to the
+    /// producing worker's budget. The caller owns the returned reference.
+    pub fn produceBlobParts(self: *DeliverySystem, producer_worker: u16, parts: []const []const u8) !*Blob {
+        if (producer_worker >= self.worker_count) return error.InvalidWorker;
+        return self.budgets[producer_worker].produceParts(parts);
+    }
+
+    /// Serialize payload parts into the blob view and auxiliary parts behind
+    /// it in one charged allocation. The caller owns the returned reference.
+    pub fn produceBlobPartsWithAux(self: *DeliverySystem, producer_worker: u16, parts: []const []const u8, aux_parts: []const []const u8) !*Blob {
+        if (producer_worker >= self.worker_count) return error.InvalidWorker;
+        return self.budgets[producer_worker].producePartsWithAux(parts, aux_parts);
+    }
+
     /// Enqueue a stanza for delivery to a target worker.
     /// Handles coalesced signaling — only wakes the target if it's idle.
     pub fn deliver(
@@ -1178,6 +1259,28 @@ test "Blob: a slot's reference outlives the producer's" {
     try std.testing.expectEqual(@as(usize, 1), seen);
     // The drain released the last reference: the byte charge went home.
     try std.testing.expectEqual(@as(u64, 0), budget.bytes_in_flight.load(.acquire));
+}
+
+test "Blob: auxiliary bytes stay outside the refcounted payload view" {
+    var budget = BlobBudget{ .allocator = std.testing.allocator, .limit = BlobBudget.DEFAULT_LIMIT };
+    const payload = "<message><body>xml</body></message>";
+    const aux_parts = [_][]const u8{ "facts-", "v2" };
+    const blob = try budget.producePartsWithAux(&.{payload}, &aux_parts);
+
+    const storage_size = @sizeOf(Blob) + payload.len + aux_parts[0].len + aux_parts[1].len;
+    try std.testing.expectEqual(@as(u64, storage_size), budget.bytes_in_flight.load(.acquire));
+    try std.testing.expectEqual(@as(usize, blob.retentionLen()), payload.len + aux_parts[0].len + aux_parts[1].len);
+    try std.testing.expectEqualStrings(payload, blob.bytes());
+    try std.testing.expectEqualStrings("facts-v2", blob.auxBytes());
+
+    // A retention reference survives the end of transport without extending
+    // the producer's charge; the final release frees the single allocation.
+    blob.retain();
+    blob.release();
+    try std.testing.expectEqual(@as(u64, 0), budget.bytes_in_flight.load(.acquire));
+    try std.testing.expectEqual(@as(u32, 1), blob.refs.load(.acquire));
+    try std.testing.expectEqualStrings(payload, blob.bytes());
+    blob.releaseRetention();
 }
 
 test "Blob: budget denial is counted and fail-closed" {

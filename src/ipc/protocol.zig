@@ -394,6 +394,13 @@ pub const S2sInbound = struct {
     to_jid: []const u8,
     /// Full serialized stanza XML.
     stanza_xml: []const u8,
+    /// Root facts validated by the S2S XML reader before any namespace
+    /// reconstruction. An empty stanza_tag means the sender did not carry
+    /// metadata and the receiver parses the serialized root instead.
+    stanza_tag: []const u8 = "",
+    stanza_namespace: []const u8 = "",
+    stanza_type: []const u8 = "",
+    stanza_id: []const u8 = "",
 };
 
 pub const S2sDeliveryFailed = struct {
@@ -1039,6 +1046,10 @@ test "S2sInbound encode/decode roundtrip" {
         .from_jid = "carol@remote.example",
         .to_jid = "dave@local.example",
         .stanza_xml = stanza,
+        .stanza_tag = "message",
+        .stanza_namespace = "jabber:server",
+        .stanza_type = "chat",
+        .stanza_id = "boundary&1",
     } };
 
     const written = try encode(msg, &buf);
@@ -1048,6 +1059,32 @@ test "S2sInbound encode/decode roundtrip" {
     try std.testing.expectEqualStrings("carol@remote.example", d.from_jid);
     try std.testing.expectEqualStrings("dave@local.example", d.to_jid);
     try std.testing.expectEqualStrings(stanza, d.stanza_xml);
+    try std.testing.expectEqualStrings("message", d.stanza_tag);
+    try std.testing.expectEqualStrings("jabber:server", d.stanza_namespace);
+    try std.testing.expectEqualStrings("chat", d.stanza_type);
+    try std.testing.expectEqualStrings("boundary&1", d.stanza_id);
+}
+
+test "S2sInbound decodes a pre-metadata frame with empty routing facts" {
+    const stanza = "<message from='carol@remote.example' to='dave@local.example'/>";
+    const fields = [_][]const u8{ "carol@remote.example", "dave@local.example", stanza };
+    var payload: [512]u8 = undefined;
+    var pos: usize = 0;
+    payload[pos] = @intFromEnum(Tag.s2s_inbound);
+    pos += 1;
+    for (fields) |field| {
+        std.mem.writeInt(u16, payload[pos..][0..2], @intCast(field.len), .little);
+        pos += 2;
+        @memcpy(payload[pos .. pos + field.len], field);
+        pos += field.len;
+    }
+
+    const d = (try decode(payload[0..pos])).s2s_inbound;
+    try std.testing.expectEqualStrings(stanza, d.stanza_xml);
+    try std.testing.expectEqualStrings("", d.stanza_tag);
+    try std.testing.expectEqualStrings("", d.stanza_namespace);
+    try std.testing.expectEqualStrings("", d.stanza_type);
+    try std.testing.expectEqualStrings("", d.stanza_id);
 }
 
 test "S2sDeliveryFailed encode/decode roundtrip" {

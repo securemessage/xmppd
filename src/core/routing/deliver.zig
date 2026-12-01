@@ -52,6 +52,7 @@ const OpBackendMod = @import("op_backend");
 const OpBackendType = OpBackendMod.Backend;
 const ArchiveBackendMod = @import("archive_backend");
 const router = @import("router.zig");
+const routed_payload_mod = @import("routed_payload.zig");
 const muc_actor = @import("../muc/actor.zig");
 
 const log = std.log.scoped(.xmppd);
@@ -139,14 +140,7 @@ fn bounceCrossWorkerUnavailable(
 ) void {
     _ = changes; // Sends dirty-link the conn for the batch-tail flush (ADR-2).
     const sm = self.session_map orelse return;
-    // sender_wire is the raw on-wire attribute, still entity-encoded.
-    var sender_buf: [512]u8 = undefined;
-    var sender_fbs = std.io.fixedBufferStream(&sender_buf);
-    xml.decodeWrite(sender_fbs.writer(), sender_wire) catch {
-        log.warn("cross-worker bounce dropped: sender attribute does not decode", .{});
-        return;
-    };
-    const sender_full = sender_fbs.getWritten();
+    const sender_full = sender_wire;
     const sender = xmpp.Jid.parse(sender_full) catch {
         log.warn("cross-worker bounce for {s} dropped: unparsable sender", .{sender_full});
         return;
@@ -244,7 +238,40 @@ pub fn drainDeliveryQueue(self: *Server, changes: *ChangeList) void {
             // scan. A token minted for a freed-then-reused slot fails here.
             const target_session = c.server.sessionForEventToken(target) orelse return;
             const local_session_id = target.index;
-            const parts = stanza_facts.extractStanzaParts(payload);
+
+            // S2S producers can attach facts validated before namespace
+            // reconstruction. They ride behind the blob's XML view, so every
+            // hold, replay and client write already sees only stanza bytes.
+            var routed: ?routed_payload_mod.Facts = null;
+            if (c.queue.current_slot_blob) |slot_blob| {
+                const aux = slot_blob.auxBytes();
+                if (aux.len != 0) {
+                    routed = routed_payload_mod.decodeAux(aux) orelse {
+                        log.warn("cross-worker delivery has malformed routed-facts auxiliary data; dropping", .{});
+                        return;
+                    };
+                }
+            }
+            const stanza_payload = payload;
+            var parsed_parts: ?stanza_facts.StanzaParts = null;
+            defer if (parsed_parts) |*p| p.deinit(c.server.allocator);
+            var is_message = false;
+            var msg_type: []const u8 = "";
+            var msg_id: []const u8 = "";
+            if (routed) |r| {
+                const in_stanza_ns = std.mem.eql(u8, r.stanza_namespace, xml.ns.server) or
+                    std.mem.eql(u8, r.stanza_namespace, xml.ns.client);
+                is_message = in_stanza_ns and std.mem.eql(u8, r.stanza_tag, "message");
+                msg_type = r.stanza_type;
+                msg_id = r.stanza_id;
+            } else {
+                parsed_parts = stanza_facts.extractStanzaParts(c.server.allocator, stanza_payload) catch return;
+                const facts = &parsed_parts.?;
+                is_message = facts.is_message;
+                msg_type = facts.msg_type;
+                msg_id = facts.msg_id;
+            }
+
             // XEP-0280 sections 2 and 7: a carbon copy reaches only a
             // Carbons-enabled resource, live or not at all. The producer
             // tags the slot so the same per-session policy the local
@@ -265,15 +292,23 @@ pub fn drainDeliveryQueue(self: *Server, changes: *ChangeList) void {
             // message pushed into its replay queue would be replayed
             // ahead of that tail (H3). The c2s router orders them the
             // same way.
-            if (target_session.offline_pending and !is_carbon and parts.is_message and !std.mem.eql(u8, parts.msg_type, "error")) {
-                const hold_id = if (parts.msg_id.len > 0) parts.msg_id else "offline";
+            if (target_session.offline_pending and !is_carbon and is_message and !std.mem.eql(u8, msg_type, "error")) {
+                const hold_id = if (msg_id.len > 0) msg_id else "offline";
                 // Stamp the producer's receipt time, not the time a busy
                 // consumer worker got to the slot.
                 const timestamp: u64 = if (c.queue.current_slot_receipt_ts != 0)
                     c.queue.current_slot_receipt_ts
                 else
                     @intCast(std.time.timestamp());
-                const from_jid = stanza_facts.extractAttrValue(payload, "from");
+                var from_attr: stanza_facts.AttrValue = .{};
+                defer from_attr.deinit(c.server.allocator);
+                var from_jid: []const u8 = "";
+                if (routed) |r| {
+                    from_jid = r.from_jid;
+                } else {
+                    from_attr = stanza_facts.extractAttrValue(c.server.allocator, stanza_payload, "from") catch return;
+                    from_jid = from_attr.value;
+                }
                 const bound = target_session.stream.bound_jid orelse {
                     log.warn("cross-worker message to session {d} has no bound recipient for its offline hold", .{local_session_id});
                     return;
@@ -287,18 +322,21 @@ pub fn drainDeliveryQueue(self: *Server, changes: *ChangeList) void {
                     c.queue.current_slot_token
                 else
                     c.server.mintHoldToken();
-                if (holdBehindOfflineTail(c.server, target_session, bound.local, bound.domain, from_jid, hold_id, timestamp, payload, token)) return;
+                if (holdBehindOfflineTail(c.server, target_session, bound.local, bound.domain, from_jid, hold_id, timestamp, stanza_payload, token)) return;
                 // The stanza can neither be held nor sent without
                 // overtaking the draining tail. Tell the sender rather
                 // than dropping it (H2), as the c2s router does.
                 log.warn("cross-worker message to session {d} not held, bouncing to the sender", .{local_session_id});
-                bounceCrossWorkerUnavailable(c.server, from_jid, target_session.stream.boundBare(), parts.msg_id, "message", c.changes);
+                bounceCrossWorkerUnavailable(c.server, from_jid, target_session.stream.boundBare(), msg_id, "message", c.changes);
                 return;
             }
             // stanzaBlob() covers the T153 detached case itself: it tracks
             // for resume replay and reports tracked_detached. A resumable
             // target stores the ring slot's blob, not a private copy (C11).
-            if (target_session.stanzaBlob(payload, c.queue.current_slot_blob) == .failed_closed) return;
+            // Routing facts live outside the blob's XML view, so routed S2S
+            // payloads share the same allocation-free retention path.
+            const shared_blob: ?*delivery_queue_mod.Blob = c.queue.current_slot_blob;
+            if (target_session.stanzaBlob(stanza_payload, shared_blob) == .failed_closed) return;
         }
     }.handle);
 }
@@ -1271,6 +1309,149 @@ test "Server: E2b an inbound S2S stanza for an offline user holds its payload" {
     try std.testing.expectEqual(@as(usize, 1), try offline_store.countMessages("bob@localhost"));
 }
 
+test "Server: valid non-canonical inbound S2S message is held offline" {
+    const allocator = std.testing.allocator;
+
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    try tmp.dir.makePath("op");
+    var dir_path: [std.fs.max_path_bytes]u8 = undefined;
+    const dir = try tmp.dir.realpath(".", &dir_path);
+    var sock_buf: [std.fs.max_path_bytes]u8 = undefined;
+    const sock_path = try std.fmt.bufPrint(&sock_buf, "{s}/s2s.sock", .{dir});
+
+    const op_path = try tmp.dir.realpathAlloc(allocator, "op");
+    defer allocator.free(op_path);
+    var op_db = try OpBackendMod.Backend.open(op_path, .{});
+    defer op_db.close();
+    var offline_store = GenericOfflineStore(OpBackendType).init(&op_db, allocator);
+
+    var sm = try SessionMap.init(allocator, 2, 0);
+    defer sm.deinit();
+    var delivery_sys = try DeliverySystem.init(allocator, 1);
+    defer delivery_sys.deinit();
+
+    var listener = try TestIpcListener.init(sock_path);
+    defer listener.deinit();
+
+    var server: Server = undefined;
+    try server.initWithMaxSessions("localhost", "127.0.0.1", 0, allocator, 64);
+    defer server.deinit();
+    server.worker_id = 0;
+    try server.configureSessionMap(&sm);
+    server.delivery_system = &delivery_sys;
+    server.offline = &offline_store;
+    try server.configureS2s(sock_path);
+
+    const daemon_fd = try posix.accept(listener.fd, null, null, posix.SOCK.NONBLOCK);
+    defer posix.close(daemon_fd);
+    try drainS2sWorkerHello(daemon_fd);
+
+    const stanza = "<message\nfrom='carol@example.com/res' to='bob@localhost' type = \"chat\" id = 'nc&amp;1'><body>federated</body></message>";
+    var change_buf: [64]posix.Kevent = undefined;
+    var changes = ChangeList.init(&change_buf);
+    server.dispatchS2sResponse(.{ .s2s_inbound = .{
+        .from_jid = "carol@example.com/res",
+        .to_jid = "bob@localhost",
+        .stanza_xml = stanza,
+    } }, &changes);
+
+    try std.testing.expectEqual(@as(usize, 1), try offline_store.countMessages("bob@localhost"));
+    const ptrs = try offline_store.getPointers("bob@localhost");
+    defer offline_store.freePointers(ptrs);
+    try std.testing.expectEqual(@as(usize, 1), ptrs.len);
+    try std.testing.expectEqualStrings("nc&1", ptrs[0].stanza_id);
+    const held = try offline_store.getHeldStanza(ptrs[0]);
+    try std.testing.expect(held != null);
+    defer if (held) |h| allocator.free(h);
+    try std.testing.expectEqualStrings(stanza, held.?);
+
+    _ = server.s2s_ipc.flush() catch {};
+    var frame_buf: [4096]u8 = undefined;
+    const got = posix.read(daemon_fd, &frame_buf) catch 0;
+    try std.testing.expectEqual(@as(usize, 0), got);
+}
+
+test "Server: attribute-limit S2S message with a materialized binding is held offline" {
+    const allocator = std.testing.allocator;
+
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    try tmp.dir.makePath("op");
+    var dir_path: [std.fs.max_path_bytes]u8 = undefined;
+    const dir = try tmp.dir.realpath(".", &dir_path);
+    var sock_buf: [std.fs.max_path_bytes]u8 = undefined;
+    const sock_path = try std.fmt.bufPrint(&sock_buf, "{s}/s2s.sock", .{dir});
+
+    const op_path = try tmp.dir.realpathAlloc(allocator, "op");
+    defer allocator.free(op_path);
+    var op_db = try OpBackendMod.Backend.open(op_path, .{});
+    defer op_db.close();
+    var offline_store = GenericOfflineStore(OpBackendType).init(&op_db, allocator);
+
+    var sm = try SessionMap.init(allocator, 2, 0);
+    defer sm.deinit();
+    var delivery_sys = try DeliverySystem.init(allocator, 1);
+    defer delivery_sys.deinit();
+
+    var listener = try TestIpcListener.init(sock_path);
+    defer listener.deinit();
+
+    var server: Server = undefined;
+    try server.initWithMaxSessions("localhost", "127.0.0.1", 0, allocator, 64);
+    defer server.deinit();
+    server.worker_id = 0;
+    try server.configureSessionMap(&sm);
+    server.delivery_system = &delivery_sys;
+    server.offline = &offline_store;
+    try server.configureS2s(sock_path);
+
+    const daemon_fd = try posix.accept(listener.fd, null, null, posix.SOCK.NONBLOCK);
+    defer posix.close(daemon_fd);
+    try drainS2sWorkerHello(daemon_fd);
+
+    // The ingress reader accepts the 64 attributes on the original root:
+    // from/to/type/id plus 60 extension attributes. Namespace reconstruction
+    // then materializes the inherited ext binding as attribute 65.
+    var stanza_builder: std.ArrayList(u8) = .{};
+    defer stanza_builder.deinit(allocator);
+    try stanza_builder.appendSlice(allocator, "<message from='carol@example.com/res' to='bob@localhost' type='chat' id='boundary-1'");
+    for (0..60) |i| {
+        var attr_buf: [32]u8 = undefined;
+        const attr = try std.fmt.bufPrint(&attr_buf, " a{d}='v{d}'", .{ i, i });
+        try stanza_builder.appendSlice(allocator, attr);
+    }
+    try stanza_builder.appendSlice(allocator, " xmlns:ext='urn:ext'><ext:child/><body>federated</body></message>");
+    const stanza = stanza_builder.items;
+
+    var change_buf: [64]posix.Kevent = undefined;
+    var changes = ChangeList.init(&change_buf);
+    server.dispatchS2sResponse(.{ .s2s_inbound = .{
+        .from_jid = "carol@example.com/res",
+        .to_jid = "bob@localhost",
+        .stanza_xml = stanza,
+        .stanza_tag = "message",
+        .stanza_namespace = "jabber:server",
+        .stanza_type = "chat",
+        .stanza_id = "boundary-1",
+    } }, &changes);
+
+    try std.testing.expectEqual(@as(usize, 1), try offline_store.countMessages("bob@localhost"));
+    const ptrs = try offline_store.getPointers("bob@localhost");
+    defer offline_store.freePointers(ptrs);
+    try std.testing.expectEqual(@as(usize, 1), ptrs.len);
+    try std.testing.expectEqualStrings("boundary-1", ptrs[0].stanza_id);
+    const held = try offline_store.getHeldStanza(ptrs[0]);
+    try std.testing.expect(held != null);
+    defer if (held) |h| allocator.free(h);
+    try std.testing.expectEqualStrings(stanza, held.?);
+
+    _ = server.s2s_ipc.flush() catch {};
+    var frame_buf: [4096]u8 = undefined;
+    const got = posix.read(daemon_fd, &frame_buf) catch 0;
+    try std.testing.expectEqual(@as(usize, 0), got);
+}
+
 // H2: a message that cannot be held behind a draining offline tail has to
 // bounce (and count) on every path, so the sender is never told nothing.
 test "Server: H2 a cross-worker hold failure bounces to the sender on the same worker" {
@@ -1507,6 +1688,11 @@ test "Server: a cross-worker delivery to a resumable session shares the ring blo
     c2s_sm.smIdMapInsert(&server, &target.sm_id, 5);
     try sm.bind(0, server.sessionToken(5), "bob", "localhost", "desktop");
 
+    // Retention must be reference-only. If the queue copies the payload,
+    // this allocator refuses the copy and the session is marked for teardown.
+    var retention_failing = std.testing.FailingAllocator.init(allocator, .{ .fail_index = 0 });
+    queue.allocator = retention_failing.allocator();
+
     const payload = "<message from='alice@localhost/mobile' to='bob@localhost' id='s1' type='chat'><body>live</body></message>";
     try delivery_sys.deliver(0, 0, server.sessionToken(5), payload);
 
@@ -1525,6 +1711,89 @@ test "Server: a cross-worker delivery to a resumable session shares the ring blo
     try std.testing.expectEqual(@as(u32, 0), entry.charge_refs.load(.monotonic));
     try std.testing.expectEqual(@as(u64, 0), delivery_sys.budgets[0].bytes_in_flight.load(.monotonic));
     try std.testing.expectEqualStrings(payload, entry.bytes());
+    try std.testing.expect(!target.sm_overflow);
+}
+
+// C11: routed S2S metadata rides outside the stanza bytes, so the SM
+// replay queue can retain the same refcounted XML blob without copying it.
+test "Server: routed S2S delivery to a resumable session shares the XML blob" {
+    const allocator = std.testing.allocator;
+
+    var sm = try SessionMap.init(allocator, 2, 0);
+    defer sm.deinit();
+    var delivery_sys = try DeliverySystem.init(allocator, 2);
+    defer delivery_sys.deinit();
+
+    var consumer: Server = undefined;
+    try consumer.initWithMaxSessions("localhost", "127.0.0.1", 0, allocator, 64);
+    defer consumer.deinit();
+    consumer.worker_id = 0;
+    try consumer.configureSessionMap(&sm);
+    consumer.delivery_system = &delivery_sys;
+
+    var producer: Server = undefined;
+    try producer.initWithMaxSessions("localhost", "127.0.0.1", 0, allocator, 64);
+    defer producer.deinit();
+    producer.worker_id = 1;
+    try producer.configureSessionMap(&sm);
+    producer.delivery_system = &delivery_sys;
+
+    const fds = try makeSocketPair();
+    defer posix.close(fds[1]);
+    const target = try allocator.create(Session);
+    target.init(fds[0], 5, "localhost", false, allocator);
+    target.stream.setBoundJid(xmpp.Jid.parse("bob@localhost/desktop") catch null);
+    target.sm_enabled = true;
+    target.sm_detached = true;
+    target.sm_resume_enabled = true;
+    target.sm_detach_time = sm_state.monotonicSeconds();
+    target.sm_id_len = sm_state.SM_ID_HEX_LEN;
+    const sm_id = "11112222333344445555666677778888";
+    @memcpy(&target.sm_id, sm_id);
+    const queue = try allocator.create(sm_state.SmUnackedQueue);
+    queue.* = sm_state.SmUnackedQueue.init(allocator, sm_state.DEFAULT_MAX_UNACKED_BYTES);
+    queue.base_seq = 1;
+    target.sm_unacked = queue;
+    consumer.sessions[5] = target;
+    consumer.detached_count = 1;
+    c2s_sm.smIdMapInsert(&consumer, &target.sm_id, 5);
+    try sm.bind(0, consumer.sessionToken(5), "bob", "localhost", "desktop");
+
+    // Once the transport accepted the stanza there is no correct allocation
+    // failure left to report. Any queue copy attempt is refused here and must
+    // not happen at all.
+    var retention_failing = std.testing.FailingAllocator.init(allocator, .{ .fail_index = 0 });
+    queue.allocator = retention_failing.allocator();
+
+    const payload = "<message from='carol@example.com/res' to='bob@localhost/desktop' id='s2s-retain' type='chat'><body>federated</body></message>";
+    var producer_change_buf: [16]posix.Kevent = undefined;
+    var producer_changes = ChangeList.init(&producer_change_buf);
+    producer.dispatchS2sResponse(.{ .s2s_inbound = .{
+        .from_jid = "carol@example.com/res",
+        .to_jid = "bob@localhost/desktop",
+        .stanza_xml = payload,
+        .stanza_tag = "message",
+        .stanza_namespace = "jabber:server",
+        .stanza_type = "chat",
+        .stanza_id = "s2s-retain",
+    } }, &producer_changes);
+
+    var change_buf: [16]posix.Kevent = undefined;
+    var changes = ChangeList.init(&change_buf);
+    drainDeliveryQueue(&consumer, &changes);
+
+    // The queue entry is the producer's XML blob after the ring released its
+    // transport reference: one live retention reference, no copy, no charge.
+    try std.testing.expectEqual(@as(u32, 1), queue.count);
+    const entry = queue.entries[queue.head].?;
+    try std.testing.expect(entry.budget == &delivery_sys.budgets[1]);
+    try std.testing.expectEqual(@as(u32, 1), entry.refs.load(.monotonic));
+    try std.testing.expectEqual(@as(u32, 0), entry.charge_refs.load(.monotonic));
+    try std.testing.expectEqual(@as(u64, 0), delivery_sys.budgets[1].bytes_in_flight.load(.monotonic));
+    try std.testing.expectEqualStrings(payload, entry.bytes());
+    try std.testing.expect(entry.retentionLen() > entry.len);
+    try std.testing.expectEqual(@as(u64, entry.retentionLen()), queue.bytes);
+    try std.testing.expect(!target.sm_overflow);
 }
 
 // C11: live SM retention is charged to the holding session, never the
@@ -2423,6 +2692,90 @@ test "S2S: one inbound stanza to two draining workers holds one row" {
     drainDeliveryQueue(&w0, &w0_changes);
 
     try std.testing.expectEqual(@as(usize, 1), try offline_store.countMessages("bob@localhost"));
+}
+
+// The routed-facts auxiliary metadata must survive the MPSC hop as well as
+// the initial S2S dispatch: the receiving worker never re-scans the
+// 65-attribute root.
+test "S2S: attribute-limit stanza keeps facts across a cross-worker hop" {
+    const allocator = std.testing.allocator;
+
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    try tmp.dir.makePath("op");
+    const op_path = try tmp.dir.realpathAlloc(allocator, "op");
+    defer allocator.free(op_path);
+    var op_db = try OpBackendMod.Backend.open(op_path, .{});
+    defer op_db.close();
+    var offline_store = GenericOfflineStore(OpBackendType).init(&op_db, allocator);
+
+    var sm = try SessionMap.init(allocator, 2, 0);
+    defer sm.deinit();
+    var delivery_sys = try DeliverySystem.init(allocator, 2);
+    defer delivery_sys.deinit();
+
+    var w1: Server = undefined;
+    try w1.initWithMaxSessions("localhost", "127.0.0.1", 0, allocator, 64);
+    defer w1.deinit();
+    w1.worker_id = 1;
+    try w1.configureSessionMap(&sm);
+    w1.delivery_system = &delivery_sys;
+    w1.offline = &offline_store;
+
+    var w0: Server = undefined;
+    try w0.initWithMaxSessions("localhost", "127.0.0.1", 0, allocator, 64);
+    defer w0.deinit();
+    w0.worker_id = 0;
+    try w0.configureSessionMap(&sm);
+    w0.delivery_system = &delivery_sys;
+    w0.offline = &offline_store;
+
+    const phone_fds = try makeSocketPair();
+    defer posix.close(phone_fds[1]);
+    const phone = try allocator.create(Session);
+    phone.init(phone_fds[0], 6, "localhost", false, allocator);
+    phone.offline_pending = true;
+    phone.stream.setBoundJid(.{ .local = "bob", .domain = "localhost", .resource = "phone" });
+    w0.sessions[6] = phone;
+    _ = try sm.bind(0, w0.sessionToken(6), "bob", "localhost", "phone");
+    sm.setPresenceAvailable("bob", "localhost", "phone", true);
+
+    var stanza_builder: std.ArrayList(u8) = .{};
+    defer stanza_builder.deinit(allocator);
+    try stanza_builder.appendSlice(allocator, "<message from='carol@example.com/res' to='bob@localhost' type='chat' id='boundary-cross'");
+    for (0..60) |i| {
+        var attr_buf: [32]u8 = undefined;
+        const attr = try std.fmt.bufPrint(&attr_buf, " a{d}='v{d}'", .{ i, i });
+        try stanza_builder.appendSlice(allocator, attr);
+    }
+    try stanza_builder.appendSlice(allocator, " xmlns:ext='urn:ext'><ext:child/><body>cross</body></message>");
+    const stanza = stanza_builder.items;
+
+    var w1_changes_buf: [32]posix.Kevent = undefined;
+    var w1_changes = ChangeList.init(&w1_changes_buf);
+    w1.dispatchS2sResponse(.{ .s2s_inbound = .{
+        .from_jid = "carol@example.com/res",
+        .to_jid = "bob@localhost",
+        .stanza_xml = stanza,
+        .stanza_tag = "message",
+        .stanza_namespace = "jabber:server",
+        .stanza_type = "chat",
+        .stanza_id = "boundary-cross",
+    } }, &w1_changes);
+
+    var w0_changes_buf: [32]posix.Kevent = undefined;
+    var w0_changes = ChangeList.init(&w0_changes_buf);
+    drainDeliveryQueue(&w0, &w0_changes);
+
+    try std.testing.expectEqual(@as(usize, 1), try offline_store.countMessages("bob@localhost"));
+    const ptrs = try offline_store.getPointers("bob@localhost");
+    defer offline_store.freePointers(ptrs);
+    try std.testing.expectEqual(@as(usize, 1), ptrs.len);
+    try std.testing.expectEqualStrings("boundary-cross", ptrs[0].stanza_id);
+    const held = try offline_store.getHeldStanza(ptrs[0]);
+    try std.testing.expect(held != null);
+    defer if (held) |h| allocator.free(h);
+    try std.testing.expectEqualStrings(stanza, held.?);
 }
 
 test "N1: two workers draining one bare JID hold a message once" {

@@ -88,7 +88,7 @@ pub const Event = union(enum) {
 /// across items. The stream root name and namespace context live in `ns_arena`
 /// and survive stanza resets until `reset()`.
 /// Maximum number of namespace prefix bindings (XMPP uses very few)
-const max_ns_bindings = 16;
+pub const max_ns_bindings = 16;
 
 /// Maximum element nesting the namespace tracking supports. Servers
 /// enforce their own (smaller) stanza depth limit; the mark and default-ns
@@ -158,6 +158,12 @@ pub const default_max_item_bytes = scanner.default_max_item_bytes;
 pub const default_max_item_memory = memoryBudgetFor(scanner.default_max_item_bytes);
 
 const NsBinding = struct {
+    prefix: []const u8,
+    uri: []const u8,
+};
+
+/// A namespace prefix binding active in the reader's current scope.
+pub const NamespaceBinding = struct {
     prefix: []const u8,
     uri: []const u8,
 };
@@ -233,6 +239,42 @@ pub const Reader = struct {
 
     pub fn setMaxItemMemory(self: *Reader, max_bytes: usize) void {
         self.max_item_memory = max_bytes;
+    }
+
+    /// Enable byte-for-byte capture of complete top-level stream children.
+    pub fn setRawItemCapture(self: *Reader, enabled: bool) void {
+        self.scan.setRawItemCapture(enabled);
+    }
+
+    /// Exact bytes of the most recently completed top-level stream child.
+    /// The slice is borrowed scanner storage and is valid only until the next
+    /// top-level item starts or the reader resets.
+    pub fn lastRawItem(self: *const Reader) ?[]const u8 {
+        return self.scan.lastRawItem();
+    }
+
+    /// Copy the active prefix bindings, newest binding first, with shadowed
+    /// duplicates omitted. The slices borrow reader namespace storage and are
+    /// valid only for the current scope.
+    pub fn activeNamespaceBindings(self: *const Reader, out: *[max_ns_bindings]NamespaceBinding) usize {
+        var count: usize = 0;
+        var i = self.ns_binding_count;
+        while (i > 0) {
+            i -= 1;
+            const binding = self.ns_bindings[i];
+            var seen = false;
+            for (out[0..count]) |existing| {
+                if (std.mem.eql(u8, existing.prefix, binding.prefix)) {
+                    seen = true;
+                    break;
+                }
+            }
+            if (!seen) {
+                out[count] = .{ .prefix = binding.prefix, .uri = binding.uri };
+                count += 1;
+            }
+        }
+        return count;
     }
 
     /// Bytes currently held for the open item: reader arena, stream-level
@@ -1732,4 +1774,66 @@ test "reader: a two-part feed split at every byte boundary emits the one-shot tr
         defer got.deinit(allocator);
         try std.testing.expectEqualStrings(want.items, got.items);
     }
+}
+
+fn driveCompleteInput(reader: *Reader, input: []const u8) !void {
+    var pos: usize = 0;
+    var idle: usize = 0;
+    while (idle < 8) {
+        const ev = try reader.next(input, &pos);
+        if (ev == null and pos >= input.len) {
+            idle += 1;
+        } else {
+            idle = 0;
+        }
+    }
+}
+
+test "reader: raw capture preserves exact stanza bytes across split input" {
+    const allocator = std.testing.allocator;
+    var reader = Reader.init(allocator);
+    defer reader.deinit();
+    reader.setRawItemCapture(true);
+
+    const stanza = "<message custom=\"q\" from='romeo@them.example' to='juliet@us.example'><body xml:space='preserve'> a &amp; b </body><ext:child xmlns:ext='urn:ext' ext:a='1'/></message>";
+    const input = "<stream:stream xmlns='jabber:server' xmlns:stream='http://etherx.jabber.org/streams' xmlns:ext='urn:ext' version='1.0'> \n" ++ stanza ++ "\n";
+    for (input) |byte| {
+        const one = [_]u8{byte};
+        var pos: usize = 0;
+        while (true) {
+            _ = try reader.next(&one, &pos) orelse break;
+        }
+        try std.testing.expectEqual(@as(usize, 1), pos);
+    }
+    try std.testing.expectEqualStrings(stanza, reader.lastRawItem().?);
+    try std.testing.expect(reader.scan.memoryBytes() >= stanza.len);
+}
+
+test "reader: raw capture covers a self-closing top-level stanza" {
+    const allocator = std.testing.allocator;
+    var reader = Reader.init(allocator);
+    defer reader.deinit();
+    reader.setRawItemCapture(true);
+
+    const stanza = "<presence from='romeo@them.example' to='juliet@us.example'/>";
+    const input = "<stream:stream xmlns='jabber:server' xmlns:stream='http://etherx.jabber.org/streams' version='1.0'>" ++ stanza;
+    var pos: usize = 0;
+    var guard: usize = 0;
+    while (reader.lastRawItem() == null and guard < 512) : (guard += 1) {
+        _ = try reader.next(input, &pos);
+    }
+    try std.testing.expectEqualStrings(stanza, reader.lastRawItem().?);
+}
+
+test "reader: stream close is not a captured raw item" {
+    const allocator = std.testing.allocator;
+    var reader = Reader.init(allocator);
+    defer reader.deinit();
+    reader.setRawItemCapture(true);
+
+    const input = "<stream:stream xmlns='jabber:server' xmlns:stream='http://etherx.jabber.org/streams' version='1.0'>" ++
+        "<presence/>" ++
+        "</stream:stream>";
+    try driveCompleteInput(&reader, input);
+    try std.testing.expect(reader.lastRawItem() == null);
 }

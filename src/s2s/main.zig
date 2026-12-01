@@ -398,6 +398,7 @@ pub const S2sDaemon = struct {
         };
         reader.* = XmlReader.init(self.allocator);
         reader.setMaxItemBytes(xml.max_item_bytes_pre_auth);
+        reader.setRawItemCapture(true);
         self.readers[slot] = reader;
 
         log.info("accepted inbound S2S connection id={d} fd={d}", .{ slot, client_fd });
@@ -1769,14 +1770,9 @@ fn processInboundEvent(daemon: *S2sDaemon, session: *S2sSession, reader: *XmlRea
             if (!dane_pending) daemon.sendInboundFeaturesTail(batch, session);
         },
         .element_start => |elem| {
-            // If accumulating a stanza, serialize child elements into inner buffer
-            if (session.stanza_active) {
-                session.accumulateElement(elem, reader);
-                // The stanza can no longer be forwarded whole. Keep parsing is
-                // pure cost: close now rather than at the end of the item.
-                if (session.stanzaBroken()) return closeBrokenStanza(daemon, batch, session);
-                return;
-            }
+            // Child structure is still parsed and validated; raw capture owns
+            // the bytes that will be forwarded.
+            if (session.stanza_active) return;
 
             // On established sessions, detect stanza elements and start accumulation
             if (session.stream.isEstablished()) {
@@ -1786,7 +1782,7 @@ fn processInboundEvent(daemon: *S2sDaemon, session: *S2sSession, reader: *XmlRea
                 {
                     session.startStanza(elem);
                     if (elem.self_closing) {
-                        dispatchInboundStanza(daemon, session, batch);
+                        dispatchInboundStanza(daemon, session, reader, batch);
                     }
                     return;
                 }
@@ -1862,14 +1858,10 @@ fn processInboundEvent(daemon: *S2sDaemon, session: *S2sSession, reader: *XmlRea
         },
         .xml_declaration => {},
         .element_end => |name| {
-            // Stanza accumulation — child close tag or stanza dispatch
+            // The root close dispatches the complete raw capture; child close
+            // events only prove the captured bytes are well-formed.
             if (session.stanza_active) {
-                if (reader.depth > 1) {
-                    session.accumulateClose(name);
-                    if (session.stanzaBroken()) closeBrokenStanza(daemon, batch, session);
-                } else {
-                    dispatchInboundStanza(daemon, session, batch);
-                }
+                if (reader.depth <= 1) dispatchInboundStanza(daemon, session, reader, batch);
                 return;
             }
             // db:result close — key text is fully captured, initiate callback
@@ -1882,12 +1874,7 @@ fn processInboundEvent(daemon: *S2sDaemon, session: *S2sSession, reader: *XmlRea
             }
         },
         .text => |text_content| {
-            // Stanza content accumulation
-            if (session.stanza_active) {
-                session.accumulateText(text_content);
-                if (session.stanzaBroken()) return closeBrokenStanza(daemon, batch, session);
-                return;
-            }
+            if (session.stanza_active) return;
             // Capture db:result key text (dialback key submission)
             if (session.db_result_pending) {
                 const remaining = session.db_result_key_buf.len - session.db_result_key_len;
@@ -1943,6 +1930,272 @@ fn processInboundEvent(daemon: *S2sDaemon, session: *S2sSession, reader: *XmlRea
     }
 }
 
+const RootOpenAttr = struct {
+    name: []const u8,
+    value_start: usize,
+    value_end: usize,
+};
+
+const RootOpenScan = struct {
+    name: []const u8 = "",
+    end: usize = 0,
+    insert_pos: usize,
+    self_closing: bool = false,
+    attrs: [64]RootOpenAttr = undefined,
+    attr_count: usize = 0,
+
+    fn declaresPrefix(self: *const RootOpenScan, prefix: []const u8) bool {
+        for (self.attrs[0..self.attr_count]) |attr| {
+            if (std.mem.startsWith(u8, attr.name, "xmlns:") and std.mem.eql(u8, attr.name[6..], prefix)) return true;
+        }
+        return false;
+    }
+};
+
+fn isRootScanSpace(c: u8) bool {
+    return c == ' ' or c == '\t' or c == '\n' or c == '\r';
+}
+
+/// Scan the already well-formed root start tag of a captured stanza. The
+/// reader validates the same bytes before dispatch, so malformed structure
+/// here is an internal invariant failure rather than peer input to repair.
+fn scanCapturedRootOpen(raw: []const u8) !RootOpenScan {
+    var scan: RootOpenScan = .{ .insert_pos = 0 };
+    if (raw.len < 3 or raw[0] != '<' or raw[1] == '/') return error.InvalidCapturedStanza;
+
+    var i: usize = 1;
+    while (i < raw.len and !isRootScanSpace(raw[i]) and raw[i] != '/' and raw[i] != '>') : (i += 1) {}
+    if (i == raw.len) return error.InvalidCapturedStanza;
+    scan.name = raw[1..i];
+
+    while (true) {
+        while (i < raw.len and isRootScanSpace(raw[i])) : (i += 1) {}
+        if (i >= raw.len) return error.InvalidCapturedStanza;
+        if (raw[i] == '>') {
+            scan.insert_pos = i;
+            scan.end = i + 1;
+            return scan;
+        }
+        if (raw[i] == '/') {
+            if (i + 1 >= raw.len or raw[i + 1] != '>') return error.InvalidCapturedStanza;
+            scan.insert_pos = i;
+            scan.end = i + 2;
+            scan.self_closing = true;
+            return scan;
+        }
+
+        const name_start = i;
+        while (i < raw.len and raw[i] != '=' and !isRootScanSpace(raw[i]) and raw[i] != '/' and raw[i] != '>') : (i += 1) {}
+        const name_end = i;
+        while (i < raw.len and isRootScanSpace(raw[i])) : (i += 1) {}
+        if (i >= raw.len or raw[i] != '=' or name_end == name_start) return error.InvalidCapturedStanza;
+        i += 1;
+        while (i < raw.len and isRootScanSpace(raw[i])) : (i += 1) {}
+        if (i >= raw.len or (raw[i] != '\'' and raw[i] != '"')) return error.InvalidCapturedStanza;
+        const quote = raw[i];
+        i += 1;
+        const value_start = i;
+        while (i < raw.len and raw[i] != quote) : (i += 1) {}
+        if (i >= raw.len) return error.InvalidCapturedStanza;
+        if (scan.attr_count >= scan.attrs.len) return error.InvalidCapturedStanza;
+        scan.attrs[scan.attr_count] = .{
+            .name = raw[name_start..name_end],
+            .value_start = value_start,
+            .value_end = i,
+        };
+        scan.attr_count += 1;
+        i += 1;
+    }
+}
+
+fn nameUsesPrefix(name: []const u8, prefix: []const u8) bool {
+    return name.len > prefix.len + 1 and
+        std.mem.startsWith(u8, name, prefix) and
+        name[prefix.len] == ':';
+}
+
+fn scannedTagUsesPrefix(scan: *const RootOpenScan, prefix: []const u8) bool {
+    if (nameUsesPrefix(scan.name, prefix)) return true;
+    for (scan.attrs[0..scan.attr_count]) |attr| {
+        if (nameUsesPrefix(attr.name, prefix)) return true;
+    }
+    return false;
+}
+
+fn prefixBit(index: usize) u16 {
+    const shift: u4 = @intCast(index);
+    return @as(u16, 1) << shift;
+}
+
+fn popPrefixScope(frame: u16, counts: *[xml.max_ns_bindings]u16) void {
+    for (0..xml.max_ns_bindings) |bi| {
+        if ((frame & prefixBit(bi)) != 0) counts[bi] -= 1;
+    }
+}
+
+/// One namespace-aware pass over the captured stanza. A use counts only when
+/// the prefix has no element-scoped local declaration, meaning it resolves to
+/// the inherited stream binding being considered for reconstruction. XML
+/// character data cannot contain a raw '<', so every raw '<' in validated
+/// input starts markup.
+fn capturedStanzaPrefixNeeds(
+    raw: []const u8,
+    bindings: *const [xml.max_ns_bindings]xml.NamespaceBinding,
+    binding_count: usize,
+) ![xml.max_ns_bindings]bool {
+    var needed = [_]bool{false} ** xml.max_ns_bindings;
+    var local_counts = [_]u16{0} ** xml.max_ns_bindings;
+    var scope_frames: [xml.max_ns_depth]u16 = undefined;
+    var depth: usize = 0;
+    var i: usize = 0;
+
+    while (i + 1 < raw.len) {
+        if (raw[i] != '<') {
+            i += 1;
+            continue;
+        }
+        if (raw[i + 1] == '!') {
+            const end: usize = if (std.mem.startsWith(u8, raw[i..], "<!--"))
+                (std.mem.indexOfPos(u8, raw, i + 4, "-->") orelse return error.InvalidCapturedStanza) + 3
+            else if (std.mem.startsWith(u8, raw[i..], "<![CDATA["))
+                (std.mem.indexOfPos(u8, raw, i + 9, "]]>") orelse return error.InvalidCapturedStanza) + 3
+            else
+                (std.mem.indexOfScalarPos(u8, raw, i + 2, '>') orelse return error.InvalidCapturedStanza) + 1;
+            i = end;
+            continue;
+        }
+        if (raw[i + 1] == '?') {
+            i = (std.mem.indexOfPos(u8, raw, i + 2, "?>") orelse return error.InvalidCapturedStanza) + 2;
+            continue;
+        }
+        if (raw[i + 1] == '/') {
+            const gt = std.mem.indexOfScalarPos(u8, raw, i + 2, '>') orelse return error.InvalidCapturedStanza;
+            if (depth == 0) return error.InvalidCapturedStanza;
+            depth -= 1;
+            popPrefixScope(scope_frames[depth], &local_counts);
+            i = gt + 1;
+            continue;
+        }
+
+        const scan = try scanCapturedRootOpen(raw[i..]);
+        var frame: u16 = 0;
+        for (bindings[0..binding_count], 0..) |binding, bi| {
+            if (binding.prefix.len > 0 and scan.declaresPrefix(binding.prefix)) {
+                local_counts[bi] += 1;
+                frame |= prefixBit(bi);
+            }
+        }
+        for (bindings[0..binding_count], 0..) |binding, bi| {
+            if (binding.prefix.len > 0 and local_counts[bi] == 0 and scannedTagUsesPrefix(&scan, binding.prefix)) {
+                needed[bi] = true;
+            }
+        }
+
+        if (scan.self_closing) {
+            popPrefixScope(frame, &local_counts);
+        } else {
+            if (depth >= scope_frames.len) return error.InvalidCapturedStanza;
+            scope_frames[depth] = frame;
+            depth += 1;
+        }
+        i += scan.end;
+    }
+    if (depth != 0) return error.InvalidCapturedStanza;
+    return needed;
+}
+
+fn appendXmlEscaped(out: *std.ArrayList(u8), allocator: std.mem.Allocator, value: []const u8) !void {
+    var start: usize = 0;
+    for (value, 0..) |c, i| {
+        const replacement: ?[]const u8 = switch (c) {
+            '&' => "&amp;",
+            '<' => "&lt;",
+            '>' => "&gt;",
+            '\'' => "&apos;",
+            '"' => "&quot;",
+            else => null,
+        };
+        if (replacement) |entity| {
+            try out.appendSlice(allocator, value[start..i]);
+            try out.appendSlice(allocator, entity);
+            start = i + 1;
+        }
+    }
+    try out.appendSlice(allocator, value[start..]);
+}
+
+fn bindingNeedsInjection(binding: xml.NamespaceBinding) bool {
+    return binding.prefix.len > 0 and
+        !std.mem.eql(u8, binding.prefix, "xml") and
+        !std.mem.eql(u8, binding.prefix, "xmlns") and
+        !std.mem.eql(u8, binding.uri, xml.ns.streams);
+}
+
+/// Adapt captured bytes only where stream extraction requires it: inherited
+/// non-stream prefix bindings are made explicit, and local from/to spellings
+/// are replaced by their prepared forms. Returns null when the exact capture
+/// is already valid to forward.
+fn adaptRawStanza(
+    allocator: std.mem.Allocator,
+    raw: []const u8,
+    reader: *const XmlReader,
+    original_from: []const u8,
+    prepared_from: []const u8,
+    original_to: []const u8,
+    prepared_to: []const u8,
+) !?[]u8 {
+    const scan = try scanCapturedRootOpen(raw);
+    const replace_from = !std.mem.eql(u8, original_from, prepared_from);
+    const replace_to = !std.mem.eql(u8, original_to, prepared_to);
+
+    var bindings: [xml.max_ns_bindings]xml.NamespaceBinding = undefined;
+    const binding_count = reader.activeNamespaceBindings(&bindings);
+    const prefix_needs = try capturedStanzaPrefixNeeds(raw, &bindings, binding_count);
+    var inject = [_]bool{false} ** xml.max_ns_bindings;
+    var inject_count: usize = 0;
+    for (bindings[0..binding_count], 0..) |binding, bi| {
+        if (bindingNeedsInjection(binding) and
+            prefix_needs[bi] and
+            !scan.declaresPrefix(binding.prefix))
+        {
+            inject[bi] = true;
+            inject_count += 1;
+        }
+    }
+
+    if (!replace_from and !replace_to and inject_count == 0) return null;
+
+    var out: std.ArrayList(u8) = .{};
+    errdefer out.deinit(allocator);
+    var pos: usize = 0;
+    for (scan.attrs[0..scan.attr_count]) |attr| {
+        const replacement: ?[]const u8 = if (replace_from and std.mem.eql(u8, attr.name, "from"))
+            prepared_from
+        else if (replace_to and std.mem.eql(u8, attr.name, "to"))
+            prepared_to
+        else
+            null;
+        if (replacement) |value| {
+            if (attr.value_start < pos) return error.InvalidCapturedStanza;
+            try out.appendSlice(allocator, raw[pos..attr.value_start]);
+            try appendXmlEscaped(&out, allocator, value);
+            pos = attr.value_end;
+        }
+    }
+
+    try out.appendSlice(allocator, raw[pos..scan.insert_pos]);
+    for (bindings[0..binding_count], 0..) |binding, bi| {
+        if (!inject[bi]) continue;
+        try out.appendSlice(allocator, " xmlns:");
+        try out.appendSlice(allocator, binding.prefix);
+        try out.appendSlice(allocator, "='");
+        try appendXmlEscaped(&out, allocator, binding.uri);
+        try out.appendSlice(allocator, "'");
+    }
+    try out.appendSlice(allocator, raw[scan.insert_pos..]);
+    return try out.toOwnedSlice(allocator);
+}
+
 /// Domainpart of a JID (RFC 7622 section 3.1): cut at the resource separator
 /// FIRST, then split off the localpart. Cutting at '@' first would let
 /// "victim.example/x@them.example" resolve to "them.example" (S2).
@@ -1968,24 +2221,22 @@ fn validateInboundAddress(local_domain: []const u8, muc_host: ?[]const u8, auth_
     return .host_unknown;
 }
 
-/// Forward a fully accumulated inbound stanza to xmppd-core via IPC.
+/// Forward a complete inbound stanza to xmppd-core via IPC.
 ///
 /// closeInbound frees the session; every reject path resets the stanza
-/// accumulator before closing, so no deferred reset can touch freed
+/// root state before closing, so no deferred reset can touch freed
 /// memory (S2).
-fn dispatchInboundStanza(daemon: *S2sDaemon, session: *S2sSession, batch: *ChangeList) void {
+fn dispatchInboundStanza(daemon: *S2sDaemon, session: *S2sSession, reader: *XmlReader, batch: *ChangeList) void {
     const from = session.getStanzaFrom();
     const to = session.getStanzaTo();
 
-    // Never forward truncated XML. Reset before closing because closeInbound
-    // frees the session.
-    if (session.stanzaBroken()) {
+    const raw_stanza = reader.lastRawItem() orelse {
         const slot = session.id;
-        log.warn("inbound S2S id={d} stanza exceeds {d} bytes: policy-violation", .{ slot, session.stanza_inner_buf.len });
+        log.err("inbound S2S id={d} completed stanza without raw capture", .{slot});
         session.resetStanza();
-        closeInboundWithStreamError(daemon, batch, slot, .policy_violation);
+        closeInboundWithStreamError(daemon, batch, slot, .internal_server_error);
         return;
-    }
+    };
 
     if (from.len == 0 or to.len == 0) {
         // RFC 6120 section 4.9.3.10: missing from/to on an established stream.
@@ -2034,18 +2285,15 @@ fn dispatchInboundStanza(daemon: *S2sDaemon, session: *S2sSession, batch: *Chang
     // through unchanged. to= runs first: a malformed recipient drops only
     // this stanza, while a malformed from= fails the stream invalid-from
     // because the peer authenticated for that domain.
-    var prep_buf: [session.stanza_to_buf.len]u8 = undefined;
-    const prepared_to = xmpp.prepareLocalDomainJid(to, daemon.local_domain, &prep_buf) catch |err| {
+    var prep_to_buf: [session.stanza_to_buf.len]u8 = undefined;
+    const prepared_to = xmpp.prepareLocalDomainJid(to, daemon.local_domain, &prep_to_buf) catch |err| {
         log.warn("inbound S2S stanza dropped: cannot prepare to={s} ({s})", .{ to, @errorName(err) });
         session.resetStanza();
         return;
     };
-    // A passthrough result aliases the session buffer itself; copying it
-    // over itself is illegal, so copy only when the result is in prep_buf.
-    if (prepared_to.ptr != to.ptr) @memcpy(session.stanza_to_buf[0..prepared_to.len], prepared_to);
-    session.stanza_to_len = prepared_to.len;
 
-    const prepared_from = xmpp.prepareLocalDomainJid(from, daemon.local_domain, &prep_buf) catch |err| {
+    var prep_from_buf: [session.stanza_from_buf.len]u8 = undefined;
+    const prepared_from = xmpp.prepareLocalDomainJid(from, daemon.local_domain, &prep_from_buf) catch |err| {
         log.warn("inbound S2S stanza rejected: cannot prepare from={s} ({s})", .{ from, @errorName(err) });
         sendStreamError(session, .invalid_from);
         _ = session.flushWrite() catch {};
@@ -2053,25 +2301,27 @@ fn dispatchInboundStanza(daemon: *S2sDaemon, session: *S2sSession, batch: *Chang
         daemon.closeInbound(batch, session.id);
         return;
     };
-    // Unreachable by construction: validateInboundAddress already required
-    // from= to name an authenticated remote domain, so preparation always
-    // passes it through and the pointers are equal. The guard stays in case
-    // that invariant ever weakens.
+
+    var owned_stanza: ?[]u8 = null;
+    defer if (owned_stanza) |buf| daemon.allocator.free(buf);
+    owned_stanza = adaptRawStanza(daemon.allocator, raw_stanza, reader, from, prepared_from, to, prepared_to) catch |err| {
+        const slot = session.id;
+        log.err("inbound S2S id={d} cannot adapt captured stanza: {s}", .{ slot, @errorName(err) });
+        session.resetStanza();
+        closeInboundWithStreamError(daemon, batch, slot, .internal_server_error);
+        return;
+    };
+    const stanza_xml: []const u8 = owned_stanza orelse raw_stanza;
+
+    // A passthrough result aliases the session buffer itself; copying it
+    // over itself is illegal, so copy only when preparation rewrote it.
+    if (prepared_to.ptr != to.ptr) @memcpy(session.stanza_to_buf[0..prepared_to.len], prepared_to);
+    session.stanza_to_len = prepared_to.len;
     if (prepared_from.ptr != from.ptr) @memcpy(session.stanza_from_buf[0..prepared_from.len], prepared_from);
     session.stanza_from_len = prepared_from.len;
 
-    // buildStanzaXml reads the session buffers, so the forwarded XML and
-    // the IPC fields below both carry the prepared spellings.
     const fwd_from = session.getStanzaFrom();
     const fwd_to = session.getStanzaTo();
-
-    // Build the complete stanza XML
-    var stanza_buf: [20480]u8 = undefined;
-    const stanza_xml = session.buildStanzaXml(&stanza_buf) catch {
-        log.warn("inbound stanza too large, dropping", .{});
-        session.resetStanza();
-        return;
-    };
     defer session.resetStanza();
 
     log.info("forwarding inbound {s} from {s} to {s}", .{ session.getStanzaTag(), fwd_from, fwd_to });
@@ -2083,6 +2333,10 @@ fn dispatchInboundStanza(daemon: *S2sDaemon, session: *S2sSession, batch: *Chang
         .from_jid = fwd_from,
         .to_jid = fwd_to,
         .stanza_xml = stanza_xml,
+        .stanza_tag = session.getStanzaTag(),
+        .stanza_namespace = session.getStanzaNamespace(),
+        .stanza_type = session.getStanzaType(),
+        .stanza_id = session.getStanzaId(),
     } };
 
     // Find next connected client via round-robin
@@ -2482,16 +2736,6 @@ fn closeInboundWithStreamError(daemon: *S2sDaemon, batch: *ChangeList, slot: usi
     sendStreamError(session, err);
     _ = session.flushWrite() catch {};
     daemon.closeInbound(batch, slot);
-}
-
-/// Drop a stanza that overflowed the accumulator and fail the stream.
-/// A peer whose stanza we cannot relay is not a peer we can serve, and
-/// staying open would let it keep sending bytes we must parse and discard.
-fn closeBrokenStanza(daemon: *S2sDaemon, batch: *ChangeList, session: *S2sSession) void {
-    const slot = session.id;
-    log.warn("inbound S2S id={d} stanza exceeds {d} bytes: policy-violation", .{ slot, session.stanza_inner_buf.len });
-    session.resetStanza();
-    closeInboundWithStreamError(daemon, batch, slot, .policy_violation);
 }
 
 fn handleInboundWritable(daemon: *S2sDaemon, batch: *ChangeList, slot: usize) void {
@@ -4030,6 +4274,7 @@ fn attachInboundSocketpairForTest(daemon: *S2sDaemon, slot: usize) !posix.fd_t {
     const reader = try daemon.allocator.create(XmlReader);
     reader.* = XmlReader.init(daemon.allocator);
     reader.setMaxItemBytes(xml.max_item_bytes_pre_auth);
+    reader.setRawItemCapture(true);
     daemon.readers[slot] = reader;
     return fds[1];
 }
@@ -4159,11 +4404,7 @@ test "S2sDaemon: G5 the pre-auth cap covers an unterminated stream header" {
     try std.testing.expect(std.mem.indexOf(u8, response[0..n], "policy-violation") != null);
 }
 
-test "S2sDaemon: an overflowed stanza closes the stream before the item ends" {
-    // Closing at the end of an item is not enough on its own: the peer would
-    // still get to send, and the server to parse, everything up to the reader's
-    // item cap. This item is never terminated and stays under that cap, so only
-    // a close driven by the accumulator overflow closes the stream.
+test "S2sDaemon: G4 a stanza beyond the authenticated item cap is rejected whole" {
     const alloc = std.testing.allocator;
     var daemon = try S2sDaemon.init(alloc, "a.example");
     defer daemon.deinit();
@@ -4177,50 +4418,13 @@ test "S2sDaemon: an overflowed stanza closes the stream before the item ends" {
     daemon.getInbound(0).?.stream.setAuthenticated();
     try std.testing.expect(daemon.getInbound(0).?.addAuthenticatedDomain("b.example"));
 
-    try feedInboundForTest(&daemon, &batch, peer_fd, "<message from='b.example' to='alice@a.example'>");
-
-    // Complete child elements, so each one is accumulated as it is parsed and
-    // the total crosses the 16 KiB accumulator while the item source stays
-    // under the reader's cap. The message is never closed.
-    var unit: [907]u8 = undefined;
-    const unit_open = "<b>";
-    const unit_close = "</b>";
-    @memcpy(unit[0..unit_open.len], unit_open);
-    @memset(unit[unit_open.len..][0 .. unit.len - unit_open.len - unit_close.len], 'x');
-    @memcpy(unit[unit.len - unit_close.len ..], unit_close);
-    var fed: usize = 0;
-    while (fed < xml.max_item_bytes_authenticated and daemon.getInbound(0) != null) : (fed += unit.len) {
-        try feedInboundForTest(&daemon, &batch, peer_fd, &unit);
-    }
-    // Closed before the reader's cap was reached, i.e. on the overflow and not
-    // on the end of an item that never came.
-    try std.testing.expect(fed < xml.max_item_bytes_authenticated);
-    try std.testing.expect(daemon.getInbound(0) == null);
-    var response: [4096]u8 = undefined;
-    const n = try posix.read(peer_fd, &response);
-    try std.testing.expect(std.mem.indexOf(u8, response[0..n], "policy-violation") != null);
-}
-
-test "S2sDaemon: G4 an oversized accumulated stanza is rejected whole" {
-    const alloc = std.testing.allocator;
-    var daemon = try S2sDaemon.init(alloc, "a.example");
-    defer daemon.deinit();
-    const peer_fd = try attachInboundSocketpairForTest(&daemon, 0);
-    defer posix.close(peer_fd);
-
-    var scratch: [8]posix.Kevent = undefined;
-    var batch = ChangeList.init(&scratch);
-    const stream_open = "<stream:stream xmlns='jabber:server' xmlns:stream='http://etherx.jabber.org/streams' from='b.example' to='a.example' version='1.0'>";
-    try feedInboundForTest(&daemon, &batch, peer_fd, stream_open);
-    daemon.getInbound(0).?.stream.setAuthenticated();
-
     const prefix = "<message from='b.example' to='alice@a.example'><body>";
     const suffix = "</body></message>";
-    const payload = try alloc.alloc(u8, prefix.len + 20_000 + suffix.len);
+    const payload = try alloc.alloc(u8, prefix.len + 21_000 + suffix.len);
     defer alloc.free(payload);
     @memcpy(payload[0..prefix.len], prefix);
-    @memset(payload[prefix.len..][0..20_000], 'x');
-    @memcpy(payload[prefix.len + 20_000 ..], suffix);
+    @memset(payload[prefix.len..][0..21_000], 'x');
+    @memcpy(payload[prefix.len + 21_000 ..], suffix);
     try feedInboundForTest(&daemon, &batch, peer_fd, payload);
 
     try std.testing.expect(daemon.getInbound(0) == null);
@@ -4229,7 +4433,7 @@ test "S2sDaemon: G4 an oversized accumulated stanza is rejected whole" {
     try std.testing.expect(std.mem.indexOf(u8, response[0..n], "policy-violation") != null);
 }
 
-test "S2sDaemon: G4 a 16 KiB stanza is forwarded whole through IPC" {
+test "S2sDaemon: X1 an over-16 KiB stanza is forwarded whole through IPC" {
     const alloc = std.testing.allocator;
     var daemon = try S2sDaemon.init(alloc, "a.example");
     defer daemon.deinit();
@@ -4256,7 +4460,7 @@ test "S2sDaemon: G4 a 16 KiB stanza is forwarded whole through IPC" {
 
     const prefix = "<message from='b.example' to='alice@a.example'><body>";
     const suffix = "</body></message>";
-    const payload = try alloc.alloc(u8, 16_384);
+    const payload = try alloc.alloc(u8, xml.max_item_bytes_authenticated);
     defer alloc.free(payload);
     @memcpy(payload[0..prefix.len], prefix);
     @memset(payload[prefix.len..][0 .. payload.len - prefix.len - suffix.len], 'x');
@@ -4267,13 +4471,172 @@ test "S2sDaemon: G4 a 16 KiB stanza is forwarded whole through IPC" {
     const ipc = daemon.ipc.getClient(0).?;
     const frame = (try protocol.parseFrame(ipc.unsentBytes())) orelse return error.NoIPCFrame;
     const msg = try protocol.decode(frame.payload);
-    const expected = try std.fmt.allocPrint(alloc, "{s}{s}{s}", .{
-        "<message xmlns='jabber:server' from='b.example' to='alice@a.example'><body xmlns='jabber:server'>",
-        payload[prefix.len .. payload.len - suffix.len],
-        suffix,
-    });
-    defer alloc.free(expected);
-    try std.testing.expectEqualStrings(expected, msg.s2s_inbound.stanza_xml);
+    try std.testing.expectEqualStrings(payload, msg.s2s_inbound.stanza_xml);
+}
+
+test "S2sDaemon: X1 inbound stanza forwarding preserves exact wire bytes" {
+    const alloc = std.testing.allocator;
+    var daemon = try S2sDaemon.init(alloc, "a.example");
+    defer daemon.deinit();
+    const peer_fd = try attachInboundSocketpairForTest(&daemon, 0);
+    defer posix.close(peer_fd);
+
+    var ipc_fds: [2]posix.fd_t = undefined;
+    if (std.c.socketpair(std.c.AF.UNIX, std.c.SOCK.STREAM | std.c.SOCK.NONBLOCK, 0, &ipc_fds) != 0) {
+        return error.SocketPairFailed;
+    }
+    defer posix.close(ipc_fds[1]);
+    daemon.ipc.clients[0] = .{
+        .fd = ipc_fds[0],
+        .alloc = alloc,
+        .active = true,
+    };
+
+    var scratch: [8]posix.Kevent = undefined;
+    var batch = ChangeList.init(&scratch);
+    const stream_open = "<stream:stream xmlns='jabber:server' xmlns:stream='http://etherx.jabber.org/streams' xmlns:ext='urn:ext' from='b.example' to='a.example' version='1.0'>";
+    try feedInboundForTest(&daemon, &batch, peer_fd, stream_open);
+    daemon.getInbound(0).?.stream.setAuthenticated();
+    try std.testing.expect(daemon.getInbound(0).?.addAuthenticatedDomain("b.example"));
+
+    const stanza = "<presence custom=\"q\" from='bob@b.example/res' to='alice@a.example' id='p1' xmlns:ext='urn:ext'><ext:child ext:a='1'><leaf> a &amp; b </leaf></ext:child><received xmlns='urn:xmpp:receipts'/></presence>";
+    const cut = stanza.len / 2;
+    try feedInboundForTest(&daemon, &batch, peer_fd, stanza[0..cut]);
+    try feedInboundForTest(&daemon, &batch, peer_fd, stanza[cut..]);
+
+    try std.testing.expect(daemon.getInbound(0) != null);
+    const ipc = daemon.ipc.getClient(0).?;
+    const frame = (try protocol.parseFrame(ipc.unsentBytes())) orelse return error.NoIPCFrame;
+    const msg = try protocol.decode(frame.payload);
+    try std.testing.expectEqualStrings(stanza, msg.s2s_inbound.stanza_xml);
+}
+
+test "S2sDaemon: X1 an inherited extension prefix is bound on the forwarded root" {
+    const alloc = std.testing.allocator;
+    var daemon = try S2sDaemon.init(alloc, "a.example");
+    defer daemon.deinit();
+    const peer_fd = try attachInboundSocketpairForTest(&daemon, 0);
+    defer posix.close(peer_fd);
+
+    var ipc_fds: [2]posix.fd_t = undefined;
+    if (std.c.socketpair(std.c.AF.UNIX, std.c.SOCK.STREAM | std.c.SOCK.NONBLOCK, 0, &ipc_fds) != 0) {
+        return error.SocketPairFailed;
+    }
+    defer posix.close(ipc_fds[1]);
+    daemon.ipc.clients[0] = .{
+        .fd = ipc_fds[0],
+        .alloc = alloc,
+        .active = true,
+    };
+
+    var scratch: [8]posix.Kevent = undefined;
+    var batch = ChangeList.init(&scratch);
+    const stream_open = "<stream:stream xmlns='jabber:server' xmlns:stream='http://etherx.jabber.org/streams' xmlns:ext='urn:ext' from='b.example' to='a.example' version='1.0'>";
+    try feedInboundForTest(&daemon, &batch, peer_fd, stream_open);
+    daemon.getInbound(0).?.stream.setAuthenticated();
+    try std.testing.expect(daemon.getInbound(0).?.addAuthenticatedDomain("b.example"));
+
+    try feedInboundForTest(&daemon, &batch, peer_fd, "<message from='bob@b.example' to='alice@a.example'><ext:child ext:a='1'><ext:leaf>exact  bytes</ext:leaf></ext:child></message>");
+
+    const ipc = daemon.ipc.getClient(0).?;
+    const frame = (try protocol.parseFrame(ipc.unsentBytes())) orelse return error.NoIPCFrame;
+    const msg = try protocol.decode(frame.payload);
+    try std.testing.expectEqualStrings(
+        "<message from='bob@b.example' to='alice@a.example' xmlns:ext='urn:ext'><ext:child ext:a='1'><ext:leaf>exact  bytes</ext:leaf></ext:child></message>",
+        msg.s2s_inbound.stanza_xml,
+    );
+}
+
+test "S2sDaemon: X1 an attribute-limit stanza keeps validated facts across namespace materialization" {
+    const alloc = std.testing.allocator;
+    var daemon = try S2sDaemon.init(alloc, "a.example");
+    defer daemon.deinit();
+    const peer_fd = try attachInboundSocketpairForTest(&daemon, 0);
+    defer posix.close(peer_fd);
+
+    var ipc_fds: [2]posix.fd_t = undefined;
+    if (std.c.socketpair(std.c.AF.UNIX, std.c.SOCK.STREAM | std.c.SOCK.NONBLOCK, 0, &ipc_fds) != 0) {
+        return error.SocketPairFailed;
+    }
+    defer posix.close(ipc_fds[1]);
+    daemon.ipc.clients[0] = .{
+        .fd = ipc_fds[0],
+        .alloc = alloc,
+        .active = true,
+    };
+
+    var scratch: [8]posix.Kevent = undefined;
+    var batch = ChangeList.init(&scratch);
+    const stream_open = "<stream:stream xmlns='jabber:server' xmlns:stream='http://etherx.jabber.org/streams' xmlns:ext='urn:ext' from='b.example' to='a.example' version='1.0'>";
+    try feedInboundForTest(&daemon, &batch, peer_fd, stream_open);
+    daemon.getInbound(0).?.stream.setAuthenticated();
+    try std.testing.expect(daemon.getInbound(0).?.addAuthenticatedDomain("b.example"));
+
+    // from/to/type/id plus 60 extension attributes are exactly the ingress
+    // reader's 64-attribute acceptance boundary. Materializing the inherited
+    // ext binding then creates a 65-attribute root on the IPC payload.
+    var stanza_builder: std.ArrayList(u8) = .{};
+    defer stanza_builder.deinit(alloc);
+    var expected_builder: std.ArrayList(u8) = .{};
+    defer expected_builder.deinit(alloc);
+    const root_open = "<message from='bob@b.example' to='alice@a.example' type='chat' id='boundary&#x31;'";
+    try stanza_builder.appendSlice(alloc, root_open);
+    try expected_builder.appendSlice(alloc, root_open);
+    for (0..60) |i| {
+        var attr_buf: [32]u8 = undefined;
+        const attr = try std.fmt.bufPrint(&attr_buf, " a{d}='v{d}'", .{ i, i });
+        try stanza_builder.appendSlice(alloc, attr);
+        try expected_builder.appendSlice(alloc, attr);
+    }
+    try stanza_builder.appendSlice(alloc, "><ext:child/><body>federated</body></message>");
+    try expected_builder.appendSlice(alloc, " xmlns:ext='urn:ext'><ext:child/><body>federated</body></message>");
+
+    try feedInboundForTest(&daemon, &batch, peer_fd, stanza_builder.items);
+
+    const ipc = daemon.ipc.getClient(0).?;
+    const frame = (try protocol.parseFrame(ipc.unsentBytes())) orelse return error.NoIPCFrame;
+    const msg = try protocol.decode(frame.payload);
+    try std.testing.expectEqualStrings(expected_builder.items, msg.s2s_inbound.stanza_xml);
+    try std.testing.expectEqualStrings("message", msg.s2s_inbound.stanza_tag);
+    try std.testing.expectEqualStrings("jabber:server", msg.s2s_inbound.stanza_namespace);
+    try std.testing.expectEqualStrings("chat", msg.s2s_inbound.stanza_type);
+    try std.testing.expectEqualStrings("boundary1", msg.s2s_inbound.stanza_id);
+}
+
+test "S2sDaemon: X1 an extension binding spelled stream survives an alternate stream root prefix" {
+    const alloc = std.testing.allocator;
+    var daemon = try S2sDaemon.init(alloc, "a.example");
+    defer daemon.deinit();
+    const peer_fd = try attachInboundSocketpairForTest(&daemon, 0);
+    defer posix.close(peer_fd);
+
+    var ipc_fds: [2]posix.fd_t = undefined;
+    if (std.c.socketpair(std.c.AF.UNIX, std.c.SOCK.STREAM | std.c.SOCK.NONBLOCK, 0, &ipc_fds) != 0) {
+        return error.SocketPairFailed;
+    }
+    defer posix.close(ipc_fds[1]);
+    daemon.ipc.clients[0] = .{
+        .fd = ipc_fds[0],
+        .alloc = alloc,
+        .active = true,
+    };
+
+    var scratch: [8]posix.Kevent = undefined;
+    var batch = ChangeList.init(&scratch);
+    const stream_open = "<s:stream xmlns='jabber:server' xmlns:s='http://etherx.jabber.org/streams' xmlns:stream='urn:ext' from='b.example' to='a.example' version='1.0'>";
+    try feedInboundForTest(&daemon, &batch, peer_fd, stream_open);
+    daemon.getInbound(0).?.stream.setAuthenticated();
+    try std.testing.expect(daemon.getInbound(0).?.addAuthenticatedDomain("b.example"));
+
+    try feedInboundForTest(&daemon, &batch, peer_fd, "<message from='bob@b.example' to='alice@a.example'><stream:child stream:a='1'/></message>");
+
+    const ipc = daemon.ipc.getClient(0).?;
+    const frame = (try protocol.parseFrame(ipc.unsentBytes())) orelse return error.NoIPCFrame;
+    const msg = try protocol.decode(frame.payload);
+    try std.testing.expectEqualStrings(
+        "<message from='bob@b.example' to='alice@a.example' xmlns:stream='urn:ext'><stream:child stream:a='1'/></message>",
+        msg.s2s_inbound.stanza_xml,
+    );
 }
 
 test "F6: inbound S2S stanza to= on the local domain is prepared before forwarding" {
@@ -4309,8 +4672,10 @@ test "F6: inbound S2S stanza to= on the local domain is prepared before forwardi
     const msg = try protocol.decode(frame.payload);
     try std.testing.expectEqualStrings("naplestb@localhost", msg.s2s_inbound.to_jid);
     try std.testing.expectEqualStrings("Peer@Remote.Example", msg.s2s_inbound.from_jid);
-    try std.testing.expect(std.mem.indexOf(u8, msg.s2s_inbound.stanza_xml, "to='naplestb@localhost'") != null);
-    try std.testing.expect(std.mem.indexOf(u8, msg.s2s_inbound.stanza_xml, "from='Peer@Remote.Example'") != null);
+    try std.testing.expectEqualStrings(
+        "<message from='Peer@Remote.Example' to='naplestb@localhost'><body>hi</body></message>",
+        msg.s2s_inbound.stanza_xml,
+    );
 }
 
 test "F6: an unprepareable inbound to= drops only that stanza" {
@@ -4750,9 +5115,19 @@ test "S2sDaemon: stanza reject path resets before closeInbound frees" {
         .self_closing = true,
     });
 
+    const reader = daemon.readers[slot].?;
+    const wire = "<stream:stream xmlns='jabber:server' xmlns:stream='http://etherx.jabber.org/streams' from='evil.example' to='us.example' version='1.0'>" ++
+        "<message from='eve@evil.example' to='juliet@us.example'/>";
+    var wire_pos: usize = 0;
+    var scan_guard: usize = 0;
+    while (reader.lastRawItem() == null and scan_guard < 100) : (scan_guard += 1) {
+        _ = try reader.next(wire, &wire_pos);
+    }
+    try std.testing.expect(reader.lastRawItem() != null);
+
     var scratch: [8]posix.Kevent = undefined;
     var cl = ChangeList.init(&scratch);
-    dispatchInboundStanza(&daemon, session, &cl);
+    dispatchInboundStanza(&daemon, session, reader, &cl);
     try std.testing.expect(daemon.getInbound(slot) == null); // rejected and closed
 
     // The session chunk is still poison-filled: if resetStanza had run
@@ -5776,6 +6151,7 @@ fn makeTestInbound(alloc: std.mem.Allocator, daemon: *S2sDaemon, slot: usize) !s
     const reader = try alloc.create(XmlReader);
     errdefer alloc.destroy(reader);
     reader.* = XmlReader.init(alloc);
+    reader.setRawItemCapture(true);
     daemon.readers[slot] = reader;
     return .{ .session = session, .peer_fd = fds[1] };
 }
@@ -6285,14 +6661,17 @@ test "S2sDaemon: outbound DANE-TA accepts a leaf named only for the SRV target" 
 
     var peer_done = false;
     const deadline = std.time.milliTimestamp() + 5000;
-    while (!peer_done and conn.tls_state != .established and !conn.isFailed() and std.time.milliTimestamp() < deadline) {
+    while (!peer_done and std.time.milliTimestamp() < deadline) {
+        if (daemon.outbound[0] != conn) break;
+        if (conn.tls_state == .established or conn.isFailed()) break;
         if (!peer_done) {
             peer_done = (peer.doHandshake() catch break) == .complete;
         }
-        if (conn.tls_state != .established and !conn.isFailed()) {
+        if (daemon.outbound[0] == conn and conn.tls_state != .established and !conn.isFailed()) {
             continueOutboundTls(&daemon, &cl, 0, conn);
         }
     }
+    try std.testing.expect(daemon.outbound[0] == conn);
     if (conn.isFailed()) std.debug.print("SRV-target rig failed: {s}\n", .{conn.error_msg});
     try std.testing.expect(conn.tls_state == .established);
     try std.testing.expectEqual(connector_mod.DaneStatus.verified, conn.dane_status);
@@ -9460,16 +9839,13 @@ test "S2sDaemon: stanza from unauthenticated domain on established session is re
     in1.session.stream.setAuthenticated();
 
     // from= names a domain this session never authenticated for.
-    var attrs = [_]xml.Attribute{ testAttr("from", "eve@evil.example"), testAttr("to", "juliet@us.example") };
-    const elem = xml.Element{
-        .name = "message",
-        .prefix = "",
-        .local_name = "message",
-        .namespace_uri = "jabber:server",
-        .attributes = &attrs,
-        .self_closing = true,
-    };
-    processInboundEvent(&daemon, in1.session, daemon.readers[1].?, .{ .element_start = elem }, &cl);
+    const stream_open = "<stream:stream xmlns='jabber:server' xmlns:stream='http://etherx.jabber.org/streams' from='evil.example' to='us.example' version='1.0'>";
+    _ = try posix.write(in1.peer_fd, stream_open);
+    handleInboundReadable(&daemon, &cl, 1);
+    in1.session.stream.setAuthenticated();
+    cl.reset();
+    _ = try posix.write(in1.peer_fd, "<message from='eve@evil.example' to='juliet@us.example'/>");
+    handleInboundReadable(&daemon, &cl, 1);
     try std.testing.expect(daemon.getInbound(1) == null);
     var rbuf: [1024]u8 = undefined;
     const resp = rbuf[0..drainPeer(in1.peer_fd, &rbuf)];
@@ -9481,16 +9857,15 @@ test "S2sDaemon: stanza from unauthenticated domain on established session is re
     defer posix.close(in2.peer_fd);
     in2.session.stream.setAuthenticated();
     _ = in2.session.addAuthenticatedDomain("them.example");
-    var attrs2 = [_]xml.Attribute{ testAttr("from", "romeo@them.example/orchard"), testAttr("to", "juliet@us.example") };
-    const elem2 = xml.Element{
-        .name = "message",
-        .prefix = "",
-        .local_name = "message",
-        .namespace_uri = "jabber:server",
-        .attributes = &attrs2,
-        .self_closing = true,
-    };
-    processInboundEvent(&daemon, in2.session, daemon.readers[2].?, .{ .element_start = elem2 }, &cl);
+    const stream_open2 = "<stream:stream xmlns='jabber:server' xmlns:stream='http://etherx.jabber.org/streams' from='them.example' to='us.example' version='1.0'>";
+    cl.reset();
+    _ = try posix.write(in2.peer_fd, stream_open2);
+    handleInboundReadable(&daemon, &cl, 2);
+    in2.session.stream.setAuthenticated();
+    _ = in2.session.addAuthenticatedDomain("them.example");
+    cl.reset();
+    _ = try posix.write(in2.peer_fd, "<message from='romeo@them.example/orchard' to='juliet@us.example'/>");
+    handleInboundReadable(&daemon, &cl, 2);
     try std.testing.expect(daemon.getInbound(2) != null);
 }
 
