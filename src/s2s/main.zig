@@ -61,6 +61,10 @@ const conf = @import("conf");
 const schema = @import("schema");
 const handshake_pool_mod = @import("handshake_pool");
 
+const tc = @cImport({
+    @cInclude("openssl/ssl.h");
+});
+
 const log = std.log.scoped(.@"xmppd-s2s");
 
 /// Sentinel udata values for kqueue events.
@@ -860,13 +864,7 @@ pub const S2sDaemon = struct {
         };
         if (kept > 0 or conn.hasPendingWrite()) {
             if (self.findOutboundSlot(conn)) |slot| {
-                batch.addWriteOnce(conn.fd, OUTBOUND_UDATA_BASE + slot) catch {
-                    // With no writable edge the retained bytes can never resume.
-                    log.warn("outbound write re-arm failed for {s}", .{conn.remote_domain});
-                    conn.fail("write-failed");
-                    self.closeOutboundConn(batch, conn);
-                    return .closed;
-                };
+                if (!armOutboundWriteRetry(self, batch, slot, conn, "outbound write re-arm")) return .closed;
             }
         }
         return .alive;
@@ -2491,8 +2489,9 @@ fn sendDbVerifyOnCallback(daemon: *S2sDaemon, batch: *ChangeList, conn: *Outboun
             return false;
         };
     }
-    // Buffered bytes under backpressure resume from the writable edge.
-    if (conn.hasPendingWrite() or conn.hasUnsentVerify()) {
+    // Buffered bytes resume from the direction their retry needs. A
+    // read-blocked TLS write is resumed by read dispatch instead.
+    if ((conn.hasPendingWrite() or conn.hasUnsentVerify()) and conn.write_retry != .read) {
         if (daemon.findOutboundSlot(conn)) |slot| {
             batch.addWriteOnce(conn.fd, OUTBOUND_UDATA_BASE + slot) catch {
                 // Nothing is armed: the queued verifies would never go
@@ -2792,8 +2791,47 @@ fn handleInboundWritable(daemon: *S2sDaemon, batch: *ChangeList, slot: usize) vo
 // Outbound connection event handlers
 // ============================================================================
 
-/// Handle a writable event on an outbound connection.
-/// First writable event means TCP connect completed. Then drive the stream protocol.
+/// Arm the direction that can advance the outbound byte cursor. A TLS
+/// retry blocked on read progress is the exception: read dispatch resumes
+/// it explicitly, so writable interest would only spin.
+fn armOutboundWriteRetry(daemon: *S2sDaemon, batch: *ChangeList, slot: usize, conn: *OutboundConnection, op: []const u8) bool {
+    if (conn.write_retry == .read) return true;
+    batch.addWriteOnce(conn.fd, OUTBOUND_UDATA_BASE + slot) catch {
+        failOutboundWritePath(daemon, batch, conn, "write-failed", op);
+        return false;
+    };
+    return true;
+}
+
+/// Readable progress is what a read-blocked TLS write was waiting for.
+/// Resume it after input has been drained, then continue the same bounded
+/// write work a writable edge would have performed.
+fn resumeReadBlockedOutboundWrite(daemon: *S2sDaemon, batch: *ChangeList, slot: usize, conn: *OutboundConnection) FlushOutboundResult {
+    _ = conn.flushWrite() catch {
+        conn.fail("write-failed");
+        daemon.closeOutbound(batch, slot);
+        return .closed;
+    };
+    if (conn.write_retry == .read) return .alive;
+    if (conn.hasUnsentVerify() and conn.canSendDbVerify() and
+        !sendDbVerifyOnCallback(daemon, batch, conn))
+    {
+        daemon.closeOutbound(batch, slot);
+        return .closed;
+    }
+    if (conn.state == .established and !conn.hasPendingWrite() and conn.pendingCount() > 0) {
+        return daemon.flushOutboundStanzas(batch, conn);
+    }
+    if ((conn.hasPendingWrite() or conn.hasUnsentVerify()) and
+        !armOutboundWriteRetry(daemon, batch, slot, conn, "readable write re-arm"))
+    {
+        return .closed;
+    }
+    return .alive;
+}
+
+/// Handle a writable event on an outbound connection. The first writable
+/// event completes TCP connect; later events drive bounded outbox writes.
 fn handleOutboundWritable(daemon: *S2sDaemon, batch: *ChangeList, slot: usize) void {
     if (slot >= MAX_OUTBOUND_CONNS) return;
     const conn = daemon.outbound[slot] orelse return;
@@ -2843,12 +2881,8 @@ fn handleOutboundWritable(daemon: *S2sDaemon, batch: *ChangeList, slot: usize) v
                     failOutboundReadPath(daemon, batch, conn, "stream-open read arm");
                     return;
                 };
-                if (conn.hasPendingWrite()) {
-                    batch.addWriteOnce(conn.fd, OUTBOUND_UDATA_BASE + slot) catch {
-                        failOutboundWritePath(daemon, batch, conn, "write-failed", "stream-open write arm");
-                        return;
-                    };
-                }
+                if (conn.hasPendingWrite() and
+                    !armOutboundWriteRetry(daemon, batch, slot, conn, "stream-open write arm")) return;
             }
         },
         .tls_handshake => {
@@ -2856,12 +2890,17 @@ fn handleOutboundWritable(daemon: *S2sDaemon, batch: *ChangeList, slot: usize) v
             continueOutboundTls(daemon, batch, slot, conn);
         },
         else => {
-            // Flush pending outbox bytes
-            _ = conn.flushWrite() catch {
-                conn.fail("write-failed");
-                daemon.closeOutbound(batch, slot);
-                return;
-            };
+            // Flush pending outbox bytes. A read-blocked TLS retry does
+            // not get another write attempt merely because the socket is
+            // writable; only readable progress can advance it.
+            if (conn.write_retry != .read) {
+                _ = conn.flushWrite() catch {
+                    conn.fail("write-failed");
+                    daemon.closeOutbound(batch, slot);
+                    return;
+                };
+            }
+            if (conn.write_retry == .read) return;
             // db:verify stanzas registered before the post-TLS features go
             // out on this writable edge; earlier the key would travel in
             // cleartext.
@@ -2876,12 +2915,8 @@ fn handleOutboundWritable(daemon: *S2sDaemon, batch: *ChangeList, slot: usize) v
             if (conn.state == .established and !conn.hasPendingWrite() and conn.pendingCount() > 0) {
                 if (daemon.flushOutboundStanzas(batch, conn) == .closed) return;
             }
-            if (conn.hasPendingWrite()) {
-                batch.addWriteOnce(conn.fd, OUTBOUND_UDATA_BASE + slot) catch {
-                    failOutboundWritePath(daemon, batch, conn, "write-failed", "writable re-arm");
-                    return;
-                };
-            }
+            if (conn.hasPendingWrite() and
+                !armOutboundWriteRetry(daemon, batch, slot, conn, "writable re-arm")) return;
         },
     }
 }
@@ -2899,7 +2934,12 @@ fn handleOutboundReadable(daemon: *S2sDaemon, batch: *ChangeList, slot: usize) v
 
     const n = conn.recv() catch |err| {
         switch (err) {
-            error.WouldBlock => return,
+            error.WouldBlock => {
+                if (conn.write_retry == .read) {
+                    _ = resumeReadBlockedOutboundWrite(daemon, batch, slot, conn);
+                }
+                return;
+            },
             else => {
                 conn.fail("read-failed");
                 daemon.closeOutbound(batch, slot);
@@ -2953,13 +2993,14 @@ fn handleOutboundReadable(daemon: *S2sDaemon, batch: *ChangeList, slot: usize) v
         return;
     }
 
-    // Request write notification if there's data to flush
-    if (conn.hasPendingWrite()) {
-        batch.addWriteOnce(conn.fd, OUTBOUND_UDATA_BASE + slot) catch {
-            failOutboundWritePath(daemon, batch, conn, "write-failed", "readable write arm");
-            return;
-        };
+    // Input has been consumed; this is where a pinned TLS retry waiting
+    // for that input is explicitly resumed.
+    if (conn.write_retry == .read) {
+        _ = resumeReadBlockedOutboundWrite(daemon, batch, slot, conn);
+        return;
     }
+    if (conn.hasPendingWrite() and
+        !armOutboundWriteRetry(daemon, batch, slot, conn, "readable write arm")) return;
 }
 
 /// Fail an outbound conn whose protocol write or write-arm cannot be
@@ -3765,12 +3806,8 @@ fn completeOutboundTls(daemon: *S2sDaemon, batch: *ChangeList, slot: usize, conn
         failOutboundReadPath(daemon, batch, conn, "post-TLS stream-open read arm");
         return;
     };
-    if (conn.hasPendingWrite()) {
-        batch.addWriteOnce(conn.fd, OUTBOUND_UDATA_BASE + slot) catch {
-            failOutboundWritePath(daemon, batch, conn, "write-failed", "post-TLS stream-open write arm");
-            return;
-        };
-    }
+    if (conn.hasPendingWrite() and
+        !armOutboundWriteRetry(daemon, batch, slot, conn, "post-TLS stream-open write arm")) return;
 }
 
 /// Whether certificate verification positively rejected a handshake that had
@@ -5620,6 +5657,64 @@ test "S2sDaemon: writable tail teardown is terminal for writable dispatch" {
     try std.testing.expect(daemon.outbound[0] == null);
     try std.testing.expect(daemon.pool.connections.get("them.example") == null);
     try std.testing.expectEqual(@as(u64, 0), cl.closed_fd_skips);
+}
+
+test "S2sDaemon: a read-blocked TLS write waits for readable progress" {
+    const alloc = std.testing.allocator;
+    var daemon = try S2sDaemon.init(alloc, "us.example");
+    defer daemon.deinit();
+
+    var link = try makeTestServerRoleTlsLink(&daemon, "them.example");
+    defer link.deinit();
+    const conn = link.conn;
+    conn.handleAuthSuccess();
+    daemon.outbound[0] = conn;
+    const reader = try alloc.create(XmlReader);
+    reader.* = XmlReader.init(alloc);
+    daemon.outbound_readers[0] = reader;
+    defer {
+        if (daemon.outbound_readers[0]) |r| {
+            r.deinit();
+            alloc.destroy(r);
+            daemon.outbound_readers[0] = null;
+        }
+    }
+
+    // The established client SSL is put back into accept state only as a
+    // deterministic WANT_READ shape, matching lib/net's event-state rig.
+    // Both ends otherwise remain userland TLS on loopback (PR 296498).
+    tc.SSL_set_accept_state(@ptrCast(conn.tls_conn.?.conn.ssl));
+    try conn.queueWrite("pinned-by-tls");
+    try std.testing.expect((try conn.flushWrite()) == .want_read);
+    try std.testing.expect(conn.hasPendingWrite());
+
+    // Writable readiness is the wrong direction for this retry: dispatching
+    // it must not re-arm another writable turn while the pinned write is
+    // waiting for TLS input.
+    var scratch: [8]posix.Kevent = undefined;
+    var cl = ChangeList.init(&scratch);
+    const attempts_before_writable = conn.write_flush_attempts;
+    handleOutboundWritable(&daemon, &cl, 0);
+    try std.testing.expectEqual(attempts_before_writable, conn.write_flush_attempts);
+    try std.testing.expectEqual(@as(usize, 0), cl.count());
+    try std.testing.expect(daemon.outbound[0] == conn);
+
+    // Feed the accept-state machine a real client flight through a raw
+    // relay. After the handshake input is consumed, readable dispatch must
+    // explicitly resume the pinned write rather than stop at receive work.
+    const relay_fds = try makeS2sTestTcpPair();
+    defer posix.close(relay_fds[0]);
+    defer posix.close(relay_fds[1]);
+    var relay_client = try SslConn.initClient(daemon.tls_client_ctx.?, relay_fds[0], "localhost");
+    defer relay_client.deinit();
+    _ = relay_client.doHandshake() catch {};
+    try std.testing.expect((try moveRawTlsFlight(relay_fds[1], link.peer_fd)) > 0);
+
+    const attempts_before_read = conn.write_flush_attempts;
+    cl.reset();
+    handleOutboundReadable(&daemon, &cl, 0);
+    try std.testing.expect(daemon.outbound[0] == conn);
+    try std.testing.expectEqual(attempts_before_read + 1, conn.write_flush_attempts);
 }
 
 test "S2sDaemon: teardown reports only stanzas the write cursor did not finish" {
@@ -8558,6 +8653,39 @@ fn makeTestTlsLink(daemon: *S2sDaemon, origin: []const u8) !TestTlsLink {
     conn.tls_conn = .{ .conn = client };
     conn.tls_state = .established;
     return .{ .conn = conn, .peer = peer, .peer_fd = fds[1] };
+}
+
+/// Loopback TLS link with the outbound fd in the server role. The data path
+/// does not care about the role after establishment, and resetting to
+/// accept state gives tests a deterministic write-WANT_READ shape.
+fn makeTestServerRoleTlsLink(daemon: *S2sDaemon, origin: []const u8) !TestTlsLink {
+    try ensureTestTlsContexts(daemon);
+    const fds = try makeS2sTestTcpPair();
+    errdefer posix.close(fds[0]);
+    errdefer posix.close(fds[1]);
+    const conn = try daemon.pool.getOrCreate(daemon.local_domain, origin);
+    var server = try SslConn.init(daemon.tls_ctx.?, fds[0]);
+    errdefer server.deinit();
+    var peer = try SslConn.initClient(daemon.tls_client_ctx.?, fds[1], "localhost");
+    errdefer peer.deinit();
+    try completeTestTlsHandshake(&server, &peer);
+    conn.fd = fds[0]; // owned by the conn now; pool.deinit closes it
+    conn.tls_conn = .{ .conn = server };
+    conn.tls_state = .established;
+    return .{ .conn = conn, .peer = peer, .peer_fd = fds[1] };
+}
+
+/// Move the small raw TLS flight available on src to dst. Test links are
+/// loopback and nonblocking; these flights are far smaller than a send buf.
+fn moveRawTlsFlight(src: posix.fd_t, dst: posix.fd_t) !usize {
+    if (!try waitFdReadable(src, 1000)) return 0;
+    var buf: [16384]u8 = undefined;
+    const n = posix.read(src, &buf) catch return error.RawFlightReadFailed;
+    var sent: usize = 0;
+    while (sent < n) {
+        sent += posix.write(dst, buf[sent..n]) catch return error.RawFlightWriteFailed;
+    }
+    return n;
 }
 
 /// Start TLS on an already-connected conn and its test peer, completing

@@ -69,6 +69,22 @@ pub const DaneStatus = enum {
 /// Maximum concurrent dialback callbacks on one outbound connection.
 pub const MAX_PENDING_VERIFY = 8;
 
+/// Transport outcome of one bounded outbox flush.
+pub const FlushWriteResult = enum {
+    drained,
+    want_read,
+    want_write,
+    budget_left,
+};
+
+/// Event direction needed to make write progress.
+pub const WriteRetryState = enum {
+    none,
+    read,
+    write,
+    budget,
+};
+
 /// One pending dialback verification exchange on an outbound connection:
 /// an inbound session submitted a db:result and we are waiting for the
 /// origin's verdict on our db:verify. Entries are keyed by (stream id,
@@ -202,6 +218,10 @@ pub const OutboundConnection = struct {
     /// outbox ring/spill movement.
     write_stream_pos: u64 = 0,
     write_flushed_pos: u64 = 0,
+    /// Readiness direction required by the latest incomplete outbox flush.
+    write_retry: WriteRetryState = .none,
+    /// Number of bounded outbox flush attempts with bytes outstanding.
+    write_flush_attempts: u64 = 0,
     /// Connect targets from the last completed resolution, in RFC 2782
     /// try order (AAAA then A per SRV target). The conn owns every slice;
     /// empty until a resolution arrives.
@@ -356,6 +376,8 @@ pub const OutboundConnection = struct {
         self.outbox = net.Outbox.init(self.outbox_ring, self.alloc, OUTBOX_MAX_BYTES, &outbound_outbox_counters);
         self.write_stream_pos = 0;
         self.write_flushed_pos = 0;
+        self.write_retry = .none;
+        self.write_flush_attempts = 0;
     }
 
     /// Hostname of the current target, for logs and TLSA owner names.
@@ -517,19 +539,34 @@ pub const OutboundConnection = struct {
     /// Flush the outbox through the lib/net transport union. Outbox owns
     /// TLS retry pinning: ring bytes never move, and bytes queued behind a
     /// stalled retry are never joined into that retry (kTLS D3/S23).
-    /// Returns true if all data was flushed.
-    pub fn flushWrite(self: *OutboundConnection) !bool {
-        if (!self.hasPendingWrite()) return true;
+    /// Returns the readiness needed by an incomplete flush. A TLS retry
+    /// blocked on input must not be rearmed as writable merely because the
+    /// socket itself can accept bytes.
+    pub fn flushWrite(self: *OutboundConnection) !FlushWriteResult {
+        if (!self.hasPendingWrite()) {
+            self.write_retry = .none;
+            return .drained;
+        }
 
         var transport: net.Transport = .{ .plain = self.fd };
         if (self.tls_conn) |*tls| transport = .{ .tls = tls };
+        self.write_flush_attempts += 1;
         const result = self.outbox.flush(&transport, OUTBOX_FLUSH_BUDGET);
         self.syncWriteCompletion();
-        return switch (result) {
-            .drained => true,
-            .want_read, .want_write, .budget_left => false,
-            .err => error.ConnectionReset,
+        const outcome: FlushWriteResult = switch (result) {
+            .drained => .drained,
+            .want_read => .want_read,
+            .want_write => .want_write,
+            .budget_left => .budget_left,
+            .err => return error.ConnectionReset,
         };
+        self.write_retry = switch (outcome) {
+            .drained => .none,
+            .want_read => .read,
+            .want_write => .write,
+            .budget_left => .budget,
+        };
+        return outcome;
     }
 
     /// Reconcile the logical cursor with the bytes still owned by the
@@ -1157,7 +1194,7 @@ test "OutboundConnection: <proceed/> with plaintext beyond <starttls/> fails the
 
     // A real flush under backpressure: part goes out, the tail lingers.
     const flushed_all = try conn.flushWrite();
-    try std.testing.expect(!flushed_all);
+    try std.testing.expect(flushed_all != .drained);
     try std.testing.expect(conn.hasPendingWrite());
 
     // <proceed/> arrives: the connection must fail, no upgrade begins.
@@ -1511,7 +1548,7 @@ test "OutboundConnection: stalled TLS write pins its slice; bytes queued behind 
 
     // First flush exceeds the send buffer: it must stall and pin the slice.
     try conn.queueWrite(&head);
-    try std.testing.expect(!(try conn.flushWrite()));
+    try std.testing.expect((try conn.flushWrite()) != .drained);
     try std.testing.expect(conn.hasPendingWrite());
 
     // Queue while pinned: the tail must wait behind the pinned slice, not
