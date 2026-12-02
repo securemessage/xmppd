@@ -828,8 +828,13 @@ pub const S2sDaemon = struct {
                     }
                     if (err == error.OutboxFull) {
                         // lib/net Outbox is fail-closed past its byte cap.
-                        // Close now so every byte already accepted and every
-                        // queued stanza receives its terminal delivery-failed.
+                        // Commit the queue compaction before terminal
+                        // teardown: entries already promoted or answered are
+                        // no longer pending-owned, while this stanza and the
+                        // untouched tail remain queue-owned in wire order.
+                        const tail_len = items.len - i;
+                        std.mem.copyForwards(@TypeOf(items[0]), items[kept .. kept + tail_len], items[i..]);
+                        conn.pending_stanzas.items.len = kept + tail_len;
                         log.warn("outbound outbox full for {s}; closing the conn", .{conn.remote_domain});
                         conn.fail("write-failed");
                         self.closeOutboundConn(batch, conn);
