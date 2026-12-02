@@ -137,7 +137,7 @@ pub const OutboundConnection = struct {
     dane_status: DaneStatus = .pending,
     /// Stanzas queued for delivery while connection is establishing.
     pending_stanzas: PendingQueue,
-    /// Origin metadata for stanzas already copied into the write buffer.
+    /// Origin metadata for stanzas already copied into the outbox.
     /// Entries survive until the write cursor passes their end offset, so
     /// teardown can still answer bytes the kernel never accepted.
     write_stanzas: WriteCompletionQueue,
@@ -549,7 +549,7 @@ pub const OutboundConnection = struct {
         }
     }
 
-    /// Copy a stanza into the write buffer while retaining its origin
+    /// Copy a stanza into the outbox while retaining its origin
     /// provenance until every byte reaches the transport. The copies are
     /// made before queueWrite: a failure cannot leave bytes without metadata.
     pub fn queueStanzaWrite(self: *OutboundConnection, allocator: std.mem.Allocator, origin_worker: u16, from: []const u8, to: []const u8, stanza_xml: []const u8) !void {
@@ -711,7 +711,7 @@ pub const OutboundConnection = struct {
     /// STARTTLS proceed received: by the time <proceed/> arrives, all bytes
     /// through the <starttls/> request are by definition on the wire (the
     /// peer could not have seen it otherwise; T250). Anything left in
-    /// the local write buffer was queued after <starttls/>; flushing it now
+    /// the local outbox was queued after <starttls/>; flushing it now
     /// would push plaintext into the TLS record layer, so fail instead.
     pub fn handleStarttlsProceed(self: *OutboundConnection) bool {
         if (self.hasPendingWrite()) {
@@ -929,8 +929,8 @@ pub const PendingStanza = struct {
     }
 };
 
-/// Provenance for one stanza copied into the userspace write buffer. The
-/// stanza payload itself lives in write_buf; end_pos is the logical write
+/// Provenance for one stanza copied into the userspace outbox. The
+/// stanza payload itself lives in the outbox; end_pos is the logical write
 /// position just after its final byte. Owns from_jid and to_jid.
 pub const WriteCompletion = struct {
     origin_worker: u16,

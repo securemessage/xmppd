@@ -856,7 +856,7 @@ pub const S2sDaemon = struct {
         if (kept > 0 or conn.hasPendingWrite()) {
             if (self.findOutboundSlot(conn)) |slot| {
                 batch.addWriteOnce(conn.fd, OUTBOUND_UDATA_BASE + slot) catch {
-                    // With no writable edge the kept tail can never resume.
+                    // With no writable edge the retained bytes can never resume.
                     log.warn("outbound write re-arm failed for {s}", .{conn.remote_domain});
                     conn.fail("write-failed");
                     self.closeOutboundConn(batch, conn);
@@ -905,7 +905,7 @@ pub const S2sDaemon = struct {
         }
     }
 
-    /// Answer stanzas copied into the write buffer whose final byte the
+    /// Answer stanzas copied into the outbox whose final byte the
     /// write cursor never passed. Their order precedes every stanza still
     /// in the pending queue.
     fn failWriteCompletions(self: *S2sDaemon, batch: *ChangeList, conn: *OutboundConnection, reason: []const u8) void {
@@ -2815,7 +2815,7 @@ fn handleOutboundWritable(daemon: *S2sDaemon, batch: *ChangeList, slot: usize) v
                 // Direct TLS — start handshake immediately
                 startOutboundTls(daemon, batch, slot, conn);
             } else {
-                // STARTTLS path — send stream open first via write buffer
+                // STARTTLS path: send stream open first through the outbox
                 var buf: [2048]u8 = undefined;
                 const stream_open = conn.buildStreamOpen(&buf) catch {
                     failOutboundWritePath(daemon, batch, conn, "internal-error", "stream-open build");
@@ -2851,15 +2851,15 @@ fn handleOutboundWritable(daemon: *S2sDaemon, batch: *ChangeList, slot: usize) v
             continueOutboundTls(daemon, batch, slot, conn);
         },
         else => {
-            // Flush pending write buffer
+            // Flush pending outbox bytes
             _ = conn.flushWrite() catch {
                 conn.fail("write-failed");
                 daemon.closeOutbound(batch, slot);
                 return;
             };
-            // db:verify stanzas that could not be queued earlier go out on
-            // this writable edge, but only once the stream is past the
-            // post-TLS features: earlier the key would travel in cleartext.
+            // db:verify stanzas registered before the post-TLS features go
+            // out on this writable edge; earlier the key would travel in
+            // cleartext.
             if (conn.hasUnsentVerify() and conn.canSendDbVerify() and
                 !sendDbVerifyOnCallback(daemon, batch, conn))
             {
@@ -5576,8 +5576,8 @@ test "S2sDaemon: writable tail teardown is terminal for writable dispatch" {
     daemon.outbound[0] = conn;
 
     // A small kernel send buffer makes the first TLS flush stall with bytes
-    // still in the userspace write buffer; the oversized tail then requires
-    // the writable re-arm inside flushOutboundStanzas.
+    // still in the userspace outbox; flushOutboundStanzas must arm the
+    // writable edge that resumes them.
     const sndbuf: c_int = 1024;
     try posix.setsockopt(conn.fd, posix.SOL.SOCKET, posix.SO.SNDBUF, std.mem.asBytes(&sndbuf));
     const pad = try alloc.alloc(u8, 9000);
@@ -9314,15 +9314,14 @@ test "S2sDaemon: a full changelist fails the pending exchanges instead of losing
     const in1 = try makeTestInbound(alloc, &daemon, 1);
     defer posix.close(in1.peer_fd);
 
-    // Room for the whole write buffer to drain in one flush.
-    const big: c_int = 1 << 20;
-    try posix.setsockopt(cb.conn.fd, posix.SOL.SOCKET, posix.SO.SNDBUF, std.mem.asBytes(&big));
-
-    // Fill the conn write buffer: the verify cannot be queued when the
-    // submission arrives and needs the writable edge.
+    // Leave ordinary outbox bytes undrained with a tiny kernel send buffer.
+    // The verify itself fits the bounded outbox; the writable edge is needed
+    // for transport backpressure rather than for byte-cap admission.
+    const sndbuf: c_int = 2048;
+    try posix.setsockopt(cb.conn.fd, posix.SOL.SOCKET, posix.SO.SNDBUF, std.mem.asBytes(&sndbuf));
     var filler: [8192]u8 = undefined;
     @memset(&filler, 'x');
-    while (true) cb.conn.queueWrite(&filler) catch break;
+    try cb.conn.queueWrite(&filler);
 
     // Fill the changelist too: the writable edge cannot be armed, and the
     // exchange must fail loudly instead of waiting for an edge that never
