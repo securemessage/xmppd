@@ -5463,6 +5463,22 @@ fn expectSingleDeliveryFailed(bytes: []const u8, reason: []const u8, from: []con
     try std.testing.expectEqualStrings(to, notice.s2s_delivery_failed.to_jid);
 }
 
+/// Exactly the expected delivery-failed frames are queued, in order. The
+/// final cursor catches both missing notices and duplicates for stanzas
+/// whose ownership already left the pending queue.
+fn expectDeliveryFailedSequence(bytes: []const u8, reason: []const u8, expected_froms: []const []const u8, to: []const u8) !void {
+    var pos: usize = 0;
+    for (expected_froms) |from| {
+        const frame = (try protocol.parseFrame(bytes[pos..])) orelse return error.NoDeliveryFailedNotice;
+        const notice = try protocol.decode(frame.payload);
+        try std.testing.expectEqualStrings(reason, notice.s2s_delivery_failed.error_type);
+        try std.testing.expectEqualStrings(from, notice.s2s_delivery_failed.from_jid);
+        try std.testing.expectEqualStrings(to, notice.s2s_delivery_failed.to_jid);
+        pos += frame.consumed;
+    }
+    try std.testing.expectEqual(bytes.len, pos);
+}
+
 test "S2sDaemon: worker hello maps a lane and replacement displaces the old lane" {
     const alloc = std.testing.allocator;
     var daemon = try S2sDaemon.init(alloc, "us.example");
@@ -5654,6 +5670,46 @@ test "S2sDaemon: teardown reports only stanzas the write cursor did not finish" 
         daemon.ipc.clients[1].unsentBytes(),
         "remote-server-timeout",
         "unsent1@us.example",
+        "b@them.example",
+    );
+}
+
+test "S2sDaemon: outbox-full teardown commits a promoted pending prefix" {
+    const alloc = std.testing.allocator;
+    var daemon = try S2sDaemon.init(alloc, "us.example");
+    defer daemon.deinit();
+    makeBufferOnlyClient(&daemon, alloc);
+
+    var link = try makeTestTlsLink(&daemon, "them.example");
+    defer link.deinit();
+    const conn = link.conn;
+    conn.handleAuthSuccess();
+    daemon.outbound[0] = conn;
+
+    // Sixteen maximum-size stanzas exactly fill the 1 MiB outbox because
+    // promotion copies without flushing. The seventeenth hits the
+    // fail-closed cap after that nonempty promoted prefix, and the
+    // eighteenth is still entirely queue-owned.
+    const stanza_count = 18;
+    const wire = try alloc.alloc(u8, protocol.MAX_PAYLOAD_SIZE);
+    defer alloc.free(wire);
+    @memset(wire, 'x');
+    var from_storage: [stanza_count][32]u8 = undefined;
+    var expected_froms: [stanza_count][]const u8 = undefined;
+    for (0..stanza_count) |i| {
+        expected_froms[i] = try std.fmt.bufPrint(&from_storage[i], "w{d}@us.example", .{i});
+        try conn.queueStanza(alloc, 0, expected_froms[i], "b@them.example", wire);
+    }
+
+    var scratch: [8]posix.Kevent = undefined;
+    var cl = ChangeList.init(&scratch);
+    try std.testing.expectEqual(FlushOutboundResult.closed, daemon.flushOutboundStanzas(&cl, conn));
+
+    try std.testing.expect(daemon.outbound[0] == null);
+    try expectDeliveryFailedSequence(
+        daemon.ipc.clients[0].unsentBytes(),
+        "write-failed",
+        expected_froms[0..],
         "b@them.example",
     );
 }
