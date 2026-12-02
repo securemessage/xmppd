@@ -6684,6 +6684,9 @@ test "S2sDaemon: outbound DANE-TA accepts a leaf named only for the SRV target" 
             peer_done = (peer.doHandshake() catch break) == .complete;
         }
         if (daemon.outbound[0] == conn and conn.tls_state != .established and !conn.isFailed()) {
+            // Each continue is one simulated event-loop dispatch: the real
+            // loop submits the batch before the next event.
+            cl.reset();
             continueOutboundTls(&daemon, &cl, 0, conn);
         }
     }
