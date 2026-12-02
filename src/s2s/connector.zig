@@ -30,6 +30,10 @@ const dns_async = @import("dns_async");
 const dns_mod = @import("dns");
 const net = @import("net");
 
+/// s2s is a single-loop daemon; the counter block is threadlocal so unit
+/// tests on other threads cannot race the production loop's counters.
+threadlocal var outbound_outbox_counters: net.Counters = .{};
+
 /// Outbound connection establishment state.
 pub const OutboundState = enum {
     /// DNS SRV lookup complete, attempting TCP connect.
@@ -169,7 +173,9 @@ pub const OutboundConnection = struct {
     /// outcome is only meaningful after the peer has seen our auth request.
     sasl_auth_sent: bool = false,
     /// TLS connection — null for plain TCP, set after STARTTLS or direct TLS.
-    tls_conn: ?SslConn = null,
+    /// lib/net owns the data-path wrapper so TLS writes share its exact-pin
+    /// rules; the embedded SslConn remains the handshake/DANE object.
+    tls_conn: ?net.Tls = null,
     /// TLS handshake state for kqueue integration.
     tls_state: ?TlsState = null,
     /// The fd and TLS object are owned by an F7 handshake-pool job. While
@@ -186,20 +192,16 @@ pub const OutboundConnection = struct {
     read_buf: [READ_BUF_SIZE]u8 = undefined,
     read_start: usize = 0,
     read_end: usize = 0,
-    /// Write buffer for TLS-aware output.
-    write_buf: [WRITE_BUF_SIZE]u8 = undefined,
-    write_start: usize = 0,
-    write_end: usize = 0,
+    /// Outbound byte storage. The ring is one heap slice allocated at init;
+    /// lib/net Outbox pins TLS retries only in that stable memory and uses
+    /// its bounded spill behind the ring.
+    outbox_ring: []u8,
+    outbox: net.Outbox,
     /// Logical byte positions for every byte ever queued and for the write
     /// cursor. They let stanza completion be tracked independently of
-    /// write_start/write_end resets.
+    /// outbox ring/spill movement.
     write_stream_pos: u64 = 0,
     write_flushed_pos: u64 = 0,
-    /// Length of the pinned TLS write starting at write_start. While > 0,
-    /// flushWrite retries exactly that slice: OpenSSL retains the caller
-    /// buffer across WANT_READ/WANT_WRITE (AGENTS.md identical pointer and
-    /// length rule), so bytes queued after the stall wait behind it (S23).
-    pinned_tls_len: usize = 0,
     /// Connect targets from the last completed resolution, in RFC 2782
     /// try order (AAAA then A per SRV target). The conn owns every slice;
     /// empty until a resolution arrives.
@@ -225,7 +227,9 @@ pub const OutboundConnection = struct {
     queue_started_ms: i64 = 0,
 
     const READ_BUF_SIZE = 8192;
-    const WRITE_BUF_SIZE = 16384;
+    const OUTBOX_RING_SIZE = 16384;
+    const OUTBOX_MAX_BYTES = 1 << 20;
+    const OUTBOX_FLUSH_BUDGET = 64 << 10;
     /// Bound on queued stanzas per domain (X1, ADR-13): overflow is
     /// bounced and counted by the daemon.
     pub const MAX_PENDING_STANZAS = 256;
@@ -240,6 +244,8 @@ pub const OutboundConnection = struct {
         // Copy the domain: callers hand slices that borrow the IPC recv
         // buffer; the pool key depends on it being stable (T275).
         const domain = try allocator.dupe(u8, remote_domain);
+        errdefer allocator.free(domain);
+        const ring = try allocator.alloc(u8, OUTBOX_RING_SIZE);
         return .{
             .remote_domain = domain,
             .local_domain = local_domain,
@@ -248,6 +254,8 @@ pub const OutboundConnection = struct {
             .pending_stanzas = PendingQueue{},
             .write_stanzas = WriteCompletionQueue{},
             .alloc = allocator,
+            .outbox_ring = ring,
+            .outbox = net.Outbox.init(ring, allocator, OUTBOX_MAX_BYTES, &outbound_outbox_counters),
         };
     }
 
@@ -261,10 +269,13 @@ pub const OutboundConnection = struct {
         }
         self.write_stanzas.deinit(allocator);
         allocator.free(self.remote_domain);
+        self.outbox.deinit();
+        allocator.free(self.outbox_ring);
+        self.outbox_ring = &.{};
         // dropTargets below frees the DANE state too (it borrows target data).
         if (self.tls_conn) |*tls| {
-            tls.shutdown();
-            tls.deinit();
+            tls.conn.shutdown();
+            tls.conn.deinit();
             self.tls_conn = null;
         }
         if (self.fd >= 0) {
@@ -321,8 +332,8 @@ pub const OutboundConnection = struct {
     pub fn resetAttemptState(self: *OutboundConnection) void {
         std.debug.assert(!self.tls_pool_inflight);
         if (self.tls_conn) |*tls| {
-            tls.shutdown();
-            tls.deinit();
+            tls.conn.shutdown();
+            tls.conn.deinit();
             self.tls_conn = null;
         }
         self.tls_state = null;
@@ -341,11 +352,10 @@ pub const OutboundConnection = struct {
         self.read_start = 0;
         self.read_end = 0;
         std.debug.assert(self.write_stanzas.items.len == 0);
-        self.write_start = 0;
-        self.write_end = 0;
+        self.outbox.deinit();
+        self.outbox = net.Outbox.init(self.outbox_ring, self.alloc, OUTBOX_MAX_BYTES, &outbound_outbox_counters);
         self.write_stream_pos = 0;
         self.write_flushed_pos = 0;
-        self.pinned_tls_len = 0;
     }
 
     /// Hostname of the current target, for logs and TLSA owner names.
@@ -373,7 +383,7 @@ pub const OutboundConnection = struct {
         @memcpy(hostname_buf[0..self.remote_domain.len], self.remote_domain);
         hostname_buf[self.remote_domain.len] = 0;
 
-        self.tls_conn = SslConn.initClient(ctx, self.fd, &hostname_buf) catch return error.TlsInitFailed;
+        self.tls_conn = .{ .conn = SslConn.initClient(ctx, self.fd, &hostname_buf) catch return error.TlsInitFailed };
         self.tls_state = .handshake_want_read;
     }
 
@@ -382,12 +392,12 @@ pub const OutboundConnection = struct {
     /// tls_conn is null until completion adopts or destroys them.
     pub fn releaseTlsForPool(self: *OutboundConnection) ?struct { fd: posix.fd_t, tls: net.Tls } {
         if (self.tls_pool_inflight) return null;
-        const sc = self.tls_conn orelse return null;
+        const tls = self.tls_conn orelse return null;
         const fd = self.fd;
         self.tls_conn = null;
         self.fd = -1;
         self.tls_pool_inflight = true;
-        return .{ .fd = fd, .tls = .{ .conn = sc } };
+        return .{ .fd = fd, .tls = tls };
     }
 
     /// Put back a handoff the pool refused before taking ownership.
@@ -395,7 +405,7 @@ pub const OutboundConnection = struct {
         std.debug.assert(self.tls_pool_inflight);
         std.debug.assert(self.tls_conn == null);
         self.fd = fd;
-        self.tls_conn = tls.conn;
+        self.tls_conn = tls;
         self.tls_state = .handshake_want_read;
         self.tls_pool_inflight = false;
     }
@@ -405,7 +415,7 @@ pub const OutboundConnection = struct {
         std.debug.assert(self.tls_pool_inflight);
         std.debug.assert(self.tls_conn == null);
         self.fd = fd;
-        self.tls_conn = tls.conn;
+        self.tls_conn = tls;
         self.tls_state = .established;
         self.tls_pool_inflight = false;
     }
@@ -421,7 +431,7 @@ pub const OutboundConnection = struct {
     /// Returns true when the handshake is complete.
     pub fn continueHandshake(self: *OutboundConnection) !bool {
         if (self.tls_conn) |*tls| {
-            const result = tls.doHandshake() catch return error.HandshakeFailed;
+            const result = tls.conn.doHandshake() catch return error.HandshakeFailed;
             switch (result) {
                 .complete => {
                     self.tls_state = .established;
@@ -457,7 +467,7 @@ pub const OutboundConnection = struct {
         const buf = self.read_buf[self.read_end..];
 
         if (self.tls_conn) |*tls| {
-            const result = tls.read(buf) catch |err| {
+            const result = tls.conn.read(buf) catch |err| {
                 return switch (err) {
                     ssl_mod.SslError.ConnectionClosed => @as(usize, 0),
                     else => error.ConnectionReset,
@@ -494,75 +504,43 @@ pub const OutboundConnection = struct {
         self.read_start += n;
     }
 
-    /// Queue data to the write buffer.
+    /// Queue data to the lib/net outbox. The outbox copies immediately, so
+    /// caller-owned frames may be reused as soon as this returns.
     pub fn queueWrite(self: *OutboundConnection, data: []const u8) !void {
-        const available = self.write_buf.len - self.write_end;
-        if (data.len > available) return error.BufferFull;
-        @memcpy(self.write_buf[self.write_end .. self.write_end + data.len], data);
-        self.write_end += data.len;
-        self.write_stream_pos += data.len;
+        const parts = [_][]const u8{data};
+        switch (self.outbox.append(&parts)) {
+            .queued, .spilled => self.write_stream_pos += data.len,
+            .failed_closed => return error.OutboxFull,
+        }
     }
 
-    /// Flush the write buffer to the socket (TLS-aware).
+    /// Flush the outbox through the lib/net transport union. Outbox owns
+    /// TLS retry pinning: ring bytes never move, and bytes queued behind a
+    /// stalled retry are never joined into that retry (kTLS D3/S23).
     /// Returns true if all data was flushed.
-    ///
-    /// When a TLS write stalls, this retries only the pinned prefix; bytes
-    /// queued after the stall are flushed by later calls once the pin
-    /// releases. The TLS record layer never sees a slice that differs from
-    /// the stalled one in pointer or length (S23).
     pub fn flushWrite(self: *OutboundConnection) !bool {
-        if (self.write_start >= self.write_end) return true;
+        if (!self.hasPendingWrite()) return true;
 
-        const flush_end = if (self.pinned_tls_len > 0)
-            self.write_start + self.pinned_tls_len
-        else
-            self.write_end;
-        const data = self.write_buf[self.write_start..flush_end];
-
-        if (self.tls_conn) |*tls| {
-            const result = tls.write(data) catch return error.ConnectionReset;
-            switch (result) {
-                .ok => |n| {
-                    self.write_start += n;
-                    self.noteWriteBytes(n);
-                    self.pinned_tls_len -|= n;
-                    if (self.write_start >= self.write_end) {
-                        self.write_start = 0;
-                        self.write_end = 0;
-                        self.pinned_tls_len = 0;
-                        return true;
-                    }
-                    return false;
-                },
-                .want_read, .want_write => {
-                    // OpenSSL retains the caller buffer across the retry;
-                    // pin the exact slice and let nothing grow it.
-                    self.pinned_tls_len = data.len;
-                    return false;
-                },
-            }
-        }
-
-        const n = posix.write(self.fd, data) catch |err| {
-            return switch (err) {
-                error.WouldBlock => false,
-                else => error.ConnectionReset,
-            };
+        var transport: net.Transport = .{ .plain = self.fd };
+        if (self.tls_conn) |*tls| transport = .{ .tls = tls };
+        const result = self.outbox.flush(&transport, OUTBOX_FLUSH_BUDGET);
+        self.syncWriteCompletion();
+        return switch (result) {
+            .drained => true,
+            .want_read, .want_write, .budget_left => false,
+            .err => error.ConnectionReset,
         };
-        self.write_start += n;
-        self.noteWriteBytes(n);
-        if (self.write_start >= self.write_end) {
-            self.write_start = 0;
-            self.write_end = 0;
-            return true;
-        }
-        return false;
     }
 
-    /// Advance the logical write cursor and retire stanza provenance only
-    /// after the cursor has passed that stanza's final byte.
-    fn noteWriteBytes(self: *OutboundConnection, n: usize) void {
-        self.write_flushed_pos += n;
+    /// Reconcile the logical cursor with the bytes still owned by the
+    /// outbox, then retire stanza provenance only after the cursor has
+    /// passed that stanza's final byte.
+    fn syncWriteCompletion(self: *OutboundConnection) void {
+        const outstanding: u64 = @intCast(self.outbox.bytes());
+        if (self.write_stream_pos < outstanding) return;
+        const flushed_pos = self.write_stream_pos - outstanding;
+        if (flushed_pos <= self.write_flushed_pos) return;
+        self.write_flushed_pos = flushed_pos;
         while (self.write_stanzas.items.len > 0 and
             self.write_stanzas.items[0].end_pos <= self.write_flushed_pos)
         {
@@ -600,7 +578,7 @@ pub const OutboundConnection = struct {
 
     /// Whether there is pending write data.
     pub fn hasPendingWrite(self: *const OutboundConnection) bool {
-        return self.write_start < self.write_end;
+        return self.outbox.bytes() != 0;
     }
 
     /// Queue a stanza for delivery once the connection is established.
@@ -1088,7 +1066,7 @@ test "OutboundConnection: canSendDbVerify requires a TLS layer" {
         return error.SocketPairFailed;
     defer posix.close(fds[1]);
     conn.fd = fds[0]; // owned by the conn now; deinit closes it
-    conn.tls_conn = try SslConn.initClient(ctx, fds[0], null);
+    conn.tls_conn = .{ .conn = try SslConn.initClient(ctx, fds[0], null) };
     try std.testing.expect(conn.canSendDbVerify());
 }
 
@@ -1441,6 +1419,38 @@ fn makeTestTcpPair() ![2]posix.fd_t {
     return .{ client_fd, server_fd };
 }
 
+test "OutboundConnection: a stanza larger than the inline ring spills through the outbox" {
+    const alloc = std.testing.allocator;
+    const fds = try makeTestTcpPair();
+    defer posix.close(fds[1]);
+
+    var conn = try OutboundConnection.init(alloc, "a.example", "b.example");
+    defer conn.deinit(alloc);
+    conn.fd = fds[0];
+
+    const stanza_len = 20 * 1024;
+    const stanza = try alloc.alloc(u8, stanza_len);
+    defer alloc.free(stanza);
+    for (stanza, 0..) |*b, i| b.* = @truncate(i *% 31);
+
+    try conn.queueStanzaWrite(alloc, 7, "sender@a.example", "peer@b.example", stanza);
+    var received = try std.ArrayList(u8).initCapacity(alloc, stanza_len);
+    defer received.deinit(alloc);
+    var chunk: [8192]u8 = undefined;
+    const deadline = std.time.milliTimestamp() + 2000;
+    while (received.items.len < stanza_len and std.time.milliTimestamp() < deadline) {
+        if (conn.hasPendingWrite()) _ = try conn.flushWrite();
+        const n = posix.read(fds[1], &chunk) catch |err| switch (err) {
+            error.WouldBlock => continue,
+            else => return error.PeerReadFailed,
+        };
+        if (n == 0) return error.UnexpectedEof;
+        received.appendSlice(alloc, chunk[0..n]) catch return error.OutOfMemory;
+    }
+    try std.testing.expectEqualSlices(u8, stanza, received.items);
+    try std.testing.expect(conn.write_stanzas.items.len == 0);
+}
+
 test "OutboundConnection: stalled TLS write pins its slice; bytes queued behind it still arrive" {
     const alloc = std.testing.allocator;
     var tmp = std.testing.tmpDir(.{});
@@ -1480,15 +1490,15 @@ test "OutboundConnection: stalled TLS write pins its slice; bytes queued behind 
     var conn = try OutboundConnection.init(alloc, "a.example", "b.example");
     defer conn.deinit(alloc); // also closes fds[0]
     conn.fd = fds[0];
-    conn.tls_conn = try SslConn.initClient(client_ctx, fds[0], null);
+    conn.tls_conn = .{ .conn = try SslConn.initClient(client_ctx, fds[0], null) };
     conn.tls_state = .established;
     var server = try SslConn.init(server_ctx, fds[1]);
     defer server.deinit();
-    try driveTestTlsHandshake(&server, &conn.tls_conn.?);
+    try driveTestTlsHandshake(&server, &conn.tls_conn.?.conn);
 
     // Q11: the accessors behind the post-handshake kTLS log line.
     {
-        const tls = &(conn.tls_conn orelse unreachable);
+        const tls = &(conn.tls_conn orelse unreachable).conn;
         try std.testing.expect(tls.versionName().len > 0);
         try std.testing.expect(tls.cipherName().len > 0);
         _ = tls.ktlsSend();
@@ -1502,7 +1512,7 @@ test "OutboundConnection: stalled TLS write pins its slice; bytes queued behind 
     // First flush exceeds the send buffer: it must stall and pin the slice.
     try conn.queueWrite(&head);
     try std.testing.expect(!(try conn.flushWrite()));
-    try std.testing.expectEqual(@as(usize, head_len), conn.pinned_tls_len);
+    try std.testing.expect(conn.hasPendingWrite());
 
     // Queue while pinned: the tail must wait behind the pinned slice, not
     // grow the retry.
@@ -1528,7 +1538,6 @@ test "OutboundConnection: stalled TLS write pins its slice; bytes queued behind 
     try std.testing.expectEqual(received.len, got);
     try std.testing.expect(std.mem.eql(u8, &head, received[0..head_len]));
     try std.testing.expectEqualStrings(tail, received[head_len..][0..tail.len]);
-    try std.testing.expectEqual(@as(usize, 0), conn.pinned_tls_len);
     try std.testing.expect(!conn.hasPendingWrite());
 }
 
