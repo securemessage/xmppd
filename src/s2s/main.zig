@@ -2807,7 +2807,7 @@ fn armOutboundWriteRetry(daemon: *S2sDaemon, batch: *ChangeList, slot: usize, co
 /// Resume it after input has been drained, then continue the same bounded
 /// write work a writable edge would have performed.
 fn resumeReadBlockedOutboundWrite(daemon: *S2sDaemon, batch: *ChangeList, slot: usize, conn: *OutboundConnection) FlushOutboundResult {
-    _ = conn.flushWrite() catch {
+    _ = conn.resumeReadBlockedWrite() catch {
         conn.fail("write-failed");
         daemon.closeOutbound(batch, slot);
         return .closed;
@@ -2890,16 +2890,14 @@ fn handleOutboundWritable(daemon: *S2sDaemon, batch: *ChangeList, slot: usize) v
             continueOutboundTls(daemon, batch, slot, conn);
         },
         else => {
-            // Flush pending outbox bytes. A read-blocked TLS retry does
-            // not get another write attempt merely because the socket is
-            // writable; only readable progress can advance it.
-            if (conn.write_retry != .read) {
-                _ = conn.flushWrite() catch {
-                    conn.fail("write-failed");
-                    daemon.closeOutbound(batch, slot);
-                    return;
-                };
-            }
+            // Flush pending outbox bytes. The shared driver keeps a
+            // read-blocked TLS retry untouched here; only readable progress
+            // can advance it.
+            _ = conn.flushWrite() catch {
+                conn.fail("write-failed");
+                daemon.closeOutbound(batch, slot);
+                return;
+            };
             if (conn.write_retry == .read) return;
             // db:verify stanzas registered before the post-TLS features go
             // out on this writable edge; earlier the key would travel in
@@ -5663,6 +5661,9 @@ test "S2sDaemon: a read-blocked TLS write waits for readable progress" {
     const alloc = std.testing.allocator;
     var daemon = try S2sDaemon.init(alloc, "us.example");
     defer daemon.deinit();
+    makeBufferOnlyClientAt(&daemon, alloc, 0);
+    daemon.ipc_slot_workers[0] = 0;
+    daemon.worker_ipc_slots[0] = 0;
 
     var link = try makeTestServerRoleTlsLink(&daemon, "them.example");
     defer link.deinit();
@@ -5697,6 +5698,18 @@ test "S2sDaemon: a read-blocked TLS write waits for readable progress" {
     handleOutboundWritable(&daemon, &cl, 0);
     try std.testing.expectEqual(attempts_before_writable, conn.write_flush_attempts);
     try std.testing.expectEqual(@as(usize, 0), cl.count());
+    try std.testing.expect(daemon.outbound[0] == conn);
+
+    // New local work may append behind the pinned write, but it is not
+    // readable progress: submitting it must not retry the pin.
+    const attempts_before_producer = conn.write_flush_attempts;
+    daemon.handleCoreMessage(&cl, 0, .{ .s2s_deliver = .{
+        .from_jid = "a@us.example",
+        .to_jid = "b@them.example",
+        .stanza_xml = "<message><body>producer</body></message>",
+    } });
+    try std.testing.expectEqual(attempts_before_producer, conn.write_flush_attempts);
+    try std.testing.expect(conn.hasPendingWrite());
     try std.testing.expect(daemon.outbound[0] == conn);
 
     // Feed the accept-state machine a real client flight through a raw

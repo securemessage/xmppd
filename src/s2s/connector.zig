@@ -539,15 +539,27 @@ pub const OutboundConnection = struct {
     /// Flush the outbox through the lib/net transport union. Outbox owns
     /// TLS retry pinning: ring bytes never move, and bytes queued behind a
     /// stalled retry are never joined into that retry (kTLS D3/S23).
-    /// Returns the readiness needed by an incomplete flush. A TLS retry
-    /// blocked on input must not be rearmed as writable merely because the
-    /// socket itself can accept bytes.
+    /// Returns the readiness needed by an incomplete flush. A retry already
+    /// blocked on input reports want_read without touching the transport;
+    /// only readable dispatch resumes it through resumeReadBlockedWrite.
     pub fn flushWrite(self: *OutboundConnection) !FlushWriteResult {
         if (!self.hasPendingWrite()) {
             self.write_retry = .none;
             return .drained;
         }
+        if (self.write_retry == .read) return .want_read;
+        return self.flushWriteNow();
+    }
 
+    /// Retry a read-blocked write after readable dispatch. This is the only
+    /// path that lifts the shared flush driver's read gate.
+    pub fn resumeReadBlockedWrite(self: *OutboundConnection) !FlushWriteResult {
+        if (self.write_retry != .read) return self.flushWrite();
+        self.write_retry = .none;
+        return self.flushWriteNow();
+    }
+
+    fn flushWriteNow(self: *OutboundConnection) !FlushWriteResult {
         var transport: net.Transport = .{ .plain = self.fd };
         if (self.tls_conn) |*tls| transport = .{ .tls = tls };
         self.write_flush_attempts += 1;
