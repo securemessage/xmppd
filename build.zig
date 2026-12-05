@@ -1189,6 +1189,7 @@ pub fn build(b: *std.Build) void {
     s2s_dialback_test_mod.addImport("dns", dns_mod);
     s2s_dialback_test_mod.addImport("dns_async", dns_async_mod);
     s2s_dialback_test_mod.addImport("xmpp", xmpp_mod);
+    s2s_dialback_test_mod.addImport("net", net_conn_mod);
     s2s_dialback_test_mod.linkSystemLibrary("ssl", .{});
     s2s_dialback_test_mod.linkSystemLibrary("crypto", .{});
 
@@ -1212,6 +1213,7 @@ pub fn build(b: *std.Build) void {
     s2s_session_test_mod.addImport("dns", dns_mod);
     s2s_session_test_mod.addImport("dns_async", dns_async_mod);
     s2s_session_test_mod.addImport("xmpp", xmpp_mod);
+    s2s_session_test_mod.addImport("net", net_conn_mod);
     s2s_session_test_mod.linkSystemLibrary("ssl", .{});
     s2s_session_test_mod.linkSystemLibrary("crypto", .{});
 

@@ -61,6 +61,10 @@ const conf = @import("conf");
 const schema = @import("schema");
 const handshake_pool_mod = @import("handshake_pool");
 
+const tc = @cImport({
+    @cInclude("openssl/ssl.h");
+});
+
 const log = std.log.scoped(.@"xmppd-s2s");
 
 /// Sentinel udata values for kqueue events.
@@ -791,14 +795,12 @@ pub const S2sDaemon = struct {
     }
 
     /// Flush queued stanzas on an established outbound connection.
-    /// Every flushed PendingStanza frees all three owned slices; a full
-    /// write buffer keeps the unconsumed tail queued and arms a one-shot
-    /// write event so the writable edge resumes it. The event is armed for
-    /// a kept tail OR unsent buffered bytes: a drain that empties the
-    /// write buffer into kernel sendspace leaves hasPendingWrite() false
-    /// and would strand the tail until the next stanza (T275). A stanza
-    /// that can never fit the write buffer is failed to the sender instead
-    /// of wedging the queue.
+    /// Every flushed PendingStanza frees all three owned slices after its
+    /// bytes and provenance enter the bounded lib/net outbox. Unsent
+    /// outbox bytes arm a one-shot write event so the writable edge
+    /// resumes them. Outbox byte-cap overflow is fail-closed; a stanza
+    /// beyond the IPC payload cap is failed to the sender instead of
+    /// wedging the queue.
     fn flushOutboundStanzas(self: *S2sDaemon, batch: *ChangeList, conn: *OutboundConnection) FlushOutboundResult {
         // Stanzas never travel before TLS. A conn in .established without a
         // TLS layer is a downgrade: keep the queue where it is.
@@ -812,7 +814,7 @@ pub const S2sDaemon = struct {
         var stalled = false;
         while (i < items.len) : (i += 1) {
             const stanza = items[i];
-            if (stanza.xml.len > conn.write_buf.len) {
+            if (stanza.xml.len > protocol.MAX_PAYLOAD_SIZE) {
                 log.warn("outbound stanza too large for {s} ({d} bytes); delivery-failed", .{ conn.remote_domain, stanza.xml.len });
                 self.sendDeliveryFailed(batch, stanza.origin_worker, stanza.from_jid, stanza.to_jid, "stanza-too-large");
                 stanza.deinit(self.allocator);
@@ -828,10 +830,24 @@ pub const S2sDaemon = struct {
                         stanza.deinit(self.allocator);
                         continue;
                     }
-                    // Backpressure, not a drop: the tail stays in order and
-                    // the writable edge retries it (the structural answer is
-                    // X1's bounded queue with delivery-failed, T278).
-                    log.warn("outbound write buffer full for {s}: {d} stanza(s) stay queued", .{ conn.remote_domain, items.len - i });
+                    if (err == error.OutboxFull) {
+                        // lib/net Outbox is fail-closed past its byte cap.
+                        // Commit the queue compaction before terminal
+                        // teardown: entries already promoted or answered are
+                        // no longer pending-owned, while this stanza and the
+                        // untouched tail remain queue-owned in wire order.
+                        const tail_len = items.len - i;
+                        std.mem.copyForwards(@TypeOf(items[0]), items[kept .. kept + tail_len], items[i..]);
+                        conn.pending_stanzas.items.len = kept + tail_len;
+                        log.warn("outbound outbox full for {s}; closing the conn", .{conn.remote_domain});
+                        conn.fail("write-failed");
+                        self.closeOutboundConn(batch, conn);
+                        return .closed;
+                    }
+                    // write_stanzas metadata pressure is transient: entries
+                    // retire as bytes reach the transport. Keep the tail in
+                    // order and let the writable edge retry it.
+                    log.warn("outbound write metadata full for {s}: {d} stanza(s) stay queued", .{ conn.remote_domain, items.len - i });
                     stalled = true;
                 }
             }
@@ -848,13 +864,7 @@ pub const S2sDaemon = struct {
         };
         if (kept > 0 or conn.hasPendingWrite()) {
             if (self.findOutboundSlot(conn)) |slot| {
-                batch.addWriteOnce(conn.fd, OUTBOUND_UDATA_BASE + slot) catch {
-                    // With no writable edge the kept tail can never resume.
-                    log.warn("outbound write re-arm failed for {s}", .{conn.remote_domain});
-                    conn.fail("write-failed");
-                    self.closeOutboundConn(batch, conn);
-                    return .closed;
-                };
+                if (!armOutboundWriteRetry(self, batch, slot, conn, "outbound write re-arm")) return .closed;
             }
         }
         return .alive;
@@ -898,7 +908,7 @@ pub const S2sDaemon = struct {
         }
     }
 
-    /// Answer stanzas copied into the write buffer whose final byte the
+    /// Answer stanzas copied into the outbox whose final byte the
     /// write cursor never passed. Their order precedes every stanza still
     /// in the pending queue.
     fn failWriteCompletions(self: *S2sDaemon, batch: *ChangeList, conn: *OutboundConnection, reason: []const u8) void {
@@ -2424,13 +2434,11 @@ fn initiateDialbackCallback(daemon: *S2sDaemon, batch: *ChangeList, session: *S2
 }
 
 /// Send db:verify stanzas for every registered callback that has not been
-/// sent yet on this outbound connection. Returns false when the write
-/// failed: the exchanges the connection carried are answered with a
-/// dialback error and the caller tears it down, so a submitting stream is
-/// never left waiting
-/// for a verdict that can no longer arrive. Verifies that could not be
-/// queued (full write buffer) stay unsent and go out from the writable
-/// edge.
+/// sent yet on this outbound connection. Returns false when the write or
+/// fail-closed outbox fails: the caller tears the conn down, so every
+/// exchange receives its terminal verdict instead of waiting for one that
+/// can no longer arrive. Verifies registered before the post-TLS edge
+/// stay unsent until that edge.
 fn sendDbVerifyOnCallback(daemon: *S2sDaemon, batch: *ChangeList, conn: *OutboundConnection) bool {
     for (&conn.db_pending, 0..) |*p, idx| {
         if (!p.in_use or p.verify_sent) continue;
@@ -2461,8 +2469,12 @@ fn sendDbVerifyOnCallback(daemon: *S2sDaemon, batch: *ChangeList, conn: *Outboun
         };
 
         conn.queueWrite(verify_xml) catch {
-            log.warn("dialback callback: write buffer full, db:verify for stream {s} waits for the writable edge", .{sid});
-            continue;
+            // Outbox fullness is fail-closed in lib/net, not transient
+            // fixed-buffer pressure. The caller tears down the conn and
+            // every exchange receives its terminal error verdict.
+            log.warn("dialback callback: outbox full for stream {s}; failing the conn", .{sid});
+            conn.fail("write-failed");
+            return false;
         };
         p.verify_sent = true;
         log.info("dialback callback: sent db:verify to {s} for stream {s}", .{ conn.remote_domain, sid });
@@ -2477,9 +2489,9 @@ fn sendDbVerifyOnCallback(daemon: *S2sDaemon, batch: *ChangeList, conn: *Outboun
             return false;
         };
     }
-    // Buffered bytes under backpressure and verifies that could not be
-    // queued both resume from the writable edge.
-    if (conn.hasPendingWrite() or conn.hasUnsentVerify()) {
+    // Buffered bytes resume from the direction their retry needs. A
+    // read-blocked TLS write is resumed by read dispatch instead.
+    if ((conn.hasPendingWrite() or conn.hasUnsentVerify()) and conn.write_retry != .read) {
         if (daemon.findOutboundSlot(conn)) |slot| {
             batch.addWriteOnce(conn.fd, OUTBOUND_UDATA_BASE + slot) catch {
                 // Nothing is armed: the queued verifies would never go
@@ -2779,8 +2791,47 @@ fn handleInboundWritable(daemon: *S2sDaemon, batch: *ChangeList, slot: usize) vo
 // Outbound connection event handlers
 // ============================================================================
 
-/// Handle a writable event on an outbound connection.
-/// First writable event means TCP connect completed. Then drive the stream protocol.
+/// Arm the direction that can advance the outbound byte cursor. A TLS
+/// retry blocked on read progress is the exception: read dispatch resumes
+/// it explicitly, so writable interest would only spin.
+fn armOutboundWriteRetry(daemon: *S2sDaemon, batch: *ChangeList, slot: usize, conn: *OutboundConnection, op: []const u8) bool {
+    if (conn.write_retry == .read) return true;
+    batch.addWriteOnce(conn.fd, OUTBOUND_UDATA_BASE + slot) catch {
+        failOutboundWritePath(daemon, batch, conn, "write-failed", op);
+        return false;
+    };
+    return true;
+}
+
+/// Readable progress is what a read-blocked TLS write was waiting for.
+/// Resume it after input has been drained, then continue the same bounded
+/// write work a writable edge would have performed.
+fn resumeReadBlockedOutboundWrite(daemon: *S2sDaemon, batch: *ChangeList, slot: usize, conn: *OutboundConnection) FlushOutboundResult {
+    _ = conn.resumeReadBlockedWrite() catch {
+        conn.fail("write-failed");
+        daemon.closeOutbound(batch, slot);
+        return .closed;
+    };
+    if (conn.write_retry == .read) return .alive;
+    if (conn.hasUnsentVerify() and conn.canSendDbVerify() and
+        !sendDbVerifyOnCallback(daemon, batch, conn))
+    {
+        daemon.closeOutbound(batch, slot);
+        return .closed;
+    }
+    if (conn.state == .established and !conn.hasPendingWrite() and conn.pendingCount() > 0) {
+        return daemon.flushOutboundStanzas(batch, conn);
+    }
+    if ((conn.hasPendingWrite() or conn.hasUnsentVerify()) and
+        !armOutboundWriteRetry(daemon, batch, slot, conn, "readable write re-arm"))
+    {
+        return .closed;
+    }
+    return .alive;
+}
+
+/// Handle a writable event on an outbound connection. The first writable
+/// event completes TCP connect; later events drive bounded outbox writes.
 fn handleOutboundWritable(daemon: *S2sDaemon, batch: *ChangeList, slot: usize) void {
     if (slot >= MAX_OUTBOUND_CONNS) return;
     const conn = daemon.outbound[slot] orelse return;
@@ -2807,7 +2858,7 @@ fn handleOutboundWritable(daemon: *S2sDaemon, batch: *ChangeList, slot: usize) v
                 // Direct TLS — start handshake immediately
                 startOutboundTls(daemon, batch, slot, conn);
             } else {
-                // STARTTLS path — send stream open first via write buffer
+                // STARTTLS path: send stream open first through the outbox
                 var buf: [2048]u8 = undefined;
                 const stream_open = conn.buildStreamOpen(&buf) catch {
                     failOutboundWritePath(daemon, batch, conn, "internal-error", "stream-open build");
@@ -2830,12 +2881,8 @@ fn handleOutboundWritable(daemon: *S2sDaemon, batch: *ChangeList, slot: usize) v
                     failOutboundReadPath(daemon, batch, conn, "stream-open read arm");
                     return;
                 };
-                if (conn.hasPendingWrite()) {
-                    batch.addWriteOnce(conn.fd, OUTBOUND_UDATA_BASE + slot) catch {
-                        failOutboundWritePath(daemon, batch, conn, "write-failed", "stream-open write arm");
-                        return;
-                    };
-                }
+                if (conn.hasPendingWrite() and
+                    !armOutboundWriteRetry(daemon, batch, slot, conn, "stream-open write arm")) return;
             }
         },
         .tls_handshake => {
@@ -2843,15 +2890,18 @@ fn handleOutboundWritable(daemon: *S2sDaemon, batch: *ChangeList, slot: usize) v
             continueOutboundTls(daemon, batch, slot, conn);
         },
         else => {
-            // Flush pending write buffer
+            // Flush pending outbox bytes. The shared driver keeps a
+            // read-blocked TLS retry untouched here; only readable progress
+            // can advance it.
             _ = conn.flushWrite() catch {
                 conn.fail("write-failed");
                 daemon.closeOutbound(batch, slot);
                 return;
             };
-            // db:verify stanzas that could not be queued earlier go out on
-            // this writable edge, but only once the stream is past the
-            // post-TLS features: earlier the key would travel in cleartext.
+            if (conn.write_retry == .read) return;
+            // db:verify stanzas registered before the post-TLS features go
+            // out on this writable edge; earlier the key would travel in
+            // cleartext.
             if (conn.hasUnsentVerify() and conn.canSendDbVerify() and
                 !sendDbVerifyOnCallback(daemon, batch, conn))
             {
@@ -2863,12 +2913,8 @@ fn handleOutboundWritable(daemon: *S2sDaemon, batch: *ChangeList, slot: usize) v
             if (conn.state == .established and !conn.hasPendingWrite() and conn.pendingCount() > 0) {
                 if (daemon.flushOutboundStanzas(batch, conn) == .closed) return;
             }
-            if (conn.hasPendingWrite()) {
-                batch.addWriteOnce(conn.fd, OUTBOUND_UDATA_BASE + slot) catch {
-                    failOutboundWritePath(daemon, batch, conn, "write-failed", "writable re-arm");
-                    return;
-                };
-            }
+            if (conn.hasPendingWrite() and
+                !armOutboundWriteRetry(daemon, batch, slot, conn, "writable re-arm")) return;
         },
     }
 }
@@ -2886,7 +2932,12 @@ fn handleOutboundReadable(daemon: *S2sDaemon, batch: *ChangeList, slot: usize) v
 
     const n = conn.recv() catch |err| {
         switch (err) {
-            error.WouldBlock => return,
+            error.WouldBlock => {
+                if (conn.write_retry == .read) {
+                    _ = resumeReadBlockedOutboundWrite(daemon, batch, slot, conn);
+                }
+                return;
+            },
             else => {
                 conn.fail("read-failed");
                 daemon.closeOutbound(batch, slot);
@@ -2940,13 +2991,14 @@ fn handleOutboundReadable(daemon: *S2sDaemon, batch: *ChangeList, slot: usize) v
         return;
     }
 
-    // Request write notification if there's data to flush
-    if (conn.hasPendingWrite()) {
-        batch.addWriteOnce(conn.fd, OUTBOUND_UDATA_BASE + slot) catch {
-            failOutboundWritePath(daemon, batch, conn, "write-failed", "readable write arm");
-            return;
-        };
+    // Input has been consumed; this is where a pinned TLS retry waiting
+    // for that input is explicitly resumed.
+    if (conn.write_retry == .read) {
+        _ = resumeReadBlockedOutboundWrite(daemon, batch, slot, conn);
+        return;
     }
+    if (conn.hasPendingWrite() and
+        !armOutboundWriteRetry(daemon, batch, slot, conn, "readable write arm")) return;
 }
 
 /// Fail an outbound conn whose protocol write or write-arm cannot be
@@ -3389,7 +3441,7 @@ fn startOutboundTls(daemon: *S2sDaemon, batch: *ChangeList, slot: usize, conn: *
         if (use_dane) {
             // DANE must be armed before the first handshake step;
             // SSL_dane_enable afterwards cannot influence this handshake.
-            conn.dane_prepared = tls.prepareDane(state) catch {
+            conn.dane_prepared = tls.conn.prepareDane(state) catch {
                 log.err("outbound {s}: cannot arm DANE", .{conn.remote_domain});
                 conn.fail("dane-arm-failed");
                 daemon.closeOutbound(batch, slot);
@@ -3398,7 +3450,7 @@ fn startOutboundTls(daemon: *S2sDaemon, batch: *ChangeList, slot: usize, conn: *
         } else {
             // Published but unusable RRset: PKIX against the system store,
             // with the module's identifiers so a subject CN never matches.
-            tls.applyPkixFallback(state) catch {
+            tls.conn.applyPkixFallback(state) catch {
                 log.err("outbound {s}: cannot apply the PKIX fallback", .{conn.remote_domain});
                 conn.fail("dane-arm-failed");
                 daemon.closeOutbound(batch, slot);
@@ -3663,9 +3715,9 @@ fn handleOutboundHandshakeCompletions(daemon: *S2sDaemon, batch: *ChangeList) vo
 /// Continue a non-blocking outbound TLS handshake.
 fn continueOutboundTls(daemon: *S2sDaemon, batch: *ChangeList, slot: usize, conn: *OutboundConnection) void {
     const complete = conn.continueHandshake() catch {
-        const dane_rejected = if (conn.tls_conn) |*tls| confirmedOutboundDaneRejection(conn, tls) else false;
+        const dane_rejected = if (conn.tls_conn) |*tls| confirmedOutboundDaneRejection(conn, &tls.conn) else false;
         if (dane_rejected) {
-            if (conn.tls_conn) |*tls| logDaneHandshakeFailureTls(conn, tls);
+            if (conn.tls_conn) |*tls| logDaneHandshakeFailureTls(conn, &tls.conn);
             log.warn("outbound TLS certificate verification failed for {s}", .{conn.remote_domain});
             // Verification ran and rejected the TLSA-armed peer: permanent
             // (ADR-13), so the queued stanzas bounce at once.
@@ -3703,8 +3755,9 @@ fn completeOutboundTls(daemon: *S2sDaemon, batch: *ChangeList, slot: usize, conn
     // Q11: offload fallback is silent, so engagement, version and cipher
     // are logged once per handshake (tokens: ktls, ktls-tx, ktls-rx, sw).
     if (conn.tls_conn) |*tls| {
-        const mode: []const u8 = if (tls.ktlsSend() and tls.ktlsRecv()) "ktls" else if (tls.ktlsSend()) "ktls-tx" else if (tls.ktlsRecv()) "ktls-rx" else "sw";
-        log.info("outbound TLS handshake complete for {s} version={s} cipher={s} mode={s}", .{ conn.remote_domain, tls.versionName(), tls.cipherName(), mode });
+        const sc = &tls.conn;
+        const mode: []const u8 = if (sc.ktlsSend() and sc.ktlsRecv()) "ktls" else if (sc.ktlsSend()) "ktls-tx" else if (sc.ktlsRecv()) "ktls-rx" else "sw";
+        log.info("outbound TLS handshake complete for {s} version={s} cipher={s} mode={s}", .{ conn.remote_domain, sc.versionName(), sc.cipherName(), mode });
     } else {
         log.info("outbound TLS handshake complete for {s} mode=none", .{conn.remote_domain});
     }
@@ -3751,12 +3804,8 @@ fn completeOutboundTls(daemon: *S2sDaemon, batch: *ChangeList, slot: usize, conn
         failOutboundReadPath(daemon, batch, conn, "post-TLS stream-open read arm");
         return;
     };
-    if (conn.hasPendingWrite()) {
-        batch.addWriteOnce(conn.fd, OUTBOUND_UDATA_BASE + slot) catch {
-            failOutboundWritePath(daemon, batch, conn, "write-failed", "post-TLS stream-open write arm");
-            return;
-        };
-    }
+    if (conn.hasPendingWrite() and
+        !armOutboundWriteRetry(daemon, batch, slot, conn, "post-TLS stream-open write arm")) return;
 }
 
 /// Whether certificate verification positively rejected a handshake that had
@@ -3825,11 +3874,11 @@ fn recordOutboundDane(daemon: *S2sDaemon, batch: *ChangeList, slot: usize, conn:
         return;
     };
 
-    const status: connector_mod.DaneStatus = switch (tls.daneVerdict(conn.dane_prepared, state).outcome) {
+    const status: connector_mod.DaneStatus = switch (tls.conn.daneVerdict(conn.dane_prepared, state).outcome) {
         .verified => .verified,
         .no_usable_records => .no_records,
         .failed => blk: {
-            logDaneHandshakeFailureTls(conn, tls);
+            logDaneHandshakeFailureTls(conn, &tls.conn);
             break :blk .failed;
         },
     };
@@ -5137,10 +5186,10 @@ test "S2sDaemon: stanza reject path resets before closeInbound frees" {
     try pf.checkQuarantine();
 }
 
-test "S2sDaemon: flushOutboundStanzas frees from/to/xml and keeps the overflow tail (T275)" {
+test "S2sDaemon: flushOutboundStanzas frees from/to/xml as stanzas enter the outbox" {
     // std.testing.allocator reports any leak at teardown: flushed stanzas
-    // must free from_jid/to_jid, and a full write buffer must keep the
-    // tail queued in order.
+    // must free from_jid/to_jid once their bytes and provenance move into
+    // the bounded outbox.
     const alloc = std.testing.allocator;
     var daemon = try S2sDaemon.init(alloc, "us.example");
     defer daemon.deinit();
@@ -5159,17 +5208,15 @@ test "S2sDaemon: flushOutboundStanzas frees from/to/xml and keeps the overflow t
 
     try conn.queueStanza(alloc, 0, "a@us.example", "b@them.example", "<message to='b@them.example'><body>small</body></message>");
     try conn.queueStanza(alloc, 0, "a@us.example", "b@them.example", big);
-    try conn.queueStanza(alloc, 0, "a@us.example", "b@them.example", big); // third does not fit the 16 KiB buffer
+    try conn.queueStanza(alloc, 0, "a@us.example", "b@them.example", big);
 
     var scratch: [8]posix.Kevent = undefined;
     var cl = ChangeList.init(&scratch);
     _ = daemon.flushOutboundStanzas(&cl, conn);
-    // One stanza must survive queued for the next flush, in order.
-    try std.testing.expectEqual(@as(usize, 1), conn.pendingCount());
-    try std.testing.expectEqualStrings("b@them.example", conn.pending_stanzas.items[0].to_jid);
+    try std.testing.expectEqual(@as(usize, 0), conn.pendingCount());
 }
 
-test "S2sDaemon: a kept tail resumes on the writable edge of an idle link (T275)" {
+test "S2sDaemon: outbox bytes resume on the writable edge of an idle link" {
     const alloc = std.testing.allocator;
     var daemon = try S2sDaemon.init(alloc, "us.example");
     defer daemon.deinit();
@@ -5191,15 +5238,17 @@ test "S2sDaemon: a kept tail resumes on the writable edge of an idle link (T275)
     try conn.queueStanza(alloc, 0, "a@us.example", "b@them.example", big);
     try conn.queueStanza(alloc, 0, "a@us.example", "b@them.example", big);
 
-    var scratch: [8]posix.Kevent = undefined;
+    // A tiny kernel send buffer leaves bytes in the outbox after the first
+    // flush. They, not an application-side stanza tail, are what the
+    // writable edge must resume.
+    const sndbuf: c_int = 2048;
+    try posix.setsockopt(conn.fd, posix.SOL.SOCKET, posix.SO.SNDBUF, std.mem.asBytes(&sndbuf));
+
+    var scratch: [64]posix.Kevent = undefined;
     var cl = ChangeList.init(&scratch);
     _ = daemon.flushOutboundStanzas(&cl, conn);
-    try std.testing.expectEqual(@as(usize, 1), conn.pendingCount()); // tail kept
-
-    // The drained socket left hasPendingWrite() false, so the kept tail
-    // must arm its own one-shot write event: without the event the tail is
-    // stranded until the next stanza arrives (T275).
-    try std.testing.expect(!conn.hasPendingWrite());
+    try std.testing.expectEqual(@as(usize, 0), conn.pendingCount());
+    try std.testing.expect(conn.hasPendingWrite());
     try std.testing.expectEqual(@as(usize, 1), cl.count());
     const ev = cl.slice()[0];
     try std.testing.expect(ev.filter == std.c.EVFILT.WRITE);
@@ -5207,14 +5256,21 @@ test "S2sDaemon: a kept tail resumes on the writable edge of an idle link (T275)
     try std.testing.expectEqual(@as(@TypeOf(ev.ident), @intCast(conn.fd)), ev.ident);
     try std.testing.expectEqual(@as(@TypeOf(ev.udata), OUTBOUND_UDATA_BASE), ev.udata);
 
-    // Drain the peer so the next flush has room, then fire the writable
-    // edge with NO new stanza arriving: the tail must resume by itself.
-    var rbuf: [20480]u8 = undefined;
-    _ = drainTlsPeer(&link.peer, &rbuf);
-    handleOutboundWritable(&daemon, &cl, 0);
-    try std.testing.expectEqual(@as(usize, 0), conn.pendingCount());
-    const got = rbuf[0..drainTlsPeer(&link.peer, &rbuf)];
-    try std.testing.expect(std.mem.indexOf(u8, got, "b@them.example") != null);
+    var received = try std.ArrayList(u8).initCapacity(alloc, 24 * 1024);
+    defer received.deinit(alloc);
+    var rounds: usize = 0;
+    while (daemon.outbound[0] == conn and conn.hasPendingWrite() and rounds < 16) : (rounds += 1) {
+        var sink: [4096]u8 = undefined;
+        const n = drainTlsPeer(&link.peer, &sink);
+        try received.appendSlice(alloc, sink[0..n]);
+        handleOutboundWritable(&daemon, &cl, 0);
+    }
+    try std.testing.expect(daemon.outbound[0] == conn);
+    try std.testing.expect(!conn.hasPendingWrite());
+    var tail_buf: [8192]u8 = undefined;
+    const tail_n = drainTlsPeer(&link.peer, &tail_buf);
+    try received.appendSlice(alloc, tail_buf[0..tail_n]);
+    try std.testing.expect(std.mem.indexOf(u8, received.items, "b@them.example") != null);
 }
 
 test "S2sDaemon: an oversize stanza is delivery-failed instead of wedging the queue (T275)" {
@@ -5228,9 +5284,9 @@ test "S2sDaemon: an oversize stanza is delivery-failed instead of wedging the qu
     const conn = link.conn;
     conn.handleAuthSuccess();
 
-    // A stanza that can never fit the 16 KiB write buffer, queued ahead of
-    // a deliverable one: it must fail delivery and let the follower out.
-    const huge_pad = try alloc.alloc(u8, 20000);
+    // A stanza beyond the IPC payload cap, queued ahead of a deliverable
+    // one: it must fail delivery and let the follower out.
+    const huge_pad = try alloc.alloc(u8, 70000);
     defer alloc.free(huge_pad);
     @memset(huge_pad, 'y');
     const huge = try std.fmt.allocPrint(alloc, "<message to='b@them.example'><body>{s}</body></message>", .{huge_pad});
@@ -5447,6 +5503,22 @@ fn expectSingleDeliveryFailed(bytes: []const u8, reason: []const u8, from: []con
     try std.testing.expectEqualStrings(to, notice.s2s_delivery_failed.to_jid);
 }
 
+/// Exactly the expected delivery-failed frames are queued, in order. The
+/// final cursor catches both missing notices and duplicates for stanzas
+/// whose ownership already left the pending queue.
+fn expectDeliveryFailedSequence(bytes: []const u8, reason: []const u8, expected_froms: []const []const u8, to: []const u8) !void {
+    var pos: usize = 0;
+    for (expected_froms) |from| {
+        const frame = (try protocol.parseFrame(bytes[pos..])) orelse return error.NoDeliveryFailedNotice;
+        const notice = try protocol.decode(frame.payload);
+        try std.testing.expectEqualStrings(reason, notice.s2s_delivery_failed.error_type);
+        try std.testing.expectEqualStrings(from, notice.s2s_delivery_failed.from_jid);
+        try std.testing.expectEqualStrings(to, notice.s2s_delivery_failed.to_jid);
+        pos += frame.consumed;
+    }
+    try std.testing.expectEqual(bytes.len, pos);
+}
+
 test "S2sDaemon: worker hello maps a lane and replacement displaces the old lane" {
     const alloc = std.testing.allocator;
     var daemon = try S2sDaemon.init(alloc, "us.example");
@@ -5560,8 +5632,8 @@ test "S2sDaemon: writable tail teardown is terminal for writable dispatch" {
     daemon.outbound[0] = conn;
 
     // A small kernel send buffer makes the first TLS flush stall with bytes
-    // still in the userspace write buffer; the oversized tail then requires
-    // the writable re-arm inside flushOutboundStanzas.
+    // still in the userspace outbox; flushOutboundStanzas must arm the
+    // writable edge that resumes them.
     const sndbuf: c_int = 1024;
     try posix.setsockopt(conn.fd, posix.SOL.SOCKET, posix.SO.SNDBUF, std.mem.asBytes(&sndbuf));
     const pad = try alloc.alloc(u8, 9000);
@@ -5583,6 +5655,79 @@ test "S2sDaemon: writable tail teardown is terminal for writable dispatch" {
     try std.testing.expect(daemon.outbound[0] == null);
     try std.testing.expect(daemon.pool.connections.get("them.example") == null);
     try std.testing.expectEqual(@as(u64, 0), cl.closed_fd_skips);
+}
+
+test "S2sDaemon: a read-blocked TLS write waits for readable progress" {
+    const alloc = std.testing.allocator;
+    var daemon = try S2sDaemon.init(alloc, "us.example");
+    defer daemon.deinit();
+    makeBufferOnlyClientAt(&daemon, alloc, 0);
+    daemon.ipc_slot_workers[0] = 0;
+    daemon.worker_ipc_slots[0] = 0;
+
+    var link = try makeTestServerRoleTlsLink(&daemon, "them.example");
+    defer link.deinit();
+    const conn = link.conn;
+    conn.handleAuthSuccess();
+    daemon.outbound[0] = conn;
+    const reader = try alloc.create(XmlReader);
+    reader.* = XmlReader.init(alloc);
+    daemon.outbound_readers[0] = reader;
+    defer {
+        if (daemon.outbound_readers[0]) |r| {
+            r.deinit();
+            alloc.destroy(r);
+            daemon.outbound_readers[0] = null;
+        }
+    }
+
+    // The established client SSL is put back into accept state only as a
+    // deterministic WANT_READ shape, matching lib/net's event-state rig.
+    // Both ends otherwise remain userland TLS on loopback (PR 296498).
+    tc.SSL_set_accept_state(@ptrCast(conn.tls_conn.?.conn.ssl));
+    try conn.queueWrite("pinned-by-tls");
+    try std.testing.expect((try conn.flushWrite()) == .want_read);
+    try std.testing.expect(conn.hasPendingWrite());
+
+    // Writable readiness is the wrong direction for this retry: dispatching
+    // it must not re-arm another writable turn while the pinned write is
+    // waiting for TLS input.
+    var scratch: [8]posix.Kevent = undefined;
+    var cl = ChangeList.init(&scratch);
+    const attempts_before_writable = conn.write_flush_attempts;
+    handleOutboundWritable(&daemon, &cl, 0);
+    try std.testing.expectEqual(attempts_before_writable, conn.write_flush_attempts);
+    try std.testing.expectEqual(@as(usize, 0), cl.count());
+    try std.testing.expect(daemon.outbound[0] == conn);
+
+    // New local work may append behind the pinned write, but it is not
+    // readable progress: submitting it must not retry the pin.
+    const attempts_before_producer = conn.write_flush_attempts;
+    daemon.handleCoreMessage(&cl, 0, .{ .s2s_deliver = .{
+        .from_jid = "a@us.example",
+        .to_jid = "b@them.example",
+        .stanza_xml = "<message><body>producer</body></message>",
+    } });
+    try std.testing.expectEqual(attempts_before_producer, conn.write_flush_attempts);
+    try std.testing.expect(conn.hasPendingWrite());
+    try std.testing.expect(daemon.outbound[0] == conn);
+
+    // Feed the accept-state machine a real client flight through a raw
+    // relay. After the handshake input is consumed, readable dispatch must
+    // explicitly resume the pinned write rather than stop at receive work.
+    const relay_fds = try makeS2sTestTcpPair();
+    defer posix.close(relay_fds[0]);
+    defer posix.close(relay_fds[1]);
+    var relay_client = try SslConn.initClient(daemon.tls_client_ctx.?, relay_fds[0], "localhost");
+    defer relay_client.deinit();
+    _ = relay_client.doHandshake() catch {};
+    try std.testing.expect((try moveRawTlsFlight(relay_fds[1], link.peer_fd)) > 0);
+
+    const attempts_before_read = conn.write_flush_attempts;
+    cl.reset();
+    handleOutboundReadable(&daemon, &cl, 0);
+    try std.testing.expect(daemon.outbound[0] == conn);
+    try std.testing.expectEqual(attempts_before_read + 1, conn.write_flush_attempts);
 }
 
 test "S2sDaemon: teardown reports only stanzas the write cursor did not finish" {
@@ -5638,6 +5783,46 @@ test "S2sDaemon: teardown reports only stanzas the write cursor did not finish" 
         daemon.ipc.clients[1].unsentBytes(),
         "remote-server-timeout",
         "unsent1@us.example",
+        "b@them.example",
+    );
+}
+
+test "S2sDaemon: outbox-full teardown commits a promoted pending prefix" {
+    const alloc = std.testing.allocator;
+    var daemon = try S2sDaemon.init(alloc, "us.example");
+    defer daemon.deinit();
+    makeBufferOnlyClient(&daemon, alloc);
+
+    var link = try makeTestTlsLink(&daemon, "them.example");
+    defer link.deinit();
+    const conn = link.conn;
+    conn.handleAuthSuccess();
+    daemon.outbound[0] = conn;
+
+    // Sixteen maximum-size stanzas exactly fill the 1 MiB outbox because
+    // promotion copies without flushing. The seventeenth hits the
+    // fail-closed cap after that nonempty promoted prefix, and the
+    // eighteenth is still entirely queue-owned.
+    const stanza_count = 18;
+    const wire = try alloc.alloc(u8, protocol.MAX_PAYLOAD_SIZE);
+    defer alloc.free(wire);
+    @memset(wire, 'x');
+    var from_storage: [stanza_count][32]u8 = undefined;
+    var expected_froms: [stanza_count][]const u8 = undefined;
+    for (0..stanza_count) |i| {
+        expected_froms[i] = try std.fmt.bufPrint(&from_storage[i], "w{d}@us.example", .{i});
+        try conn.queueStanza(alloc, 0, expected_froms[i], "b@them.example", wire);
+    }
+
+    var scratch: [8]posix.Kevent = undefined;
+    var cl = ChangeList.init(&scratch);
+    try std.testing.expectEqual(FlushOutboundResult.closed, daemon.flushOutboundStanzas(&cl, conn));
+
+    try std.testing.expect(daemon.outbound[0] == null);
+    try expectDeliveryFailedSequence(
+        daemon.ipc.clients[0].unsentBytes(),
+        "write-failed",
+        expected_froms[0..],
         "b@them.example",
     );
 }
@@ -6306,12 +6491,12 @@ fn runTestDaneHandshakeNamed(
     conn.fd = fds[0];
     conn.target_port = 5269;
     try adoptTestTarget(conn, records);
-    conn.tls_conn = try SslConn.initClient(daemon.tls_client_ctx_dane.?, fds[0], "localhost");
+    conn.tls_conn = .{ .conn = try SslConn.initClient(daemon.tls_client_ctx_dane.?, fds[0], "localhost") };
 
     // DANE is armed from the connection's own state so there is exactly one
     // owner of the arena: the connection frees it at deinit.
     conn.dane_state = try ssl.initDane(alloc, .{ .names = names }, records);
-    conn.dane_prepared = try conn.tls_conn.?.prepareDane(&conn.dane_state.?);
+    conn.dane_prepared = try conn.tls_conn.?.conn.prepareDane(&conn.dane_state.?);
 
     var completed = false;
     var peer_done = false;
@@ -6334,7 +6519,7 @@ fn runTestDaneHandshakeNamed(
     // Read the verdict while the state is still alive: after a failed
     // handshake it carries the named reason, and after a successful one it
     // is what the production path records.
-    const verdict: ?ssl.DaneVerdict = if (conn.tls_conn) |*tls| tls.daneVerdict(conn.dane_prepared, &conn.dane_state.?) else null;
+    const verdict: ?ssl.DaneVerdict = if (conn.tls_conn) |*tls| tls.conn.daneVerdict(conn.dane_prepared, &conn.dane_state.?) else null;
     return .{ .conn = conn, .completed = completed, .verdict = verdict };
 }
 
@@ -6668,6 +6853,9 @@ test "S2sDaemon: outbound DANE-TA accepts a leaf named only for the SRV target" 
             peer_done = (peer.doHandshake() catch break) == .complete;
         }
         if (daemon.outbound[0] == conn and conn.tls_state != .established and !conn.isFailed()) {
+            // Each continue is one simulated event-loop dispatch: the real
+            // loop submits the batch before the next event.
+            cl.reset();
             continueOutboundTls(&daemon, &cl, 0, conn);
         }
     }
@@ -7251,7 +7439,7 @@ test "S2sDaemon: a DANE-failed outbound conn is never read after teardown (T277)
 
     const conn = try daemon.pool.getOrCreate("us.example", "them.example");
     conn.fd = fds[0]; // conn.deinit closes it via closeOutbound below
-    conn.tls_conn = try SslConn.initClient(client_ctx, fds[0], "localhost");
+    conn.tls_conn = .{ .conn = try SslConn.initClient(client_ctx, fds[0], "localhost") };
     conn.tls_state = .handshake_want_read;
     conn.state = .tls_handshake;
 
@@ -7330,7 +7518,7 @@ test "S2sDaemon: outbound TLS handshake completes through the F7 pool" {
 
     const conn = try daemon.pool.getOrCreate("us.example", "them.example");
     conn.fd = fds[0];
-    conn.tls_conn = try SslConn.initClient(daemon.tls_client_ctx.?, fds[0], "localhost");
+    conn.tls_conn = .{ .conn = try SslConn.initClient(daemon.tls_client_ctx.?, fds[0], "localhost") };
     conn.tls_state = .handshake_want_read;
     conn.state = .tls_handshake;
 
@@ -7451,7 +7639,7 @@ test "S2sDaemon: a full handshake pool backs off instead of closing the outbound
     const conn = try daemon.pool.getOrCreate("us.example", "them.example");
     try conn.queueStanza(alloc, 0, "juliet@us.example", "romeo@them.example", "<message><body>held</body></message>");
     conn.fd = fds[0];
-    conn.tls_conn = try SslConn.initClient(client_ctx, fds[0], "localhost");
+    conn.tls_conn = .{ .conn = try SslConn.initClient(client_ctx, fds[0], "localhost") };
     conn.tls_state = .handshake_want_read;
     conn.state = .tls_handshake;
 
@@ -7500,7 +7688,7 @@ test "S2sDaemon: pooled outbound TLS timeout retries as a temporary target failu
 
     const conn = try daemon.pool.getOrCreate("us.example", "them.example");
     conn.fd = fds[0];
-    conn.tls_conn = try SslConn.initClient(client_ctx, fds[0], "localhost");
+    conn.tls_conn = .{ .conn = try SslConn.initClient(client_ctx, fds[0], "localhost") };
     conn.tls_state = .handshake_want_read;
     conn.state = .tls_handshake;
 
@@ -7577,7 +7765,7 @@ test "S2sDaemon: pooled TLS timeout resets transport state before the second tar
     conn.adoptTargets(targets);
     conn.next_idx = 1;
     conn.fd = first_fds[0];
-    conn.tls_conn = try SslConn.initClient(client_ctx, first_fds[0], "localhost");
+    conn.tls_conn = .{ .conn = try SslConn.initClient(client_ctx, first_fds[0], "localhost") };
     conn.tls_state = .handshake_want_read;
     conn.state = .tls_handshake;
 
@@ -7631,9 +7819,9 @@ fn makePooledDaneAttempt(daemon: *S2sDaemon, records: []const ssl.DaneRecord, st
     try adoptTestTarget(conn, records);
     conn.next_idx = 1;
     conn.fd = fds[0];
-    conn.tls_conn = try SslConn.initClient(daemon.tls_client_ctx_dane.?, fds[0], "localhost");
+    conn.tls_conn = .{ .conn = try SslConn.initClient(daemon.tls_client_ctx_dane.?, fds[0], "localhost") };
     conn.dane_state = try ssl.initDane(alloc, .{ .names = &.{"them.example"} }, records);
-    conn.dane_prepared = try conn.tls_conn.?.prepareDane(&conn.dane_state.?);
+    conn.dane_prepared = try conn.tls_conn.?.conn.prepareDane(&conn.dane_state.?);
     conn.tls_state = .handshake_want_read;
     conn.state = .tls_handshake;
     return .{ .conn = conn, .fds = fds };
@@ -7699,9 +7887,9 @@ test "S2sDaemon: F7 local failure with DANE armed retries as transient internal 
     const conn = try daemon.pool.getOrCreate("us.example", "them.example");
     try conn.queueStanza(alloc, 0, "juliet@us.example", "romeo@them.example", "<message><body>held</body></message>");
     conn.fd = fds[0];
-    conn.tls_conn = try SslConn.initClient(daemon.tls_client_ctx_dane.?, fds[0], "localhost");
+    conn.tls_conn = .{ .conn = try SslConn.initClient(daemon.tls_client_ctx_dane.?, fds[0], "localhost") };
     conn.dane_state = try ssl.initDane(alloc, .{ .names = &.{"them.example"} }, &records);
-    conn.dane_prepared = try conn.tls_conn.?.prepareDane(&conn.dane_state.?);
+    conn.dane_prepared = try conn.tls_conn.?.conn.prepareDane(&conn.dane_state.?);
     conn.tls_state = .handshake_want_read;
     conn.state = .tls_handshake;
 
@@ -7822,7 +8010,7 @@ test "S2sDaemon: pooled DANE-armed local verifier errors retry without bouncing"
         const stanza_xml = "<message><body>held-local-verify</body></message>";
         const attempt = try makePooledDaneAttempt(&daemon, &records, stanza_xml);
         const conn = attempt.conn;
-        conn.tls_conn.?.setVerifyResultForTest(verify_code);
+        conn.tls_conn.?.conn.setVerifyResultForTest(verify_code);
 
         const slot: usize = 14;
         daemon.outbound[slot] = conn;
@@ -7874,7 +8062,7 @@ test "S2sDaemon: direct DANE-armed local verifier errors retry without bouncing"
         const stanza_xml = "<message><body>held-direct-local-verify</body></message>";
         const attempt = try makePooledDaneAttempt(&daemon, &records, stanza_xml);
         const conn = attempt.conn;
-        conn.tls_conn.?.setVerifyResultForTest(verify_code);
+        conn.tls_conn.?.conn.setVerifyResultForTest(verify_code);
 
         const slot: usize = 15;
         daemon.outbound[slot] = conn;
@@ -7917,7 +8105,7 @@ test "S2sDaemon: direct DANE-armed peer verifier rejections bounce permanently" 
         }};
         const attempt = try makePooledDaneAttempt(&daemon, &records, "<message><body>bounce-direct-verify</body></message>");
         const conn = attempt.conn;
-        conn.tls_conn.?.setVerifyResultForTest(verify_code);
+        conn.tls_conn.?.conn.setVerifyResultForTest(verify_code);
 
         const slot: usize = 16;
         daemon.outbound[slot] = conn;
@@ -7970,7 +8158,7 @@ test "S2sDaemon: pooled DANE-armed peer verifier rejections bounce permanently" 
         }};
         const attempt = try makePooledDaneAttempt(&daemon, &records, "<message><body>bounce-pooled-verify</body></message>");
         const conn = attempt.conn;
-        conn.tls_conn.?.setVerifyResultForTest(verify_code);
+        conn.tls_conn.?.conn.setVerifyResultForTest(verify_code);
 
         const slot: usize = 17;
         daemon.outbound[slot] = conn;
@@ -8085,9 +8273,9 @@ test "S2sDaemon: pooled production-path DANE mismatch stays permanent" {
     try conn.queueStanza(alloc, 0, "juliet@us.example", "romeo@them.example", "<message><body>bounce</body></message>");
     conn.fd = fds[0];
     try adoptTestTarget(conn, &records);
-    conn.tls_conn = try SslConn.initClient(daemon.tls_client_ctx_dane.?, fds[0], "localhost");
+    conn.tls_conn = .{ .conn = try SslConn.initClient(daemon.tls_client_ctx_dane.?, fds[0], "localhost") };
     conn.dane_state = try ssl.initDane(alloc, .{ .names = &.{"them.example"} }, &records);
-    conn.dane_prepared = try conn.tls_conn.?.prepareDane(&conn.dane_state.?);
+    conn.dane_prepared = try conn.tls_conn.?.conn.prepareDane(&conn.dane_state.?);
     conn.tls_state = .handshake_want_read;
     conn.state = .tls_handshake;
 
@@ -8154,7 +8342,7 @@ test "S2sDaemon: owner-loop handoff survives failure completion fd reuse" {
     try loop.addFd(old_fd, .write, 1234);
     const conn = try daemon.pool.getOrCreate("us.example", "them.example");
     conn.fd = old_fd;
-    conn.tls_conn = try SslConn.initClient(client_ctx, old_fd, "localhost");
+    conn.tls_conn = .{ .conn = try SslConn.initClient(client_ctx, old_fd, "localhost") };
     conn.tls_state = .handshake_want_read;
     conn.state = .tls_handshake;
     const slot: usize = 11;
@@ -8236,7 +8424,7 @@ test "S2sDaemon: stale pooled TLS completion cannot adopt a reused outbound slot
 
     const first = try daemon.pool.getOrCreate("us.example", "them.example");
     first.fd = fds[0];
-    first.tls_conn = try SslConn.initClient(daemon.tls_client_ctx.?, fds[0], "localhost");
+    first.tls_conn = .{ .conn = try SslConn.initClient(daemon.tls_client_ctx.?, fds[0], "localhost") };
     first.tls_state = .handshake_want_read;
     first.state = .tls_handshake;
 
@@ -8475,9 +8663,42 @@ fn makeTestTlsLink(daemon: *S2sDaemon, origin: []const u8) !TestTlsLink {
     errdefer peer.deinit();
     try completeTestTlsHandshake(&client, &peer);
     conn.fd = fds[0]; // owned by the conn now; pool.deinit closes it
-    conn.tls_conn = client;
+    conn.tls_conn = .{ .conn = client };
     conn.tls_state = .established;
     return .{ .conn = conn, .peer = peer, .peer_fd = fds[1] };
+}
+
+/// Loopback TLS link with the outbound fd in the server role. The data path
+/// does not care about the role after establishment, and resetting to
+/// accept state gives tests a deterministic write-WANT_READ shape.
+fn makeTestServerRoleTlsLink(daemon: *S2sDaemon, origin: []const u8) !TestTlsLink {
+    try ensureTestTlsContexts(daemon);
+    const fds = try makeS2sTestTcpPair();
+    errdefer posix.close(fds[0]);
+    errdefer posix.close(fds[1]);
+    const conn = try daemon.pool.getOrCreate(daemon.local_domain, origin);
+    var server = try SslConn.init(daemon.tls_ctx.?, fds[0]);
+    errdefer server.deinit();
+    var peer = try SslConn.initClient(daemon.tls_client_ctx.?, fds[1], "localhost");
+    errdefer peer.deinit();
+    try completeTestTlsHandshake(&server, &peer);
+    conn.fd = fds[0]; // owned by the conn now; pool.deinit closes it
+    conn.tls_conn = .{ .conn = server };
+    conn.tls_state = .established;
+    return .{ .conn = conn, .peer = peer, .peer_fd = fds[1] };
+}
+
+/// Move the small raw TLS flight available on src to dst. Test links are
+/// loopback and nonblocking; these flights are far smaller than a send buf.
+fn moveRawTlsFlight(src: posix.fd_t, dst: posix.fd_t) !usize {
+    if (!try waitFdReadable(src, 1000)) return 0;
+    var buf: [16384]u8 = undefined;
+    const n = posix.read(src, &buf) catch return error.RawFlightReadFailed;
+    var sent: usize = 0;
+    while (sent < n) {
+        sent += posix.write(dst, buf[sent..n]) catch return error.RawFlightWriteFailed;
+    }
+    return n;
 }
 
 /// Start TLS on an already-connected conn and its test peer, completing
@@ -8489,7 +8710,7 @@ fn attachTestTls(daemon: *S2sDaemon, conn: *OutboundConnection, peer_fd: posix.f
     var peer = try SslConn.init(daemon.tls_ctx.?, peer_fd);
     errdefer peer.deinit();
     try completeTestTlsHandshake(&client, &peer);
-    conn.tls_conn = client;
+    conn.tls_conn = .{ .conn = client };
     conn.tls_state = .established;
     return peer;
 }
@@ -9295,15 +9516,14 @@ test "S2sDaemon: a full changelist fails the pending exchanges instead of losing
     const in1 = try makeTestInbound(alloc, &daemon, 1);
     defer posix.close(in1.peer_fd);
 
-    // Room for the whole write buffer to drain in one flush.
-    const big: c_int = 1 << 20;
-    try posix.setsockopt(cb.conn.fd, posix.SOL.SOCKET, posix.SO.SNDBUF, std.mem.asBytes(&big));
-
-    // Fill the conn write buffer: the verify cannot be queued when the
-    // submission arrives and needs the writable edge.
+    // Leave ordinary outbox bytes undrained with a tiny kernel send buffer.
+    // The verify itself fits the bounded outbox; the writable edge is needed
+    // for transport backpressure rather than for byte-cap admission.
+    const sndbuf: c_int = 2048;
+    try posix.setsockopt(cb.conn.fd, posix.SOL.SOCKET, posix.SO.SNDBUF, std.mem.asBytes(&sndbuf));
     var filler: [8192]u8 = undefined;
     @memset(&filler, 'x');
-    while (true) cb.conn.queueWrite(&filler) catch break;
+    try cb.conn.queueWrite(&filler);
 
     // Fill the changelist too: the writable edge cannot be armed, and the
     // exchange must fail loudly instead of waiting for an edge that never
@@ -9327,24 +9547,21 @@ test "S2sDaemon: a full changelist fails the pending exchanges instead of losing
     try std.testing.expect(!session.isAuthenticatedDomain("them.example"));
 }
 
-test "S2sDaemon: a db:verify that could not be queued goes out on the writable edge" {
+test "S2sDaemon: outbox-full db:verify closes the conn and answers the submission" {
     const alloc = std.testing.allocator;
     var daemon = try S2sDaemon.init(alloc, "us.example");
     defer daemon.deinit();
 
     var cb = try makeTestCallbackConn(&daemon, "them.example");
     defer cb.deinit();
-    daemon.outbound[0] = cb.conn; // writable dispatch resolves the slot
-
-    // Room for the whole write buffer to drain in one flush.
-    const big: c_int = 1 << 20;
-    try posix.setsockopt(cb.conn.fd, posix.SOL.SOCKET, posix.SO.SNDBUF, std.mem.asBytes(&big));
+    daemon.outbound[0] = cb.conn;
 
     const in1 = try makeTestInbound(alloc, &daemon, 1);
     defer posix.close(in1.peer_fd);
 
-    // Fill the conn write buffer: the verify cannot be queued when the
-    // submission arrives and must survive until the writable edge.
+    // Fill the bounded outbox. Unlike the retired fixed buffer, this is a
+    // fail-closed condition: a verify must not wait for capacity that the
+    // transport owner has already declared terminal.
     var filler: [8192]u8 = undefined;
     @memset(&filler, 'x');
     while (true) cb.conn.queueWrite(&filler) catch break;
@@ -9353,27 +9570,14 @@ test "S2sDaemon: a db:verify that could not be queued goes out on the writable e
     var cl = ChangeList.init(&scratch);
     const key = "5555555555555555555555555555555555555555555555555555555555555555";
     submitDbResult(&daemon, in1.session, &cl, "them.example", "us.example", key);
-    try std.testing.expect(cb.conn.hasUnsentVerify());
-    try std.testing.expectEqual(@as(usize, 1), cb.conn.pendingVerifyCount());
 
-    // The one-shot writable edge is armed for the conn, so the resume
-    // actually arrives even with nothing else to trigger it.
-    var armed = false;
-    for (cl.slice()) |ev| {
-        if (ev.filter == std.c.EVFILT.WRITE and
-            ev.ident == @as(@TypeOf(ev.ident), @intCast(cb.conn.fd)) and
-            (ev.flags & std.c.EV.ONESHOT) != 0) armed = true;
-    }
-    try std.testing.expect(armed);
-
-    // The writable edge drains the buffer and queues the verify.
-    handleOutboundWritable(&daemon, &cl, 0);
-    try std.testing.expect(!cb.conn.hasUnsentVerify());
-
-    var vbuf: [32768]u8 = undefined;
-    const out = vbuf[0..drainTlsPeer(&cb.peer, &vbuf)];
-    try std.testing.expect(std.mem.indexOf(u8, out, "<db:verify") != null);
-    try std.testing.expect(std.mem.indexOf(u8, out, key) != null);
+    try std.testing.expect(daemon.outbound[0] == null);
+    const session = daemon.getInbound(1) orelse return error.TestUnexpectedResult;
+    _ = try session.flushWrite();
+    var rbuf: [2048]u8 = undefined;
+    const resp = rbuf[0..drainPeer(in1.peer_fd, &rbuf)];
+    try std.testing.expect(std.mem.indexOf(u8, resp, "type='error'") != null);
+    try std.testing.expect(std.mem.indexOf(u8, resp, "remote-server-timeout") != null);
 }
 
 test "S2sDaemon: a db:verify registered while connecting stays off the wire until the post-TLS features" {
