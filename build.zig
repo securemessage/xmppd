@@ -890,22 +890,6 @@ pub fn build(b: *std.Build) void {
 
     // --- Auth tests ---
 
-    // Legacy flat-file user store tests (backward compat)
-    const user_store_test_mod = b.createModule(.{
-        .root_source_file = b.path("src/auth/user_store.zig"),
-        .target = target,
-        .optimize = optimize,
-    });
-    user_store_test_mod.addImport("sasl", sasl_mod);
-    user_store_test_mod.addImport("precis_username", precis_username_mod);
-
-    const user_store_tests = b.addTest(.{
-        .name = "user-store-tests",
-        .root_module = user_store_test_mod,
-    });
-
-    const run_user_store_tests = b.addRunArtifact(user_store_tests);
-
     // Generic user store tests (uses MemoryBackend)
     const generic_user_store_test_mod = b.createModule(.{
         .root_source_file = b.path("src/store/user_store.zig"),
@@ -1052,21 +1036,6 @@ pub fn build(b: *std.Build) void {
 
     const run_vcard_store_tests = b.addRunArtifact(vcard_store_tests);
 
-    // --- Legacy roster store tests ---
-
-    const roster_store_test_mod = b.createModule(.{
-        .root_source_file = b.path("src/core/roster_store.zig"),
-        .target = target,
-        .optimize = optimize,
-    });
-
-    const roster_store_tests = b.addTest(.{
-        .name = "roster-store-tests",
-        .root_module = roster_store_test_mod,
-    });
-
-    const run_roster_store_tests = b.addRunArtifact(roster_store_tests);
-
     // --- Session map tests ---
 
     const session_map_test_mod = b.createModule(.{
@@ -1118,21 +1087,6 @@ pub fn build(b: *std.Build) void {
     });
 
     const run_sm_handoff_tests = b.addRunArtifact(sm_handoff_tests);
-
-    // --- Offline store tests ---
-
-    const offline_store_test_mod = b.createModule(.{
-        .root_source_file = b.path("src/core/offline_store.zig"),
-        .target = target,
-        .optimize = optimize,
-    });
-
-    const offline_store_tests = b.addTest(.{
-        .name = "offline-store-tests",
-        .root_module = offline_store_test_mod,
-    });
-
-    const run_offline_store_tests = b.addRunArtifact(offline_store_tests);
 
     // --- S2S stream tests ---
 
@@ -2502,7 +2456,6 @@ pub fn build(b: *std.Build) void {
     test_step.dependOn(&run_ipc_protocol_tests.step);
     test_step.dependOn(&run_ipc_client_tests.step);
     test_step.dependOn(&run_ipc_server_tests.step);
-    test_step.dependOn(&run_user_store_tests.step);
     test_step.dependOn(&run_auth_handler_tests.step);
     // xmppd-bench: M3 microbenchmarks (T-61BC40BB). Always ReleaseFast;
     // bench numbers from a Debug build are useless.
@@ -2572,11 +2525,9 @@ pub fn build(b: *std.Build) void {
     test_step.dependOn(&run_supervisor_tests.step);
     test_step.dependOn(&run_master_tests.step);
     test_step.dependOn(&run_core_tests.step);
-    test_step.dependOn(&run_roster_store_tests.step);
     test_step.dependOn(&run_session_map_tests.step);
     test_step.dependOn(&run_delivery_queue_tests.step);
     test_step.dependOn(&run_sm_handoff_tests.step);
-    test_step.dependOn(&run_offline_store_tests.step);
     test_step.dependOn(&run_s2s_stream_tests.step);
     test_step.dependOn(&run_s2s_connector_tests.step);
     test_step.dependOn(&run_s2s_dialback_tests.step);
