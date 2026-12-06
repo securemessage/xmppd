@@ -51,10 +51,12 @@
 - Code review sweep: XEP-0077 registration and password change stored
   the first 256 bytes of a longer username, password or invite code.
   An over-long field is now answered `<not-acceptable/>`.
-- Code review sweep: in-band account deletion now also removes the
-  account's offline queue, PEP nodes and block list, so a later
-  registration of the same name does not inherit them. The MAM archive
-  is still not purged on deletion.
+- Code review sweep: in-band account deletion frees roster entry groups
+  and no longer abandons the remaining cleanup when one store read fails.
+  The offline queue, PEP nodes, block list and MAM archive still survive
+  deletion: purging them is unbounded storage work that needs a bounded
+  off-loop executor owned by the account operation rather than by the
+  reply socket.
 - Code review sweep: an available presence larger than the 4096-byte
   replay buffer is no longer replayed to contacts as a truncated,
   malformed fragment; it replays as a bare available presence.

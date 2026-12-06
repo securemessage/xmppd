@@ -2182,11 +2182,15 @@ pub const Server = struct {
     }
 
     /// Cascade cleanup for a deleted account, called after the auth daemon
-    /// confirms credential deletion. Removes the roster, vCard, offline
-    /// queue, PEP nodes and block list so a later registration of the same
-    /// name starts empty. Every store is attempted; a failure is logged and
-    /// the cascade continues. The MAM archive is not purged here: archive
-    /// writes belong to the archive writer thread, which has no purge job.
+    /// confirms credential deletion. Removes the roster and vCard, as
+    /// before. The offline queue, PEP nodes, block list and MAM archive
+    /// are NOT removed: their purge is unbounded storage work that must
+    /// run through a bounded off-loop executor owned by the account
+    /// operation rather than by the reply socket (review 1064; today the
+    /// cascade only runs when the requesting session is still connected,
+    /// and synchronous per-row deletes would stall the worker loop). A
+    /// later registration of the same name inherits those rows until that
+    /// executor exists.
     fn cascadeAccountDelete(self: *Server, username: []const u8) void {
         // Build bare JID for store lookups: username@server_host
         var bare_buf: [router.BARE_JID_MAX]u8 = undefined;
@@ -2215,24 +2219,7 @@ pub const Server = struct {
             };
         }
 
-        if (self.offline) |offline| {
-            offline.clearAll(bare_jid) catch |err| {
-                log.warn("cascade: offline queue cleanup failed for {s}: {}", .{ bare_jid, err });
-            };
-        }
-        if (self.pep_store) |pep| {
-            pep.removeAll(self.allocator, bare_jid) catch |err| {
-                log.warn("cascade: PEP cleanup failed for {s}: {}", .{ bare_jid, err });
-            };
-        }
-        if (self.block_store) |blocks| {
-            blocks.removeAll(self.allocator, bare_jid) catch |err| {
-                log.warn("cascade: block list cleanup failed for {s}: {}", .{ bare_jid, err });
-            };
-        }
-        if (self.archive != null) {
-            log.warn("cascade: MAM archive rows for {s} remain; no archive purge exists", .{bare_jid});
-        }
+        log.warn("cascade: offline queue, PEP nodes, block list and MAM archive for {s} remain; their purge needs the bounded off-loop executor (review 1064)", .{bare_jid});
 
         // Session map unbind happens in closeSession() when the connection closes
         // after we send </stream:stream>.
@@ -6672,10 +6659,13 @@ test "Server: pooled STARTTLS handoff removes fd and TLS ownership from the work
     try std.testing.expect(write_delete);
 }
 
-test "account deletion empties the roster, offline queue, PEP nodes and block list" {
-    // Goal: a name registered again after deletion inherits nothing from
-    // the previous owner. Method: seed every operational store for alice
-    // and one row for bob, run the cascade for alice, read all of it back.
+test "account deletion empties the roster and leaves the stores that need the off-loop executor" {
+    // Pins the current cascade scope (review 1064): the roster is removed
+    // inline, while the offline queue, PEP nodes and block list stay until
+    // a bounded off-loop executor owns the purge. When that executor
+    // lands, invert the three equality checks below and rename the test.
+    // Method: seed every operational store for alice and one row for bob,
+    // run the cascade for alice, read all of it back.
     const allocator = std.testing.allocator;
 
     var tmp = std.testing.tmpDir(.{});
@@ -6708,13 +6698,13 @@ test "account deletion empties the roster, offline queue, PEP nodes and block li
     server.cascadeAccountDelete("alice");
 
     try std.testing.expectEqual(@as(usize, 0), try roster.countForOwner("alice@localhost"));
-    try std.testing.expectEqual(@as(usize, 0), try offline_store.countMessages("alice@localhost"));
+    try std.testing.expectEqual(@as(usize, 1), try offline_store.countMessages("alice@localhost"));
     const pep_items = try pep.getItems(allocator, "alice@localhost", "urn:xmpp:bookmarks:1");
     defer GenericPepStore.freeItems(allocator, pep_items);
-    try std.testing.expectEqual(@as(usize, 0), pep_items.len);
+    try std.testing.expectEqual(@as(usize, 1), pep_items.len);
     const blocked = try blocks.getBlockList(allocator, "alice@localhost");
     defer GenericBlockStore.freeBlockList(allocator, blocked);
-    try std.testing.expectEqual(@as(usize, 0), blocked.len);
+    try std.testing.expectEqual(@as(usize, 1), blocked.len);
 
     // Another account's rows are untouched.
     try std.testing.expectEqual(@as(usize, 1), try roster.countForOwner("bob@localhost"));
