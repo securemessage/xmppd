@@ -104,7 +104,7 @@ fn decodeRevValue(data: []const u8) StoreError!RevRow {
     return .{
         .iss = data[2 .. 2 + iss_len],
         .sub = data[2 + iss_len .. sub_end],
-        .source = @enumFromInt(data[sub_end]),
+        .source = std.enums.fromInt(Source, data[sub_end]) orelse return error.CorruptRow,
         .bound_at = std.mem.readInt(i64, data[sub_end + 1 ..][0..8], .big),
     };
 }

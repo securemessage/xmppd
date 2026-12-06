@@ -362,7 +362,7 @@ pub const MechanismList = struct {
         if (pos.* + count > data.len) return error.MessageTooShort;
         var ml = MechanismList{ .count = count, .mechanisms = undefined };
         for (0..count) |i| {
-            ml.mechanisms[i] = std.meta.intToEnum(MechanismId, data[pos.* + i]) catch return error.InvalidEnum;
+            ml.mechanisms[i] = std.enums.fromInt(MechanismId, data[pos.* + i]) orelse return error.InvalidEnum;
         }
         pos.* += count;
         return ml;
@@ -631,7 +631,7 @@ fn decodeField(comptime T: type, data: []const u8, pos: *usize) DecodeError!T {
             .@"enum" => |e| {
                 if (e.tag_type != u8) @compileError("unsupported IPC enum " ++ @typeName(T));
                 if (pos.* + 1 > data.len) return error.MessageTooShort;
-                const v = std.meta.intToEnum(T, data[pos.*]) catch return error.InvalidEnum;
+                const v = std.enums.fromInt(T, data[pos.*]) orelse return error.InvalidEnum;
                 pos.* += 1;
                 return v;
             },

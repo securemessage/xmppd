@@ -307,7 +307,7 @@ fn serialize(lock_type: LockType, epoch: u32) [LOCK_VALUE_SIZE]u8 {
 
 fn deserialize(data: *const [LOCK_VALUE_SIZE]u8) LockRecord {
     return .{
-        .lock_type = std.meta.intToEnum(LockType, data[0]) catch .permanent,
+        .lock_type = std.enums.fromInt(LockType, data[0]) orelse .permanent,
         .locked_epoch = std.mem.readInt(u32, data[1..5], .big),
     };
 }

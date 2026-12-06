@@ -298,7 +298,7 @@ pub fn decode(data: []const u8) ?Message {
     const r = fbs.reader();
 
     const tag_byte = r.readByte() catch return null;
-    const tag_val = std.meta.intToEnum(Tag, tag_byte) catch return null;
+    const tag_val = std.enums.fromInt(Tag, tag_byte) orelse return null;
 
     switch (tag_val) {
         inline else => |t| {
@@ -360,7 +360,7 @@ fn readField(comptime T: type, data: []const u8, fbs: *std.io.FixedBufferStream(
         },
         .@"enum" => {
             const b = r.readByte() catch return null;
-            return std.meta.intToEnum(T, b) catch return null;
+            return std.enums.fromInt(T, b) orelse return null;
         },
         .pointer => |p| {
             if (p.size == .slice and p.child == u8) {

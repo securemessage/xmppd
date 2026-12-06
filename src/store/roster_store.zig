@@ -31,6 +31,19 @@ comptime {
 
 pub const NAMESPACE = backend_mod.registered("rosters");
 
+/// Longest item name accepted at ingress. RFC 6121 2.3.3 leaves the limit
+/// to the server; a longer name is answered <not-acceptable/>.
+pub const name_len_max: usize = 1023;
+/// Capacity of the serialized groups one roster item carries.
+pub const groups_len_max: usize = 2048;
+/// Stack buffer for one serialized entry.
+const value_len_max: usize = 4096;
+
+comptime {
+    // An entry built from in-bounds parts always fits the value buffer.
+    std.debug.assert(4 + name_len_max + 1 + groups_len_max <= value_len_max);
+}
+
 pub const Subscription = enum(u8) {
     none = 0,
     to = 1,
@@ -61,9 +74,16 @@ pub const RosterEntry = struct {
     subscription: Subscription = .none,
     ask: bool = false,
     name: []const u8 = "",
-    /// Serialized groups: [len_be(2) | text] * N. Caller-owned if from getItem/getAllItems.
+    /// Serialized groups: [len_be(2) | text] * N.
     groups: []const u8 = "",
     group_count: u8 = 0,
+
+    /// Free the name and groups of an entry returned by getItem,
+    /// getAllItems or deserializeEntry.
+    pub fn deinit(self: RosterEntry, allocator: std.mem.Allocator) void {
+        if (self.name.len > 0) allocator.free(self.name);
+        if (self.groups.len > 0) allocator.free(self.groups);
+    }
 };
 
 pub fn RosterStore(comptime Backend: type) type {
@@ -82,7 +102,8 @@ pub fn RosterStore(comptime Backend: type) type {
             _ = self;
         }
 
-        /// Get a roster item by owner + contact JID.
+        /// Get a roster item by owner + contact JID. The caller releases
+        /// the entry with `RosterEntry.deinit`.
         pub fn getItem(self: *Self, allocator: std.mem.Allocator, owner: []const u8, contact: []const u8) !?RosterEntry {
             var key_buf: [512]u8 = undefined;
             const key = try store_keys.join2(&key_buf, owner, contact);
@@ -92,19 +113,22 @@ pub fn RosterStore(comptime Backend: type) type {
             return try deserializeEntry(allocator, raw);
         }
 
-        /// Set or update a roster item.
+        /// Create or replace a roster item without groups. Rewriting an
+        /// existing item goes through setItemWithGroups so its groups survive.
         pub fn setItem(self: *Self, owner: []const u8, contact: []const u8, name: []const u8, subscription: Subscription, ask: bool) !void {
             return self.setItemWithGroups(owner, contact, name, subscription, ask, "", 0);
         }
 
-        /// Set or update a roster item with groups.
+        /// Create or replace a roster item with groups.
         /// groups_data is pre-serialized: [len_be(2) | text] * group_count.
+        /// error.ValueTooLong when name plus groups exceed the stored
+        /// value size.
         pub fn setItemWithGroups(self: *Self, owner: []const u8, contact: []const u8, name: []const u8, subscription: Subscription, ask: bool, groups_data: []const u8, group_count: u8) !void {
             var key_buf: [512]u8 = undefined;
             const key = try store_keys.join2(&key_buf, owner, contact);
 
-            var val_buf: [4096]u8 = undefined;
-            const val = serializeEntry(&val_buf, name, subscription, ask, groups_data, group_count);
+            var val_buf: [value_len_max]u8 = undefined;
+            const val = try serializeEntry(&val_buf, name, subscription, ask, groups_data, group_count);
             try self.backend.put(NAMESPACE, key, val);
         }
 
@@ -118,7 +142,7 @@ pub fn RosterStore(comptime Backend: type) type {
         /// Check if subscriber has a subscription allowing them to see owner's presence.
         pub fn isSubscribedToPresence(self: *Self, allocator: std.mem.Allocator, owner: []const u8, subscriber: []const u8) !bool {
             const entry = try self.getItem(allocator, owner, subscriber) orelse return false;
-            if (entry.name.len > 0) allocator.free(entry.name);
+            defer entry.deinit(allocator);
             return entry.subscription == .from or entry.subscription == .both;
         }
 
@@ -159,8 +183,7 @@ pub fn RosterStore(comptime Backend: type) type {
         };
 
         /// Get all roster items for an owner.
-        /// Caller owns the returned slice and must free each item's contact_jid,
-        /// name (if non-empty), and groups (if non-empty), then free the slice itself.
+        /// The caller releases the result with `freeAllItems`.
         pub fn getAllItems(self: *Self, allocator: std.mem.Allocator, owner: []const u8) ![]RosterItem {
             var prefix_buf: [512]u8 = undefined;
             const prefix = try store_keys.prefix(&prefix_buf, owner);
@@ -172,8 +195,7 @@ pub fn RosterStore(comptime Backend: type) type {
             errdefer {
                 for (list.items) |item| {
                     allocator.free(item.contact_jid);
-                    if (item.entry.name.len > 0) allocator.free(item.entry.name);
-                    if (item.entry.groups.len > 0) allocator.free(item.entry.groups);
+                    item.entry.deinit(allocator);
                 }
                 list.deinit(allocator);
             }
@@ -184,14 +206,12 @@ pub fn RosterStore(comptime Backend: type) type {
 
                 list.append(allocator, .{
                     .contact_jid = allocator.dupe(u8, contact) catch {
-                        if (entry.name.len > 0) allocator.free(entry.name);
-                        if (entry.groups.len > 0) allocator.free(entry.groups);
+                        entry.deinit(allocator);
                         continue;
                     },
                     .entry = entry,
                 }) catch {
-                    if (entry.name.len > 0) allocator.free(entry.name);
-                    if (entry.groups.len > 0) allocator.free(entry.groups);
+                    entry.deinit(allocator);
                     continue;
                 };
             }
@@ -203,8 +223,7 @@ pub fn RosterStore(comptime Backend: type) type {
         pub fn freeAllItems(allocator: std.mem.Allocator, items: []const RosterItem) void {
             for (items) |item| {
                 allocator.free(item.contact_jid);
-                if (item.entry.name.len > 0) allocator.free(item.entry.name);
-                if (item.entry.groups.len > 0) allocator.free(item.entry.groups);
+                item.entry.deinit(allocator);
             }
             allocator.free(items);
         }
@@ -243,7 +262,8 @@ pub fn RosterStore(comptime Backend: type) type {
             while (iter.next()) |entry| {
                 if (count >= out.len) break;
                 const sub_byte = if (entry.value.len > 0) entry.value[0] else 0;
-                const sub: Subscription = @enumFromInt(sub_byte);
+                // A row with an unknown subscription byte matches no filter.
+                const sub = std.enums.fromInt(Subscription, sub_byte) orelse continue;
 
                 const match = (filter.from and sub == .from) or
                     (filter.to and sub == .to) or
@@ -277,7 +297,7 @@ pub fn RosterStore(comptime Backend: type) type {
 
             while (iter.next()) |entry| {
                 const data = deserializeEntry(allocator, entry.value) catch continue;
-                defer if (data.name.len > 0) allocator.free(data.name);
+                defer data.deinit(allocator);
 
                 const match = (filter.from and data.subscription == .from) or
                     (filter.to and data.subscription == .to) or
@@ -286,7 +306,9 @@ pub fn RosterStore(comptime Backend: type) type {
                 if (match) {
                     // Extract contact JID from composite key (after owner\x00)
                     const contact = entry.key[owner.len + 1 ..];
-                    try list.append(allocator, try allocator.dupe(u8, contact));
+                    const owned = try allocator.dupe(u8, contact);
+                    errdefer allocator.free(owned);
+                    try list.append(allocator, owned);
                 }
             }
 
@@ -299,19 +321,25 @@ pub fn RosterStore(comptime Backend: type) type {
 // Key/Value helpers
 // ============================================================================
 
-fn serializeEntry(buf: []u8, name: []const u8, subscription: Subscription, ask: bool, groups_data: []const u8, group_count: u8) []const u8 {
+/// Encode one entry into `buf`. error.ValueTooLong when the name does not
+/// fit its u16 length field or the entry does not fit `buf`.
+fn serializeEntry(buf: []u8, name: []const u8, subscription: Subscription, ask: bool, groups_data: []const u8, group_count: u8) error{ValueTooLong}![]const u8 {
+    const name_len = std.math.cast(u16, name.len) orelse return error.ValueTooLong;
+    const len = 4 + name.len + 1 + groups_data.len;
+    if (len > buf.len) return error.ValueTooLong;
+
     buf[0] = @intFromEnum(subscription);
     buf[1] = if (ask) 1 else 0;
-    std.mem.writeInt(u16, buf[2..4], @intCast(name.len), .big);
+    std.mem.writeInt(u16, buf[2..4], name_len, .big);
     @memcpy(buf[4 .. 4 + name.len], name);
     const pos = 4 + name.len;
     buf[pos] = group_count;
-    if (groups_data.len > 0) {
-        @memcpy(buf[pos + 1 .. pos + 1 + groups_data.len], groups_data);
-    }
-    return buf[0 .. pos + 1 + groups_data.len];
+    @memcpy(buf[pos + 1 .. len], groups_data);
+    return buf[0..len];
 }
 
+/// Decode one stored entry. The caller releases it with
+/// `RosterEntry.deinit`.
 pub fn deserializeEntry(allocator: std.mem.Allocator, data: []const u8) !RosterEntry {
     if (data.len < 4) return error.InvalidFormat;
     const sub_byte = data[0];
@@ -322,7 +350,7 @@ pub fn deserializeEntry(allocator: std.mem.Allocator, data: []const u8) !RosterE
     const name_slice = data[4 .. 4 + name_len];
     const pos = 4 + name_len;
 
-    // Parse groups (if present — backward compatible with old format)
+    // A value that ends after the name carries no groups.
     var group_count: u8 = 0;
     var groups_slice: []const u8 = "";
     if (data.len > pos) {
@@ -332,11 +360,16 @@ pub fn deserializeEntry(allocator: std.mem.Allocator, data: []const u8) !RosterE
         }
     }
 
+    const name = if (name_len > 0) try allocator.dupe(u8, name_slice) else "";
+    errdefer if (name.len > 0) allocator.free(name);
+    const groups = if (groups_slice.len > 0) try allocator.dupe(u8, groups_slice) else "";
+
     return .{
-        .subscription = @enumFromInt(if (sub_byte <= 4) sub_byte else 0),
+        // An unknown subscription byte reads as no subscription.
+        .subscription = std.enums.fromInt(Subscription, sub_byte) orelse .none,
         .ask = ask_byte != 0,
-        .name = if (name_len > 0) try allocator.dupe(u8, name_slice) else "",
-        .groups = if (groups_slice.len > 0) try allocator.dupe(u8, groups_slice) else "",
+        .name = name,
+        .groups = groups,
         .group_count = group_count,
     };
 }
@@ -505,4 +538,54 @@ test "S4: oversized keys fail with KeyTooLong instead of overflowing the buffer"
     const ok_contact = "c" ** 255;
     try store.setItem(ok_owner, ok_contact, "Fits", .both, false);
     try std.testing.expectEqual(@as(usize, 1), try store.countForOwner(ok_owner));
+}
+
+test "an entry too large for the stored value is ValueTooLong, never an overrun" {
+    // Goal: an oversized name or groups blob is refused before any byte is
+    // copied. Method: one byte past the value buffer, then the exact fit.
+    var db = try MemoryBackend.open("", .{});
+    defer db.close();
+    var store = TestStore.init(&db);
+
+    const over = "n" ** (value_len_max - 4);
+    try std.testing.expectError(error.ValueTooLong, store.setItem("alice@localhost", "bob@localhost", over, .both, false));
+    try std.testing.expectError(error.ValueTooLong, store.setItemWithGroups("alice@localhost", "bob@localhost", "Bob", .both, false, "g" ** value_len_max, 1));
+    try std.testing.expect((try store.getItem(std.testing.allocator, "alice@localhost", "bob@localhost")) == null);
+
+    const fits = "n" ** (value_len_max - 5);
+    try store.setItem("alice@localhost", "bob@localhost", fits, .both, false);
+    const entry = (try store.getItem(std.testing.allocator, "alice@localhost", "bob@localhost")).?;
+    defer entry.deinit(std.testing.allocator);
+    try std.testing.expectEqualStrings(fits, entry.name);
+}
+
+test "scans release an entry's groups and skip an unknown subscription byte" {
+    // Goal: the allocating scan and the presence check free groups (the
+    // testing allocator fails the test on a leak), and a stored byte outside
+    // the Subscription range is not cast.
+    var db = try MemoryBackend.open("", .{});
+    defer db.close();
+    var store = TestStore.init(&db);
+
+    const groups = "\x00\x07Friends";
+    try store.setItemWithGroups("alice@localhost", "bob@localhost", "Bob", .both, false, groups, 1);
+    try db.put(NAMESPACE, "alice@localhost\x00corrupt@localhost", "\x09\x00\x00\x00");
+
+    const subs = try store.getPresenceSubscribers(std.testing.allocator, "alice@localhost");
+    defer {
+        for (subs) |s| std.testing.allocator.free(s);
+        std.testing.allocator.free(subs);
+    }
+    try std.testing.expectEqual(@as(usize, 1), subs.len);
+    try std.testing.expect(try store.isSubscribedToPresence(std.testing.allocator, "alice@localhost", "bob@localhost"));
+
+    var jid_buf: [128]u8 = undefined;
+    var out: [4][]const u8 = undefined;
+    const n = try store.getPresenceSubscribersFixed("alice@localhost", &jid_buf, &out);
+    try std.testing.expectEqual(@as(usize, 1), n);
+    try std.testing.expectEqualStrings("bob@localhost", out[0]);
+
+    const corrupt = (try store.getItem(std.testing.allocator, "alice@localhost", "corrupt@localhost")).?;
+    defer corrupt.deinit(std.testing.allocator);
+    try std.testing.expectEqual(Subscription.none, corrupt.subscription);
 }
