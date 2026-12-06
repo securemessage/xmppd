@@ -282,7 +282,7 @@ fn replayInsert(comptime Store: type, self: *handler_mod.AuthHandler(Store), non
 /// First free-or-expired slot inside the probe window wins. A window of
 /// all-live entries is error.CacheFull: evicting a live tag would reopen it
 /// to replay, so the verify is refused with temporary-auth-failure instead.
-fn replayConsume(comptime Store: type, self: *handler_mod.AuthHandler(Store), nonce: []const u8, now: i64) error{CacheFull,Replayed}!void {
+fn replayConsume(comptime Store: type, self: *handler_mod.AuthHandler(Store), nonce: []const u8, now: i64) error{ CacheFull, Replayed }!void {
     const capacity = self.replay_entries.len;
     if (capacity == 0) return error.CacheFull;
     const ht = replayHomeAndTag(Store, self, nonce);

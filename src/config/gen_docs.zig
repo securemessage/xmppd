@@ -394,8 +394,7 @@ test "doc/CONFIGURATION.md is generated and current" {
     var w: std.Io.Writer = .fixed(&buf);
     try render(std.testing.allocator, &w);
     // Run artifacts execute from the build root.
-    const on_disk = try std.fs.cwd().readFileAlloc(
-        std.testing.allocator, "doc/CONFIGURATION.md", 1 << 20);
+    const on_disk = try std.fs.cwd().readFileAlloc(std.testing.allocator, "doc/CONFIGURATION.md", 1 << 20);
     defer std.testing.allocator.free(on_disk);
     std.testing.expectEqualStrings(on_disk, w.buffered()) catch {
         std.debug.print(

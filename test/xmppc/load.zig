@@ -1193,8 +1193,8 @@ fn reportScenario(o: *const Options) void {
             }
             std.debug.print("load: large sizes={d},{d},{d},{d} posted={d},{d},{d},{d} lost={d},{d},{d},{d}\n", .{
                 LARGE_SIZES[0], LARGE_SIZES[1], LARGE_SIZES[2], LARGE_SIZES[3],
-                posted_c[0],     posted_c[1],     posted_c[2],     posted_c[3],
-                lost_c[0],       lost_c[1],       lost_c[2],       lost_c[3],
+                posted_c[0],    posted_c[1],    posted_c[2],    posted_c[3],
+                lost_c[0],      lost_c[1],      lost_c[2],      lost_c[3],
             });
         },
         else => {},
