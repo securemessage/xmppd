@@ -69,8 +69,8 @@ pub fn acceptConnections(server: *Server, changes: *ChangeList) void {
         };
         session.init(conn.fd, id, server.server_host, server.listener.direct_tls, server.allocator);
         // Random seed decorrelates the auth-IPC generation from session slot
-        // reuse: a recycled conn.id previously restarted at gen 0, aliasing
-        // any aborted zombie exchange the auth daemon still held (T32).
+        // reuse: a recycled conn.id restarting at gen 0 would alias any
+        // aborted exchange the auth daemon still holds (T32).
         session.auth_ipc_gen = std.crypto.random.int(u16);
         session.conn = conn;
         // The conn reached its permanent home: point the outbox ring at
@@ -1624,7 +1624,7 @@ test "offline delivery drains a store with no archive configured" {
     }
 
     // Held pointers carry their own payload, so the drain does not need the
-    // archive. Requiring one used to return before touching the store at all.
+    // archive: a server without one must still reach the store.
     const stanza = "<message from='alice@localhost' to='bob@localhost' id='n1'><body>held</body></message>";
     _ = try offline_store.storeHeldPointer("bob@localhost", "alice@localhost", "n1", 1000, stanza);
 

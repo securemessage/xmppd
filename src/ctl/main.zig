@@ -1491,7 +1491,7 @@ test "addUserCanonical: invalid names refused; conflicts are on the canonical na
     try addUserCanonical(&store, allocator, "Alice", "pw");
     try std.testing.expectError(error.UserExists, addUserCanonical(&store, allocator, "ALICE", "pw"));
 
-    // The Kelvin sign folds to 'k' (PR #21 account-key semantics).
+    // The Kelvin sign folds to 'k' under the account-key preparation.
     try addUserCanonical(&store, allocator, "\u{212A}", "pw");
     try std.testing.expectError(error.UserExists, addUserCanonical(&store, allocator, "k", "pw"));
 }

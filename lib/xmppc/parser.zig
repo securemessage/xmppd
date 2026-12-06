@@ -1080,10 +1080,10 @@ test "parser: SM enabled" {
 }
 
 test "parser: self-closing SASL success settles immediately" {
-    // Regression: the reader emits only element_start for <success/> (never
-    // element_end); previously the SASL success event hung until an unrelated
-    // closing tag. Real xmppd sends paired tags, so only self-closing peers
-    // (or batching) ever hit this — found via the socketpair harness.
+    // The reader emits only element_start for <success/> (never
+    // element_end), so the SASL success event must settle on the start
+    // event instead of waiting for an unrelated closing tag. xmppd sends
+    // paired tags; only self-closing peers or batching reach this path.
     const allocator = std.testing.allocator;
     const input =
         "<stream:stream xmlns='jabber:client' xmlns:stream='http://etherx.jabber.org/streams' to='localhost' id='s1' from='localhost'>" ++

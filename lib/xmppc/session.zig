@@ -857,11 +857,11 @@ pub const Session = struct {
                 }
                 return;
             }
-            // TCP up — open the stream and leave the connecting phase so a
+            // TCP up: open the stream and leave the connecting phase so a
             // later write event goes to flushWrites, not back through here
-            // (the old code left phase stuck until .established, which
-            // re-ran this branch and staged duplicate EV_DELETEs — with a
-            // changelist those surface as spurious EV_ERROR events).
+            // (a phase left at connecting would re-run this branch and stage
+            // duplicate EV_DELETEs, which a changelist reports as spurious
+            // EV_ERROR events).
             self.phase = .connected;
             self.mark(.tcp_up);
             if (!self.read_registered) {

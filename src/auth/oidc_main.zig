@@ -730,9 +730,9 @@ pub const Daemon = struct {
     }
 
     /// The pre-dispatch account admission check: one call site so the
-    /// account identity the policy sees is decided in one place. After
-    /// PR #30 merges this must check the prepared localpart
-    /// (precis.xmppLocalpart), not the raw typed name.
+    /// account identity the policy sees is decided in one place. The
+    /// policy prepares the typed name itself (lock_store.prepareAccountKey)
+    /// before it consults locks and limits.
     fn checkAccountAdmission(
         self: *Daemon,
         typed_name: []const u8,

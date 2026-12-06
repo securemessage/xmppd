@@ -160,10 +160,8 @@ pub const ConnectionTarget = struct {
 
 /// Resolve XMPP connection targets for a domain.
 /// Returns targets sorted by priority/weight, with direct TLS preferred.
-/// This is the high-level function that combines SRV lookups.
-///
-/// In a real implementation, this would call res_query(). For now,
-/// it defines the interface that the daemon will use.
+/// Combines SRV record sets the caller already resolved; this function
+/// performs no DNS queries itself.
 pub fn resolveXmppTargets(
     alloc: std.mem.Allocator,
     domain: []const u8,

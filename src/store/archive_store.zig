@@ -1,8 +1,8 @@
 //! # Archive Store (XEP-0313 MAM)
 //!
 //! Stores and retrieves message archives for XEP-0313 (MAM).
-//! Provides paginated read with RSM (Result Set Management) cursors,
-//! filtering by conversation partner, and timestamp-based retention.
+//! Provides paginated read with RSM (Result Set Management) cursors and
+//! filtering by conversation partner. No retention job exists yet.
 //!
 //! ## Key Schema (per design doc §7)
 //!
@@ -11,7 +11,7 @@
 //!
 //! Timestamps are big-endian u64 for lexicographic = chronological ordering.
 //! The v2 by_contact key appends the stanza id so two messages from one
-//! contact in the same second no longer overwrite each other (S32). Within
+//! contact in the same second get distinct index rows (S32). Within
 //! a second the index orders by stanza id, the same order the `messages`
 //! namespace uses. v1 rows (`bare_jid\x00with_jid\x00timestamp_be(8)`) still
 //! answer `with` queries: the timestamp sits at the same offset and the
@@ -163,7 +163,9 @@ pub fn ArchiveStore(comptime Backend: type) type {
             return self.db.get(self.allocator, NS_MESSAGES, key);
         }
 
-        /// Delete messages older than the given timestamp (retention).
+        /// Delete an owner's messages older than the given timestamp. Removes
+        /// `messages` rows only: the matching `by_contact` index rows stay.
+        /// No daemon calls this; retention and account purge are not wired.
         pub fn deleteOlderThan(
             self: *Self,
             owner: []const u8,

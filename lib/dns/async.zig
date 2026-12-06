@@ -7405,11 +7405,9 @@ test "dns-async: an uncacheable answer retires a pinned stale row" {
     try std.testing.expectEqual(TlsaStatus.lookup_failed, res.targets[0].tlsa_status);
 }
 
-// -- rv33 round-2 survivor pins --------------------------------------
-// Each test fails under the round-2 mutant that shares its tag. R4b is
-// covered by "an all-pinned run still reaches the one evictable owner";
-// R4c is dead (EVICT_SCAN_MAX removed); M4ax and R5i are
-// near-equivalents of the M10 and R3a pins per the review.
+// -- Cache eviction and refresh pins ----------------------------------
+// Each test fails when the behavior named in its tag is removed. R4b is
+// covered by "an all-pinned run still reaches the one evictable owner".
 
 test "dns-async: a query on a full table reclaims a refresh-only slot (R3a)" {
     // Goal: query() sheds one waiterless refresh-only job before

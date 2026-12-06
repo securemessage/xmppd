@@ -127,7 +127,7 @@ fn migrateCase(comptime Backend: type, comptime wants_file: bool) !void {
     try putV1Contact(&be, "bob@test.dev", "alice@test.dev", 1000, "m-001");
 
     // Two of alice's sender copies share the second: m-003 is the v1
-    // survivor, m-002's index row was overwritten before the fix.
+    // survivor; m-002's index row is the one a v1 writer overwrote.
     try putMessage(&be, "alice@test.dev", 1000, "m-003", chat);
     try putV1Contact(&be, "alice@test.dev", "bob@test.dev", 1000, "m-003");
     try putMessage(&be, "alice@test.dev", 1000, "m-002", chat);
