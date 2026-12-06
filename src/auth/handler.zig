@@ -156,12 +156,24 @@ const CRED_CACHE_SIZE = 64;
 /// Credential cache TTL in seconds.
 const CRED_CACHE_TTL_SECONDS = 30;
 
-/// Cached credential entry — avoids store lookups for repeated auth.
+/// Cached credential entry: avoids store lookups for repeated auth.
 const CachedCredential = struct {
+    /// Selects the slot and short-circuits the mismatch check. It never
+    /// decides a hit: two account names can share a hash.
     username_hash: u64,
+    /// The account the credentials belong to.
+    username_buf: [precis.max_username_octets]u8,
+    username_len: u16,
     creds: sasl.StoredCredentials,
     timestamp: i64,
     occupied: bool,
+
+    /// True when the entry holds credentials for exactly this account.
+    fn holds(self: *const CachedCredential, hash: u64, username: []const u8) bool {
+        if (!self.occupied) return false;
+        if (self.username_hash != hash) return false;
+        return std.mem.eql(u8, self.username_buf[0..self.username_len], username);
+    }
 };
 
 pub fn AuthHandler(comptime Store: type) type {
@@ -213,6 +225,8 @@ pub fn AuthHandler(comptime Store: type) type {
         /// Credential lookup cache — avoids store reads for rapid reconnections.
         cred_cache: [CRED_CACHE_SIZE]CachedCredential = [_]CachedCredential{.{
             .username_hash = 0,
+            .username_buf = undefined,
+            .username_len = 0,
             .creds = undefined,
             .timestamp = 0,
             .occupied = false,
@@ -307,18 +321,19 @@ pub fn AuthHandler(comptime Store: type) type {
             self.policy.lock_checker = checker;
         }
 
-        /// Look up credentials in cache by precomputed hash.
-        /// Returns cached creds if entry matches and is within TTL, null otherwise.
-        pub fn cacheLookup(self: *Self, hash: u64, now: i64) ?sasl.StoredCredentials {
+        /// Cached credentials for `username`, or null when the slot is
+        /// empty, holds another account or has passed its TTL.
+        pub fn cacheLookup(self: *Self, username: []const u8, now: i64) ?sasl.StoredCredentials {
             self.cred_cache_mutex.lock();
             defer self.cred_cache_mutex.unlock();
-            return self.cacheLookupLocked(hash, now);
+            return self.cacheLookupLocked(username, now);
         }
 
         /// Caller holds cred_cache_mutex.
-        pub fn cacheLookupLocked(self: *Self, hash: u64, now: i64) ?sasl.StoredCredentials {
-            const entry = &self.cred_cache[hash & (CRED_CACHE_SIZE - 1)];
-            if (!entry.occupied or entry.username_hash != hash) return null;
+        pub fn cacheLookupLocked(self: *Self, username: []const u8, now: i64) ?sasl.StoredCredentials {
+            const hash = hashUsername(username);
+            const entry = &self.cred_cache[slotOf(hash)];
+            if (!entry.holds(hash, username)) return null;
             if (now - entry.timestamp > CRED_CACHE_TTL_SECONDS) {
                 entry.occupied = false;
                 return null;
@@ -326,11 +341,11 @@ pub fn AuthHandler(comptime Store: type) type {
             return entry.creds;
         }
 
-        /// Store credentials in cache by precomputed hash.
-        pub fn cacheStore(self: *Self, hash: u64, now: i64, creds: sasl.StoredCredentials) void {
+        /// Cache the credentials of `username`.
+        pub fn cacheStore(self: *Self, username: []const u8, now: i64, creds: sasl.StoredCredentials) void {
             self.cred_cache_mutex.lock();
             defer self.cred_cache_mutex.unlock();
-            self.cacheStoreLocked(hash, now, creds);
+            self.cacheStoreLocked(username, now, creds);
         }
 
         /// Store credentials only when no invalidation has landed since the
@@ -338,21 +353,25 @@ pub fn AuthHandler(comptime Store: type) type {
         /// The generation check and fill are one locked in-memory critical
         /// section; invalidations take the same mutex after they bump the
         /// generation, so a stale fill cannot be published after them.
-        pub fn cacheStoreIfGenerationCurrent(self: *Self, hash: u64, now: i64, creds: sasl.StoredCredentials, generation: u64) void {
+        pub fn cacheStoreIfGenerationCurrent(self: *Self, username: []const u8, now: i64, creds: sasl.StoredCredentials, generation: u64) void {
             self.cred_cache_mutex.lock();
             defer self.cred_cache_mutex.unlock();
             if (self.cred_generation.load(.acquire) != generation) return;
-            self.cacheStoreLocked(hash, now, creds);
+            self.cacheStoreLocked(username, now, creds);
         }
 
-        /// Caller holds cred_cache_mutex.
-        pub fn cacheStoreLocked(self: *Self, hash: u64, now: i64, creds: sasl.StoredCredentials) void {
-            self.cred_cache[hash & (CRED_CACHE_SIZE - 1)] = .{
-                .username_hash = hash,
-                .creds = creds,
-                .timestamp = now,
-                .occupied = true,
-            };
+        /// Caller holds cred_cache_mutex. A name longer than the entry's
+        /// name buffer is not cached.
+        pub fn cacheStoreLocked(self: *Self, username: []const u8, now: i64, creds: sasl.StoredCredentials) void {
+            const hash = hashUsername(username);
+            const entry = &self.cred_cache[slotOf(hash)];
+            if (username.len > entry.username_buf.len) return;
+            entry.username_hash = hash;
+            @memcpy(entry.username_buf[0..username.len], username);
+            entry.username_len = @intCast(username.len);
+            entry.creds = creds;
+            entry.timestamp = now;
+            entry.occupied = true;
         }
 
         /// Invalidate cache entry for a username (on password change).
@@ -369,10 +388,8 @@ pub fn AuthHandler(comptime Store: type) type {
         pub fn cacheInvalidateLocked(self: *Self, username: []const u8) void {
             _ = self.cred_generation.fetchAdd(1, .acq_rel);
             const hash = hashUsername(username);
-            const entry = &self.cred_cache[hash & (CRED_CACHE_SIZE - 1)];
-            if (entry.occupied and entry.username_hash == hash) {
-                entry.occupied = false;
-            }
+            const entry = &self.cred_cache[slotOf(hash)];
+            if (entry.holds(hash, username)) entry.occupied = false;
         }
 
         pub fn deinit(self: *Self) void {
@@ -480,7 +497,13 @@ pub fn authFailure(conn_id: u32, reason: FailureReason) protocol.Message {
     } };
 }
 
-/// FNV-1a hash of a username string for cache indexing.
+/// Credential-cache slot for a username hash.
+fn slotOf(hash: u64) usize {
+    return @intCast(hash & (CRED_CACHE_SIZE - 1));
+}
+
+/// FNV-1a hash of a username string for cache indexing. Not collision
+/// resistant: cache entries compare the full name as well.
 pub fn hashUsername(username: []const u8) u64 {
     var h: u64 = 0xcbf29ce484222325;
     for (username) |byte| {
