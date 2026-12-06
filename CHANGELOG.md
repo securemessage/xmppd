@@ -39,6 +39,25 @@
 - Q7 hardening follow-up (PR #27, T-8DE2C892): PBKDF2 outputs and the
   buffers that carry them are zeroed before release, and the KDF test
   vectors were made independent of the implementation under test.
+- Code review sweep: the auth daemon's credential cache and the core's
+  presence subscription cache were keyed only by a 64-bit FNV-1a hash of
+  the account name, so two names sharing a hash could read each other's
+  entry (SCRAM credentials; presence and PEP audiences) for the 30-second
+  TTL. Both caches now store the name and require it to match.
+- Code review sweep: a roster-set IQ whose item `name` exceeded the
+  4096-byte stored entry aborted `xmppd-core`. Names above 1023 bytes are
+  now answered `<not-acceptable/>` (RFC 6121 2.3.3) and the store refuses
+  an oversized entry instead of copying it.
+- Code review sweep: XEP-0077 registration and password change stored
+  the first 256 bytes of a longer username, password or invite code.
+  An over-long field is now answered `<not-acceptable/>`.
+- Code review sweep: in-band account deletion now also removes the
+  account's offline queue, PEP nodes and block list, so a later
+  registration of the same name does not inherit them. The MAM archive
+  is still not purged on deletion.
+- Code review sweep: an available presence larger than the 4096-byte
+  replay buffer is no longer replayed to contacts as a truncated,
+  malformed fragment; it replays as a bare available presence.
 
 ### Upgrade notes
 
@@ -190,11 +209,25 @@
   handshakes no longer run on `xmppd-core` worker loops. One process-wide
   SSL_CTX feeds bounded handshake lanes governed by `[tls]
   handshake_threads`, `handshake_concurrency`, `handshake_queue` and
-  `handshake_timeout_ms`. These keys are core-only in this release;
-  `xmppd-s2s` still drives inbound and outbound TLS handshakes inline.
+  `handshake_timeout_ms`. `xmppd-s2s` pools its outbound handshakes
+  through the same keys (PR #110) and still drives inbound handshakes
+  inline.
   Completions return generation-checked fds and TLS objects to the
   owning worker, and successful handshakes log cipher plus kTLS TX/RX
   engagement once.
+- A7 auth lanes (PR #106): `xmppd-auth` handles IPC on one event loop
+  per lane. Lane 0 owns the listener, signals and crypto-completion
+  routing; accepted clients are assigned round robin and each lane owns
+  its clients, backpressure and flush coalescing. Account mutations run
+  on the crypto pool and are refused when no pool is attached.
+- X1 federation data path (PRs #110, #112, #113, #114): outbound TLS
+  handshakes run on the handshake pool; every outbound delivery failure
+  is reported once, to the core worker that originated the stanza;
+  authenticated inbound stanzas are forwarded to the core from their
+  wire bytes with routing facts carried beside the XML; and outbound
+  writes go through the lib/net Outbox, which retires the 16 KiB
+  per-stanza outbound cap. See doc/X1-DELIVERY-FAILURE-PROVENANCE.md,
+  doc/X1-RAW-STANZA-FORWARDING.md and doc/X1-OUTBOUND-OUTBOX.md.
 - F6 local-domain ingress preparation (PR #46): stanza `to`/`from` and
   the payload JIDs that name the hosted domain are prepared at ingress on
   both c2s and s2s (iq_handler, muc_handler, presence, router, session).
@@ -286,6 +319,30 @@
 
 ### Fixed
 
+- Code review sweep, roster: subscription changes (`subscribe`,
+  `subscribed`) and a roster remove rewrote existing roster items without
+  their groups, and the remove also cleared the contact's item name;
+  both now preserve name and groups. Roster and blocklist `get` replies
+  are no longer limited to the 4096-byte session scratch buffer (a roster
+  of more than a few dozen contacts was answered `resource-constraint`);
+  the bound is the connection's 1 MiB outbound limit. Several paths that
+  freed a roster entry's name but not its groups now free both.
+- Code review sweep, stores: a stored byte outside its enum's range
+  (roster subscription, room affiliation, OIDC binding source) and a
+  room configuration row with an oversized length field are rejected as
+  corrupt instead of aborting the daemon. Revoking a room affiliation
+  reports a failed delete; clearing a PEP node, all PEP data or a block
+  list attempts every row and returns the first failure.
+- Code review sweep, c2s: a refused kqueue change no longer strands a
+  session. Read backpressure keeps its flag in step with the kernel
+  filter and retries through the dirty list; a failed read arm after a
+  TLS handshake closes the session.
+- Code review sweep, master: a PID file that cannot be written and a
+  stdio redirect that fails are startup errors; an unopenable log file is
+  reported before logging falls back to /dev/null; the log file is opened
+  with O_APPEND.
+- Code review sweep, delivery: a cross-worker stanza dropped because its
+  routing facts could not be extracted is logged instead of vanishing.
 - S33 disco/caps: removed the `http://jabber.org/protocol/pubsub#subscribe`
   claim from `caps.SERVER_FEATURES` (forge #22). No XEP-0060 `<subscribe/>`
   or `<unsubscribe/>` handler exists, so the advertisement was false. The

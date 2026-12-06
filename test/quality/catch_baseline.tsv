@@ -23,6 +23,21 @@
 # (Continuum T-D15D6E26): certified best-effort rows stay as the floor;
 # rows needing real handling are fixed under that task and their counts
 # lowered there.
+#
+# Code review sweep at 4d4744a: the ratchet was red on master. Merge #113
+# (bd71c52) raised core/routing/deliver.zig and added core/stanza/facts.zig;
+# core/worker/worker.zig was already above its row at 6bb9b50. Raised rows
+# record that merged code:
+#   core/routing/deliver.zig catch {} 22 -> 24: test-only flush drains.
+#   core/worker/worker.zig catch {} 21 -> 26: 24 test-only flush drains
+#     and two production best-effort sends (a flush before a close, a
+#     cross-worker error bounce).
+#   core/stanza/facts.zig catch return 2 (new file): a scan error yields
+#     the neutral "not a stanza" result, by contract.
+# The two production `catch return` drops #113 added to deliver.zig are
+# logged now and no longer count. Rows of files this sweep touched are
+# lowered to their current counts; rows of the removed flat-file stores
+# are gone.
 src/auth/crypto_pool.zig	catch continue	2
 src/auth/crypto_pool.zig	catch {}	1
 src/auth/main.zig	catch false	1
@@ -30,16 +45,13 @@ src/auth/main.zig	catch {}	1
 src/auth/oidc.zig	catch continue	6
 src/auth/oidc.zig	catch return	34
 src/auth/oidc_main.zig	catch continue	3
-src/auth/oidc_main.zig	catch return	23
-src/auth/oidc_main.zig	catch {}	1
-src/auth/user_store.zig	catch return	16
-src/auth/user_store.zig	catch {}	10
+src/auth/oidc_main.zig	catch return	22
 src/config/parser.zig	catch {}	2
 src/core/archive_queue.zig	catch {}	5
 src/core/c2s/lifecycle.zig	catch return	20
 src/core/c2s/lifecycle.zig	catch {}	10
-src/core/c2s/session.zig	catch return	59
-src/core/c2s/session.zig	catch {}	23
+src/core/c2s/session.zig	catch return	56
+src/core/c2s/session.zig	catch {}	17
 src/core/c2s/sm.zig	catch return	29
 src/core/c2s/sm.zig	catch {}	7
 src/core/c2s/sm_state.zig	catch return	2
@@ -54,31 +66,24 @@ src/core/listener.zig	catch return	2
 src/core/listener.zig	catch {}	1
 src/core/main.zig	catch return	1
 src/core/main.zig	catch {}	2
-src/core/muc/actor.zig	catch return	1
 src/core/muc/fanout.zig	catch return	14
 src/core/muc/fanout.zig	catch {}	0
 src/core/muc/handler.zig	catch return	6
 src/core/muc/handler.zig	catch {}	6
-src/core/offline_store.zig	catch continue	1
-src/core/offline_store.zig	catch return	21
-src/core/offline_store.zig	catch {}	1
 src/core/presence/broadcast.zig	catch return	1
-src/core/presence/handler.zig	catch continue	1
 src/core/presence/handler.zig	catch false	1
 src/core/presence/handler.zig	catch return	13
 src/core/presence/handler.zig	catch {}	5
-src/core/roster_store.zig	catch return	14
-src/core/roster_store.zig	catch {}	2
 src/core/routing/deliver.zig	catch return	1
-src/core/routing/deliver.zig	catch {}	22
+src/core/routing/deliver.zig	catch {}	24
 src/core/routing/router.zig	catch false	2
 src/core/routing/router.zig	catch return	54
-src/core/routing/router.zig	catch {}	0
+src/core/stanza/facts.zig	catch return	2
 src/core/stanza/writer.zig	catch return	2
 src/core/worker/loop.zig	catch {}	1
 src/core/worker/worker.zig	catch return	8
-src/core/worker/worker.zig	catch {}	21
-src/core/xworker/envelope.zig	catch return	100
+src/core/worker/worker.zig	catch {}	26
+src/core/xworker/envelope.zig	catch return	15
 src/core/xworker/ring.zig	catch return	1
 src/core/xworker/ring.zig	catch {}	1
 src/ctl/main.zig	catch return	15
@@ -89,13 +94,12 @@ src/ctl/migrate_precis.zig	catch return	6
 src/ctl/migrate_precis.zig	catch {}	2
 src/ctl/migrate_precis_backends_test.zig	catch {}	1
 src/ipc/client.zig	catch {}	2
-src/ipc/protocol.zig	catch return	2
 src/ipc/server.zig	catch {}	7
 src/log.zig	catch return	7
 src/log.zig	catch {}	1
 src/master/main.zig	catch continue	1
 src/master/main.zig	catch return	5
-src/master/main.zig	catch {}	9
+src/master/main.zig	catch {}	1
 src/master/procinfo.zig	catch return	5
 src/master/procinfo.zig	catch {}	6
 src/master/runtime.zig	catch return	14
@@ -108,7 +112,6 @@ src/s2s/main.zig	catch return	33
 src/s2s/main.zig	catch {}	58
 src/s2s/session.zig	catch return	39
 src/store/backend.zig	catch continue	1
-src/store/block_store.zig	catch {}	1
 src/store/invite_store.zig	catch return	2
 src/store/lmdb.zig	catch return	7
 src/store/lmdb.zig	catch {}	9
@@ -117,9 +120,7 @@ src/store/offline_store.zig	catch return	2
 src/store/oidc_identity_store.zig	catch continue	1
 src/store/oidc_identity_store.zig	catch return	4
 src/store/oidc_identity_store.zig	catch {}	2
-src/store/pep_store.zig	catch {}	2
 src/store/rocksdb.zig	catch {}	15
-src/store/room_store.zig	catch {}	1
 src/store/roster_store.zig	catch continue	2
 src/store/sqlite.zig	catch return	2
 src/store/sqlite.zig	catch {}	3
