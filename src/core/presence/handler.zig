@@ -271,11 +271,18 @@ pub fn dispatchPresence(server: *Server, session: *Session, changes: *ChangeList
         }
         const inner_xml = session.stanza_buf[0..session.stanza_buf_len];
 
-        // RFC 6121 §3.1.5: Store the presence inner XML so that subscription
-        // approval can forward the full current presence (with status/show/priority).
-        const store_len = @min(inner_xml.len, session.last_presence_inner.len);
-        @memcpy(session.last_presence_inner[0..store_len], inner_xml[0..store_len]);
-        session.last_presence_inner_len = store_len;
+        // RFC 6121 3.1.5: keep the presence inner XML so subscription
+        // approval and probes can replay the current presence (status, show,
+        // priority). The copy is all or nothing: a truncated fragment is not
+        // well-formed, and replaying it would break the recipient's stream.
+        // Inner XML above the buffer replays as a bare available presence.
+        if (inner_xml.len <= session.last_presence_inner.len) {
+            @memcpy(session.last_presence_inner[0..inner_xml.len], inner_xml);
+            session.last_presence_inner_len = inner_xml.len;
+        } else {
+            session.last_presence_inner_len = 0;
+            noteDrop("connection {d}: presence payload of {d} bytes exceeds the {d}-byte replay buffer; replays carry no payload", .{ session.conn.id, inner_xml.len, session.last_presence_inner.len });
+        }
 
         // XEP-0115: Extract caps `ver` hash from <c> element in presence
         if (caps_mod.extractVerFromPresence(inner_xml)) |ver| {
@@ -349,11 +356,10 @@ pub fn broadcastPresence(server: *Server, session: *Session, inner_xml: []const 
     defer sub_lease.release();
     const sub_jid_buf = sub_lease.buf;
     var sub_jid_ptrs: [256][]const u8 = undefined;
-    const bare_hash = sub_cache_mod.hashBareJid(bare_jid);
     const now = std.time.timestamp();
-    const sub_count = server.sub_cache.lookupSubscribers(bare_hash, now, sub_jid_buf, &sub_jid_ptrs) orelse blk: {
+    const sub_count = server.sub_cache.lookupSubscribers(bare_jid, now, sub_jid_buf, &sub_jid_ptrs) orelse blk: {
         const count = roster.getPresenceSubscribersFixed(bare_jid, sub_jid_buf, &sub_jid_ptrs) catch return;
-        server.sub_cache.storeSubscribers(bare_hash, now, sub_jid_ptrs[0..count]);
+        server.sub_cache.storeSubscribers(bare_jid, now, sub_jid_ptrs[0..count]);
         break :blk count;
     };
     const subscriber_jids = sub_jid_ptrs[0..sub_count];
@@ -405,11 +411,10 @@ pub fn broadcastUnavailable(server: *Server, session: *Session, changes: *Change
     defer sub_lease.release();
     const sub_jid_buf2 = sub_lease.buf;
     var sub_jid_ptrs2: [256][]const u8 = undefined;
-    const bare_hash = sub_cache_mod.hashBareJid(bare_jid);
     const now = std.time.timestamp();
-    const sub_count2 = server.sub_cache.lookupSubscribers(bare_hash, now, sub_jid_buf2, &sub_jid_ptrs2) orelse blk: {
+    const sub_count2 = server.sub_cache.lookupSubscribers(bare_jid, now, sub_jid_buf2, &sub_jid_ptrs2) orelse blk: {
         const count = roster.getPresenceSubscribersFixed(bare_jid, sub_jid_buf2, &sub_jid_ptrs2) catch return;
-        server.sub_cache.storeSubscribers(bare_hash, now, sub_jid_ptrs2[0..count]);
+        server.sub_cache.storeSubscribers(bare_jid, now, sub_jid_ptrs2[0..count]);
         break :blk count;
     };
     const subscriber_jids = sub_jid_ptrs2[0..sub_count2];
@@ -452,11 +457,10 @@ pub fn sendPresenceProbes(server: *Server, session: *Session, changes: *ChangeLi
     defer probe_lease.release();
     const probe_jid_buf = probe_lease.buf;
     var probe_jid_ptrs: [256][]const u8 = undefined;
-    const bare_hash = sub_cache_mod.hashBareJid(bare_jid);
     const now = std.time.timestamp();
-    const probe_count = server.sub_cache.lookupSubscriptions(bare_hash, now, probe_jid_buf, &probe_jid_ptrs) orelse blk: {
+    const probe_count = server.sub_cache.lookupSubscriptions(bare_jid, now, probe_jid_buf, &probe_jid_ptrs) orelse blk: {
         const count = roster.getPresenceSubscriptionsFixed(bare_jid, probe_jid_buf, &probe_jid_ptrs) catch return;
-        server.sub_cache.storeSubscriptions(bare_hash, now, probe_jid_ptrs[0..count]);
+        server.sub_cache.storeSubscriptions(bare_jid, now, probe_jid_ptrs[0..count]);
         break :blk count;
     };
     const contact_jids = probe_jid_ptrs[0..probe_count];
@@ -608,13 +612,12 @@ fn handleSubscribe(server: *Server, session: *Session, inner_xml: []const u8, ch
 
     const owner_bare = session.stream.boundBare();
 
-    // Update owner's roster: set ask='subscribe' (preserve existing name/subscription)
+    // Update owner's roster: set ask='subscribe', keeping name, groups and subscription.
     var result_sub: Subscription = .none;
     if (roster.getItem(server.allocator, owner_bare, to_str) catch null) |existing| {
-        defer if (existing.name.len > 0) server.allocator.free(existing.name);
-        defer if (existing.groups.len > 0) server.allocator.free(existing.groups);
+        defer existing.deinit(server.allocator);
         result_sub = existing.subscription;
-        roster.setItem(owner_bare, to_str, existing.name, existing.subscription, true) catch return;
+        roster.setItemWithGroups(owner_bare, to_str, existing.name, existing.subscription, true, existing.groups, existing.group_count) catch return;
     } else {
         roster.setItem(owner_bare, to_str, "", Subscription.none, true) catch return;
     }
@@ -690,13 +693,13 @@ fn handleSubscribed(server: *Server, session: *Session, inner_xml: []const u8, c
     // Update our roster: contact's subscription gains "from" direction
     var owner_new_sub: Subscription = .from;
     if (roster.getItem(server.allocator, owner_bare, to_str) catch null) |existing| {
-        defer if (existing.name.len > 0) server.allocator.free(existing.name);
+        defer existing.deinit(server.allocator);
         owner_new_sub = switch (existing.subscription) {
             .none => .from,
             .to => .both,
             else => existing.subscription,
         };
-        roster.setItem(owner_bare, to_str, existing.name, owner_new_sub, false) catch return;
+        roster.setItemWithGroups(owner_bare, to_str, existing.name, owner_new_sub, false, existing.groups, existing.group_count) catch return;
     } else {
         roster.setItem(owner_bare, to_str, "", .from, false) catch return;
     }
@@ -707,22 +710,14 @@ fn handleSubscribed(server: *Server, session: *Session, inner_xml: []const u8, c
 
     // Update contact's roster: their subscription gains "to" direction
     var contact_new_sub: Subscription = .to;
-    var contact_name_buf: [256]u8 = undefined;
-    var contact_name_len: usize = 0;
     if (roster.getItem(server.allocator, to_str, owner_bare) catch null) |existing| {
-        defer if (existing.name.len > 0) server.allocator.free(existing.name);
+        defer existing.deinit(server.allocator);
         contact_new_sub = switch (existing.subscription) {
             .none => .to,
             .from => .both,
             else => existing.subscription,
         };
-        // Preserve existing display name
-        if (existing.name.len > 0) {
-            const copy_len = @min(existing.name.len, contact_name_buf.len);
-            @memcpy(contact_name_buf[0..copy_len], existing.name[0..copy_len]);
-            contact_name_len = copy_len;
-        }
-        roster.setItem(to_str, owner_bare, contact_name_buf[0..contact_name_len], contact_new_sub, false) catch |err| {
+        roster.setItemWithGroups(to_str, owner_bare, existing.name, contact_new_sub, false, existing.groups, existing.group_count) catch |err| {
             noteDrop("contact roster update failed for {s}: {s}", .{ to_str, @errorName(err) });
         };
     } else {
@@ -839,8 +834,7 @@ fn handleUnsubscribe(server: *Server, session: *Session, inner_xml: []const u8, 
     // Update our roster: remove "to" direction
     var owner_new_sub: Subscription = .none;
     if (roster.getItem(server.allocator, owner_bare, to_str) catch null) |existing| {
-        defer if (existing.name.len > 0) server.allocator.free(existing.name);
-        defer if (existing.groups.len > 0) server.allocator.free(existing.groups);
+        defer existing.deinit(server.allocator);
         owner_new_sub = switch (existing.subscription) {
             .to => .none,
             .both => .from,
@@ -860,8 +854,7 @@ fn handleUnsubscribe(server: *Server, session: *Session, inner_xml: []const u8, 
     const to_jid_parsed = xmpp.Jid.parse(to_str) catch return;
     if (std.mem.eql(u8, to_jid_parsed.domain, server.server_host)) {
         if (roster.getItem(server.allocator, to_str, owner_bare) catch null) |existing| {
-            defer if (existing.name.len > 0) server.allocator.free(existing.name);
-            defer if (existing.groups.len > 0) server.allocator.free(existing.groups);
+            defer existing.deinit(server.allocator);
             const contact_new_sub: Subscription = switch (existing.subscription) {
                 .from => .none,
                 .both => .to,
@@ -922,8 +915,7 @@ fn handleUnsubscribed(server: *Server, session: *Session, inner_xml: []const u8,
     var owner_new_sub: Subscription = .none;
     var owner_ask: bool = false;
     if (roster.getItem(server.allocator, owner_bare, to_str) catch null) |existing| {
-        defer if (existing.name.len > 0) server.allocator.free(existing.name);
-        defer if (existing.groups.len > 0) server.allocator.free(existing.groups);
+        defer existing.deinit(server.allocator);
         owner_ask = existing.ask;
         owner_new_sub = switch (existing.subscription) {
             .from => .none,
@@ -944,8 +936,7 @@ fn handleUnsubscribed(server: *Server, session: *Session, inner_xml: []const u8,
     const to_jid_parsed = xmpp.Jid.parse(to_str) catch return;
     if (std.mem.eql(u8, to_jid_parsed.domain, server.server_host)) {
         if (roster.getItem(server.allocator, to_str, owner_bare) catch null) |existing| {
-            defer if (existing.name.len > 0) server.allocator.free(existing.name);
-            defer if (existing.groups.len > 0) server.allocator.free(existing.groups);
+            defer existing.deinit(server.allocator);
             const contact_new_sub: Subscription = switch (existing.subscription) {
                 .to => .none,
                 .both => .from,
@@ -1763,8 +1754,8 @@ test "C6: an over-512-byte bound bare still sees its other resources' presence" 
     defer sm.deinit();
     try server.configureSessionMap(&sm);
 
-    // 612-byte bare JID: legal under RFC 7622 but wider than the stack
-    // scratch this fan-out used to build the bare into, which skipped it.
+    // 612-byte bare JID: legal under RFC 7622 and wider than a 512-byte
+    // stack scratch, so the fan-out must not depend on one.
     var big_local: [600]u8 = undefined;
     @memset(&big_local, 'l');
     const local = big_local[0..];
@@ -1791,4 +1782,124 @@ test "C6: an over-512-byte bound bare still sees its other resources' presence" 
     const got = rbuf[0..n];
     try std.testing.expect(std.mem.indexOf(u8, got, "<presence from='") != null);
     try std.testing.expect(std.mem.indexOf(u8, got, "/desk'") != null);
+}
+
+test "subscription changes keep an existing item's name and groups" {
+    // Goal: subscribe and subscribed rewrite only the subscription state of
+    // an existing roster item. Method: both rosters hold an item with one
+    // group; alice's copy has a 300-byte name. Run subscribe as alice, then
+    // subscribed as bob, and read the rows back. The testing allocator fails
+    // the test if a handler drops an entry's groups without freeing them.
+    const posix = std.posix;
+    const allocator = std.testing.allocator;
+
+    var server: Server = undefined;
+    try server.init("localhost", "127.0.0.1", 0, allocator);
+    defer server.deinit();
+
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const db_path = try tmp.dir.realpathAlloc(allocator, ".");
+    defer allocator.free(db_path);
+    var db = try server_mod.OpBackendType.open(db_path, .{});
+    defer db.close();
+    var roster = generic_roster.RosterStore(server_mod.OpBackendType).init(&db);
+    server.roster = &roster;
+
+    const groups = "\x00\x07Friends";
+    const long_name = "N" ** 300;
+    try roster.setItemWithGroups("alice@localhost", "bob@localhost", long_name, .none, false, groups, 1);
+    try roster.setItemWithGroups("bob@localhost", "alice@localhost", "Alice", .none, false, groups, 1);
+
+    var alice_fds: [2]posix.fd_t = undefined;
+    try std.testing.expectEqual(@as(c_int, 0), std.c.socketpair(std.c.AF.UNIX, std.c.SOCK.STREAM | std.c.SOCK.NONBLOCK, 0, &alice_fds));
+    defer posix.close(alice_fds[1]);
+    const alice = try allocator.create(Session);
+    alice.init(alice_fds[0], 0, server.server_host, false, allocator);
+    server.sessions[0] = alice;
+    alice.stream.setBoundJid(xmpp.Jid.parse("alice@localhost/desk") catch null);
+    alice.stream.authenticated_jid = alice.stream.bound_jid;
+
+    var bob_fds: [2]posix.fd_t = undefined;
+    try std.testing.expectEqual(@as(c_int, 0), std.c.socketpair(std.c.AF.UNIX, std.c.SOCK.STREAM | std.c.SOCK.NONBLOCK, 0, &bob_fds));
+    defer posix.close(bob_fds[1]);
+    const bob = try allocator.create(Session);
+    bob.init(bob_fds[0], 1, server.server_host, false, allocator);
+    server.sessions[1] = bob;
+    bob.stream.setBoundJid(xmpp.Jid.parse("bob@localhost/phone") catch null);
+    bob.stream.authenticated_jid = bob.stream.bound_jid;
+
+    var change_buf: [16]posix.Kevent = undefined;
+    var changes = ChangeList.init(&change_buf);
+
+    alice.stanza_to = "bob@localhost";
+    alice.stanza_id = "sub-1";
+    dispatchSubscription(&server, alice, .subscribe, "", &changes);
+    {
+        const item = (try roster.getItem(allocator, "alice@localhost", "bob@localhost")).?;
+        defer item.deinit(allocator);
+        try std.testing.expect(item.ask);
+        try std.testing.expectEqualStrings(long_name, item.name);
+        try std.testing.expectEqual(@as(u8, 1), item.group_count);
+        try std.testing.expectEqualStrings(groups, item.groups);
+    }
+
+    bob.stanza_to = "alice@localhost";
+    bob.stanza_id = "sub-2";
+    dispatchSubscription(&server, bob, .subscribed, "", &changes);
+    {
+        const owner_item = (try roster.getItem(allocator, "bob@localhost", "alice@localhost")).?;
+        defer owner_item.deinit(allocator);
+        try std.testing.expectEqual(Subscription.from, owner_item.subscription);
+        try std.testing.expectEqualStrings("Alice", owner_item.name);
+        try std.testing.expectEqualStrings(groups, owner_item.groups);
+
+        const contact_item = (try roster.getItem(allocator, "alice@localhost", "bob@localhost")).?;
+        defer contact_item.deinit(allocator);
+        try std.testing.expectEqual(Subscription.to, contact_item.subscription);
+        try std.testing.expectEqualStrings(long_name, contact_item.name);
+        try std.testing.expectEqualStrings(groups, contact_item.groups);
+    }
+}
+
+test "an available presence too large for the replay buffer is not kept truncated" {
+    // Goal: the stored presence payload is either the whole inner XML or
+    // empty. Method: dispatch a presence whose status outgrows the replay
+    // buffer, then one that fits.
+    const posix = std.posix;
+    const allocator = std.testing.allocator;
+
+    var server: Server = undefined;
+    try server.init("localhost", "127.0.0.1", 0, allocator);
+    defer server.deinit();
+
+    var fds: [2]posix.fd_t = undefined;
+    try std.testing.expectEqual(@as(c_int, 0), std.c.socketpair(std.c.AF.UNIX, std.c.SOCK.STREAM | std.c.SOCK.NONBLOCK, 0, &fds));
+    defer posix.close(fds[1]);
+    const session = try allocator.create(Session);
+    session.init(fds[0], 0, server.server_host, false, allocator);
+    server.sessions[0] = session;
+    session.stream.setBoundJid(xmpp.Jid.parse("alice@localhost/res") catch null);
+    session.stream.authenticated_jid = session.stream.bound_jid;
+
+    var change_buf: [16]posix.Kevent = undefined;
+    var changes = ChangeList.init(&change_buf);
+
+    const open_tag = "<status>";
+    const close_tag = "</status>";
+    const big_len = session.last_presence_inner.len + 100;
+    @memcpy(session.stanza_buf[0..open_tag.len], open_tag);
+    @memset(session.stanza_buf[open_tag.len .. big_len - close_tag.len], 'A');
+    @memcpy(session.stanza_buf[big_len - close_tag.len .. big_len], close_tag);
+    session.stanza_buf_len = big_len;
+    session.stanza_type = "";
+    dispatchPresence(&server, session, &changes);
+    try std.testing.expectEqual(@as(usize, 0), session.last_presence_inner_len);
+
+    const small = "<status>here</status>";
+    @memcpy(session.stanza_buf[0..small.len], small);
+    session.stanza_buf_len = small.len;
+    session.stanza_type = "";
+    dispatchPresence(&server, session, &changes);
+    try std.testing.expectEqualStrings(small, session.last_presence_inner[0..session.last_presence_inner_len]);
 }

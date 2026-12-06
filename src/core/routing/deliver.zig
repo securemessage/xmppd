@@ -265,7 +265,10 @@ pub fn drainDeliveryQueue(self: *Server, changes: *ChangeList) void {
                 msg_type = r.stanza_type;
                 msg_id = r.stanza_id;
             } else {
-                parsed_parts = stanza_facts.extractStanzaParts(c.server.allocator, stanza_payload) catch return;
+                parsed_parts = stanza_facts.extractStanzaParts(c.server.allocator, stanza_payload) catch |err| {
+                    log.warn("cross-worker stanza to session {d} dropped: stanza facts unavailable ({s})", .{ local_session_id, @errorName(err) });
+                    return;
+                };
                 const facts = &parsed_parts.?;
                 is_message = facts.is_message;
                 msg_type = facts.msg_type;
@@ -306,7 +309,10 @@ pub fn drainDeliveryQueue(self: *Server, changes: *ChangeList) void {
                 if (routed) |r| {
                     from_jid = r.from_jid;
                 } else {
-                    from_attr = stanza_facts.extractAttrValue(c.server.allocator, stanza_payload, "from") catch return;
+                    from_attr = stanza_facts.extractAttrValue(c.server.allocator, stanza_payload, "from") catch |err| {
+                        log.warn("cross-worker message to session {d} dropped: sender unavailable for its offline hold ({s})", .{ local_session_id, @errorName(err) });
+                        return;
+                    };
                     from_jid = from_attr.value;
                 }
                 const bound = target_session.stream.bound_jid orelse {

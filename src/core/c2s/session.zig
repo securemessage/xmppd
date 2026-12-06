@@ -379,7 +379,7 @@ pub const Session = struct {
     iq_roster_group_hashes: [16]u64 = undefined,
     iq_roster_group_hash_count: u8 = 0,
     /// Accumulated serialized groups: [len_be(2) | text] * N for storage.
-    iq_roster_groups_buf: [2048]u8 = undefined,
+    iq_roster_groups_buf: [generic_roster.groups_len_max]u8 = undefined,
     iq_roster_groups_len: usize = 0,
 
     /// F6: session-owned scratch holding the IQ payload JID prepared for the
@@ -447,7 +447,10 @@ pub const Session = struct {
     /// Interested resources receive roster pushes for subscription changes.
     roster_interested: bool = false,
 
-    /// Registration (XEP-0077) text accumulation.
+    /// Registration (XEP-0077) text accumulation. A value that outgrows its
+    /// buffer sets reg_field_overflow and the IQ is refused: a truncated
+    /// username or password would create or re-key the wrong credential.
+    reg_field_overflow: bool = false,
     reg_collecting_password: bool = false,
     reg_password_buf: [256]u8 = undefined,
     reg_password_len: usize = 0,
@@ -762,7 +765,12 @@ pub fn completeTlsHandshake(self: *Server, id: usize, session: *Session, changes
         handleReadable(self, id, changes);
     }
     if (self.sessions[id] != null and !session.conn.isClosed()) {
-        changes.addRead(session.conn.fd, self.sessionToken(id).toUdata()) catch {};
+        changes.addRead(session.conn.fd, self.sessionToken(id).toUdata()) catch |err| {
+            // Without read interest nothing can drive the session again;
+            // closing it lets the client reconnect.
+            log.warn("connection {d} read arm after TLS failed ({s}); closing session", .{ id, @errorName(err) });
+            session_lifecycle.closeSession(self, id, changes);
+        };
     }
 }
 
@@ -780,11 +788,16 @@ pub fn continueTlsHandshake(self: *Server, id: usize, session: *Session, changes
         // accept-time DISPATCH registration: a bare enableWrite re-arms
         // it, and the next delivery auto-disables it again (S10).
         if (session.conn.tls_state) |state| {
-            switch (state) {
-                .handshake_want_read => changes.addRead(session.conn.fd, self.sessionToken(id).toUdata()) catch {},
-                .handshake_want_write => changes.enableWrite(session.conn.fd) catch {},
+            const armed = switch (state) {
+                .handshake_want_read => changes.addRead(session.conn.fd, self.sessionToken(id).toUdata()),
+                .handshake_want_write => changes.enableWrite(session.conn.fd),
                 .established => {},
-            }
+            };
+            armed catch |err| {
+                // A handshake with no armed filter would wait forever.
+                log.warn("connection {d} TLS handshake re-arm failed ({s}); closing session", .{ id, @errorName(err) });
+                session_lifecycle.closeSession(self, id, changes);
+            };
         }
     }
 }
@@ -1464,6 +1477,7 @@ pub fn handleText(self: *Server, session: *Session, text: []const u8) void {
     if (session.reg_collecting_username) {
         const remaining = session.reg_username_buf.len - session.reg_username_len;
         const to_copy = @min(text.len, remaining);
+        if (text.len > remaining) session.reg_field_overflow = true;
         if (to_copy > 0) {
             @memcpy(session.reg_username_buf[session.reg_username_len .. session.reg_username_len + to_copy], text[0..to_copy]);
             session.reg_username_len += to_copy;
@@ -1473,6 +1487,7 @@ pub fn handleText(self: *Server, session: *Session, text: []const u8) void {
     if (session.reg_collecting_password) {
         const remaining = session.reg_password_buf.len - session.reg_password_len;
         const to_copy = @min(text.len, remaining);
+        if (text.len > remaining) session.reg_field_overflow = true;
         if (to_copy > 0) {
             @memcpy(session.reg_password_buf[session.reg_password_len .. session.reg_password_len + to_copy], text[0..to_copy]);
             session.reg_password_len += to_copy;
@@ -1482,6 +1497,7 @@ pub fn handleText(self: *Server, session: *Session, text: []const u8) void {
     if (session.reg_collecting_invite) {
         const remaining = session.reg_invite_buf.len - session.reg_invite_len;
         const to_copy = @min(text.len, remaining);
+        if (text.len > remaining) session.reg_field_overflow = true;
         if (to_copy > 0) {
             @memcpy(session.reg_invite_buf[session.reg_invite_len .. session.reg_invite_len + to_copy], text[0..to_copy]);
             session.reg_invite_len += to_copy;
@@ -2396,11 +2412,19 @@ pub fn applyReadBackpressure(self: *Server, session: *Session, changes: *ChangeL
     if (conn.closed or conn.fd < 0) return;
     const pending = conn.pendingWriteBytes();
     if (!conn.read_suppressed and pending >= connection_mod.WRITE_SUPPRESS_HIGH) {
+        // The flag follows the staged change: a refused change leaves it
+        // clear, so the next flush tries again.
+        changes.disableRead(conn.fd) catch return;
         conn.read_suppressed = true;
-        changes.disableRead(conn.fd) catch {};
     } else if (conn.read_suppressed and pending <= connection_mod.WRITE_SUPPRESS_LOW) {
+        changes.enableRead(conn.fd) catch {
+            // The staged resume is lost. Keep the flag and re-link the
+            // conn so the dirty walk retries: clearing the flag here would
+            // leave the kernel filter disabled with nothing to re-enable it.
+            conn.linkDirty();
+            return;
+        };
         conn.read_suppressed = false;
-        changes.enableRead(conn.fd) catch {};
     }
 }
 
@@ -4620,4 +4644,86 @@ test "Server: the exchange slot returns to the pool once the verify is sent" {
     const v = decoded.scram_verify;
     try std.testing.expectEqualStrings(issued_sfirst, v.server_first);
     try std.testing.expectEqualStrings("n=user,r=abcdef", v.client_first_bare);
+}
+
+test "Server: an over-long registration password is not-acceptable, not truncated" {
+    // Goal: XEP-0077 registration never stores the prefix of a password
+    // that outgrew the accumulation buffer. Method: submit a 300-byte
+    // password pre-auth; the reply must be not-acceptable. A truncating
+    // server would go on to the auth IPC and answer internal-server-error
+    // here, because no auth daemon is connected.
+    var server: Server = undefined;
+    try server.init("localhost", "127.0.0.1", 0, std.testing.allocator);
+    defer server.deinit();
+
+    const fds = try makeSocketPair();
+    defer posix.close(fds[1]);
+
+    const session = try std.testing.allocator.create(Session);
+    session.init(fds[0], 1, "localhost", false, std.testing.allocator);
+    server.sessions[1] = session;
+
+    var change_buf: [16]posix.Kevent = undefined;
+    var changes = ChangeList.init(&change_buf);
+
+    const stream_open = "<?xml version='1.0'?><stream:stream xmlns='jabber:client' xmlns:stream='http://etherx.jabber.org/streams' to='localhost' version='1.0'>";
+    _ = try posix.write(fds[1], stream_open);
+    handleReadable(&server, 1, &changes);
+    var drain_buf: [8192]u8 = undefined;
+    _ = posix.read(fds[1], &drain_buf) catch 0;
+    session.stream.state = .features_sasl;
+
+    const long_password = "p" ** 300;
+    _ = try posix.write(fds[1], "<iq type='set' id='reg-long'><query xmlns='jabber:iq:register'>" ++
+        "<username>newuser</username><password>" ++ long_password ++ "</password></query></iq>");
+    handleReadable(&server, 1, &changes);
+    const n = posix.read(fds[1], &drain_buf) catch 0;
+    try std.testing.expect(std.mem.indexOf(u8, drain_buf[0..n], "id='reg-long'") != null);
+    try std.testing.expect(std.mem.indexOf(u8, drain_buf[0..n], "not-acceptable") != null);
+
+    // A password that fits is not affected by the earlier overflow.
+    _ = try posix.write(fds[1], "<iq type='set' id='reg-ok'><query xmlns='jabber:iq:register'>" ++
+        "<username>newuser</username><password>short</password></query></iq>");
+    handleReadable(&server, 1, &changes);
+    const n2 = posix.read(fds[1], &drain_buf) catch 0;
+    try std.testing.expect(std.mem.indexOf(u8, drain_buf[0..n2], "id='reg-ok'") != null);
+    try std.testing.expect(std.mem.indexOf(u8, drain_buf[0..n2], "not-acceptable") == null);
+}
+
+test "Server: read backpressure keeps its flag when the changelist refuses the change" {
+    // Goal: read_suppressed always mirrors the kernel filter, so a refused
+    // staged change is retried instead of stranding the session. Method: a
+    // zero-capacity changelist refuses every change; a normal one accepts.
+    var server: Server = undefined;
+    try server.init("localhost", "127.0.0.1", 0, std.testing.allocator);
+    defer server.deinit();
+
+    const fds = try makeSocketPair();
+    defer posix.close(fds[1]);
+
+    const session = try std.testing.allocator.create(Session);
+    session.init(fds[0], 1, "localhost", false, std.testing.allocator);
+    server.sessions[1] = session;
+
+    var change_buf: [8]posix.Kevent = undefined;
+    var changes = ChangeList.init(&change_buf);
+    var no_room: [0]posix.Kevent = .{};
+    var refusing = ChangeList.init(&no_room);
+
+    // Above the high-water mark, change refused: not suppressed yet.
+    session.conn.outbox.used = connection_mod.WRITE_SUPPRESS_HIGH + 128;
+    applyReadBackpressure(&server, session, &refusing);
+    try std.testing.expect(!session.conn.read_suppressed);
+    applyReadBackpressure(&server, session, &changes);
+    try std.testing.expect(session.conn.read_suppressed);
+
+    // Drained, resume refused: still suppressed, because the kernel filter
+    // is still disabled. The retry with room resumes reads.
+    session.conn.outbox.used = connection_mod.WRITE_SUPPRESS_LOW;
+    applyReadBackpressure(&server, session, &refusing);
+    try std.testing.expect(session.conn.read_suppressed);
+    changes.reset();
+    applyReadBackpressure(&server, session, &changes);
+    try std.testing.expect(!session.conn.read_suppressed);
+    try std.testing.expectEqual(@as(usize, 1), changes.count());
 }
