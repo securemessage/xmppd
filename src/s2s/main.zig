@@ -5984,6 +5984,52 @@ test "S2sDaemon: a write-stalled post-SASL success arms writable readiness" {
     try std.testing.expect(ev.flags & std.c.EV.ONESHOT != 0);
 }
 
+test "S2sDaemon: a read-stalled post-SASL success resumes from readable progress" {
+    const alloc = std.testing.allocator;
+    var daemon = try S2sDaemon.init(alloc, "us.example");
+    defer daemon.deinit();
+
+    const in1 = try makeTestInbound(alloc, &daemon, 1);
+    defer posix.close(in1.peer_fd);
+    var peer = try attachInboundTestTls(&daemon, in1.session, in1.peer_fd);
+    defer {
+        peer.shutdown();
+        peer.deinit();
+    }
+
+    in1.session.setDaneCandidate("them.example");
+    in1.session.stream.setDaneVerified(true);
+    in1.session.stream.state = .features_auth;
+
+    // Accept-state TLS makes the success write need read progress. That
+    // pins the exact retry before the stream enters the post-SASL wait.
+    tc.SSL_set_accept_state(@ptrCast(in1.session.tls_conn.?.conn.ssl));
+    var scratch: [8]posix.Kevent = undefined;
+    var cl = ChangeList.init(&scratch);
+    executeAction(&daemon, in1.session, .send_sasl_success, &cl);
+    try std.testing.expect(in1.session.stream.authenticated);
+    try std.testing.expectEqual(stream_mod.S2sStreamState.awaiting_stream_open_tls, in1.session.stream.state);
+    try std.testing.expectEqual(session_mod.WriteRetryState.read, in1.session.write_retry);
+
+    // Feed the accept-state machine a real client flight through a raw
+    // relay. The post-SASL readable path must reach the shared read-resume
+    // instead of recursively waiting for a restart that has not arrived.
+    const relay_fds = try makeS2sTestTcpPair();
+    defer posix.close(relay_fds[0]);
+    defer posix.close(relay_fds[1]);
+    var relay_client = try SslConn.initClient(daemon.tls_client_ctx.?, relay_fds[0], "localhost");
+    defer relay_client.deinit();
+    _ = relay_client.doHandshake() catch {};
+    try std.testing.expect((try moveRawTlsFlight(relay_fds[1], in1.peer_fd)) > 0);
+
+    const attempts_before_read = in1.session.write_flush_attempts;
+    cl.reset();
+    handleInboundReadable(&daemon, &cl, 1);
+    try std.testing.expect(daemon.getInbound(1) == in1.session);
+    try std.testing.expectEqual(stream_mod.S2sStreamState.awaiting_stream_open_tls, in1.session.stream.state);
+    try std.testing.expectEqual(attempts_before_read + 1, in1.session.write_flush_attempts);
+}
+
 test "S2sDaemon: teardown reports only stanzas the write cursor did not finish" {
     const alloc = std.testing.allocator;
     var daemon = try S2sDaemon.init(alloc, "us.example");
