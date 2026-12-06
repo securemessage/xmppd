@@ -39,6 +39,8 @@ The retired linear buffer never reused space at its front after a partial flush,
 
 A TLS write that returns `want_read` latches `write_retry = .read`. Writable events do not retry it. After readable input has been drained, the inbound readable handler calls `resumeReadBlockedWrite`, which is the only path that lifts the gate. Bytes queued behind the pinned retry remain behind it.
 
+The post-SASL stream restart gets one bounded extra receive because the success `SSL_write` can consume input internally. When no restart is buffered, the handler returns to kqueue rather than re-entering itself; a stalled success write uses the same read-resume or writable-arm path as every other outbox byte.
+
 ## Failure contract
 
 The fail-closed cap is 1 MiB per inbound session, counting ring plus spill. When `Outbox.append` reaches the cap or allocation fails, the session is closed through the normal inbound teardown path. This is deliberate: a missing stream header, feature set, SASL outcome, dialback verdict or stream error would otherwise leave the peer waiting on a stream state the daemon no longer shares.

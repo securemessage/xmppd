@@ -1572,8 +1572,12 @@ fn handleInboundReadable(daemon: *S2sDaemon, batch: *ChangeList, slot: usize) vo
 
     // Bytes left buffered by a mid-read DANE defer drain before any new
     // socket data (X2b): the lookup's completion re-enters here and a
-    // WouldBlock recv must not strand them.
-    var recvd = false;
+    // WouldBlock recv must not strand them. The bounded post-SASL receive
+    // budget drains bytes SSL_write may have consumed internally with the
+    // success write; exhausting it returns the session to kqueue instead
+    // of recursively chasing an absent restart.
+    var recv_attempts: u8 = 0;
+    var post_auth_recv_limit: ?u8 = null;
     while (true) {
         // T250: plaintext bytes on the wire while a <proceed/> is parked
         // behind a partial flush are a protocol error, parsed or not.
@@ -1636,13 +1640,26 @@ fn handleInboundReadable(daemon: *S2sDaemon, batch: *ChangeList, slot: usize) vo
         }
 
         // A lookup or handshake that started mid-read leaves the tail for
-        // the completion. When this call already recvd, a parked
-        // <proceed/> breaks here instead; the next readable event starts
-        // with an empty slice and recvs, so plaintext arriving while
+        // the completion. When this call already used its receive attempt,
+        // a parked <proceed/> breaks here instead; the next readable event
+        // starts with an empty slice and recvs, so plaintext arriving while
         // pending still trips the T250 check above.
         if (session.isTlsHandshaking() or session.dane_lookup_pending) break;
-        if (!want_recv or recvd) break;
-        recvd = true;
+
+        // Entering the post-SASL restart wait grants exactly one receive
+        // after the success write. If that write already happened before
+        // this dispatch's first receive, the limit is the next attempt; if
+        // the auth itself arrived in this dispatch, it is one beyond the
+        // attempt that carried it.
+        if (session.stream.state == .awaiting_stream_open_tls and
+            session.stream.authenticated and
+            post_auth_recv_limit == null)
+        {
+            post_auth_recv_limit = recv_attempts + 1;
+        }
+        const recv_limit = post_auth_recv_limit orelse 1;
+        if (!want_recv or recv_attempts >= recv_limit) break;
+        recv_attempts += 1;
         const n = session.recv() catch |err| {
             if (err == error.WouldBlock) break;
             daemon.closeInbound(batch, slot);
@@ -1652,19 +1669,6 @@ fn handleInboundReadable(daemon: *S2sDaemon, batch: *ChangeList, slot: usize) vo
             daemon.closeInbound(batch, slot);
             return;
         }
-    }
-
-    // After SASL success, flush <success/> and drain any OpenSSL-buffered
-    // post-auth stream data. Same pattern as post-TLS handshake (line 843):
-    // OpenSSL may have internally consumed socket bytes during SSL_write,
-    // buffering Prosody's post-auth stream open without triggering kqueue.
-    if (session.stream.state == .awaiting_stream_open_tls and session.stream.authenticated) {
-        _ = session.flushWrite() catch {};
-        handleInboundReadable(daemon, batch, slot);
-        if (daemon.getInbound(slot) != null) {
-            batch.addRead(session.fd, INBOUND_UDATA_BASE + slot) catch {};
-        }
-        return;
     }
 
     // Input has been consumed; this is where a pinned TLS retry waiting
@@ -5888,6 +5892,98 @@ test "S2sDaemon: an inbound read-blocked TLS write waits for readable progress" 
     try std.testing.expectEqual(attempts_before_read + 1, in1.session.write_flush_attempts);
 }
 
+test "S2sDaemon: a post-SASL empty receive returns to kqueue readiness" {
+    const alloc = std.testing.allocator;
+    var daemon = try S2sDaemon.init(alloc, "us.example");
+    defer daemon.deinit();
+
+    const in1 = try makeTestInbound(alloc, &daemon, 1);
+    defer posix.close(in1.peer_fd);
+    var peer = try attachInboundTestTls(&daemon, in1.session, in1.peer_fd);
+    defer {
+        peer.shutdown();
+        peer.deinit();
+    }
+
+    in1.session.setDaneCandidate("them.example");
+    in1.session.stream.setDaneVerified(true);
+    in1.session.stream.state = .features_auth;
+
+    var scratch: [8]posix.Kevent = undefined;
+    var cl = ChangeList.init(&scratch);
+    executeAction(&daemon, in1.session, .send_sasl_success, &cl);
+
+    // SASL success committed the post-auth restart state. Drain the proof
+    // before measuring the empty turn.
+    try std.testing.expect(in1.session.stream.authenticated);
+    try std.testing.expectEqual(stream_mod.S2sStreamState.awaiting_stream_open_tls, in1.session.stream.state);
+    var wire: [2048]u8 = undefined;
+    const success = wire[0..drainTlsPeer(&peer, &wire)];
+    try std.testing.expect(std.mem.indexOf(u8, success, "<success") != null);
+
+    // No restart and no socket input: the re-drive must end instead of
+    // recursively re-entering the same state. Nothing is owed to the write
+    // side once the success drained.
+    const attempts_before_empty = in1.session.write_flush_attempts;
+    cl.reset();
+    handleInboundReadable(&daemon, &cl, 1);
+    try std.testing.expect(daemon.getInbound(1) == in1.session);
+    try std.testing.expectEqual(stream_mod.S2sStreamState.awaiting_stream_open_tls, in1.session.stream.state);
+    try std.testing.expectEqual(attempts_before_empty, in1.session.write_flush_attempts);
+    try std.testing.expectEqual(@as(usize, 0), cl.count());
+}
+
+test "S2sDaemon: a write-stalled post-SASL success arms writable readiness" {
+    const alloc = std.testing.allocator;
+    var daemon = try S2sDaemon.init(alloc, "us.example");
+    defer daemon.deinit();
+
+    const in1 = try makeTestInboundTcp(alloc, &daemon, 1);
+    defer posix.close(in1.peer_fd);
+    const sndbuf: c_int = 1024;
+    try posix.setsockopt(in1.session.fd, posix.SOL.SOCKET, posix.SO.SNDBUF, std.mem.asBytes(&sndbuf));
+    var peer = try attachInboundTestTls(&daemon, in1.session, in1.peer_fd);
+    defer {
+        peer.shutdown();
+        peer.deinit();
+    }
+
+    // Leave a large TLS write stalled in the kernel-facing outbox. The
+    // success queued behind it is valid TLS application data, but cannot
+    // make progress until writable readiness arrives.
+    var filler: [16384]u8 = undefined;
+    @memset(&filler, 'f');
+    try in1.session.queueWrite(&filler);
+    const stalled = try in1.session.flushWrite();
+    if (stalled == .drained) return error.SkipZigTest;
+    try std.testing.expect(stalled == .want_write);
+    try std.testing.expectEqual(session_mod.WriteRetryState.write, in1.session.write_retry);
+
+    in1.session.setDaneCandidate("them.example");
+    in1.session.stream.setDaneVerified(true);
+    in1.session.stream.state = .features_auth;
+
+    var scratch: [8]posix.Kevent = undefined;
+    var cl = ChangeList.init(&scratch);
+    executeAction(&daemon, in1.session, .send_sasl_success, &cl);
+    cl.reset();
+    const attempts_before_read = in1.session.write_flush_attempts;
+    handleInboundReadable(&daemon, &cl, 1);
+
+    // The empty read turn must not recursively chase the restart. Since
+    // the write needs output progress, the shared finish path arms exactly
+    // the one-shot writable edge instead.
+    try std.testing.expect(daemon.getInbound(1) == in1.session);
+    try std.testing.expect(in1.session.stream.authenticated);
+    try std.testing.expectEqual(stream_mod.S2sStreamState.awaiting_stream_open_tls, in1.session.stream.state);
+    try std.testing.expect(in1.session.hasPendingWrite());
+    try std.testing.expectEqual(attempts_before_read, in1.session.write_flush_attempts);
+    try std.testing.expectEqual(@as(usize, 1), cl.count());
+    const ev = cl.slice()[0];
+    try std.testing.expect(ev.filter == std.c.EVFILT.WRITE);
+    try std.testing.expect(ev.flags & std.c.EV.ONESHOT != 0);
+}
+
 test "S2sDaemon: teardown reports only stanzas the write cursor did not finish" {
     const alloc = std.testing.allocator;
     var daemon = try S2sDaemon.init(alloc, "us.example");
@@ -6486,6 +6582,26 @@ fn makeTestInbound(alloc: std.mem.Allocator, daemon: *S2sDaemon, slot: usize) !s
     var fds: [2]posix.fd_t = undefined;
     if (std.c.socketpair(std.c.AF.UNIX, std.c.SOCK.STREAM | std.c.SOCK.NONBLOCK, 0, &fds) != 0)
         return error.SocketPairFailed;
+    errdefer posix.close(fds[0]);
+    errdefer posix.close(fds[1]);
+    const session = try alloc.create(S2sSession);
+    session.* = S2sSession.init(fds[0], slot, daemon.local_domain, alloc) catch |err| {
+        alloc.destroy(session);
+        return err;
+    };
+    daemon.inbound[slot] = session;
+    const reader = try alloc.create(XmlReader);
+    errdefer alloc.destroy(reader);
+    reader.* = XmlReader.init(alloc);
+    reader.setRawItemCapture(true);
+    daemon.readers[slot] = reader;
+    return .{ .session = session, .peer_fd = fds[1] };
+}
+
+/// TCP loopback variant of makeTestInbound for rigs that need real
+/// SO_SNDBUF backpressure; AF_UNIX socketpairs do not enforce it strictly.
+fn makeTestInboundTcp(alloc: std.mem.Allocator, daemon: *S2sDaemon, slot: usize) !struct { session: *S2sSession, peer_fd: posix.fd_t } {
+    const fds = try makeS2sTestTcpPair();
     errdefer posix.close(fds[0]);
     errdefer posix.close(fds[1]);
     const session = try alloc.create(S2sSession);
