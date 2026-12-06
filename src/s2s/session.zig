@@ -24,8 +24,13 @@ const ssl = @import("ssl");
 const SslConn = ssl.SslConn;
 const SslContext = ssl.SslContext;
 const dialback_mod = @import("dialback.zig");
+const net = @import("net");
 
 const log = std.log.scoped(.s2s_session);
+
+/// s2s is a single-loop daemon; the counter block is threadlocal so unit
+/// tests on other threads cannot race the production loop's counters.
+threadlocal var inbound_outbox_counters: net.Counters = .{};
 
 /// Phase of the async inbound DANE chain (X2b): which record query the
 /// pending dane_key refers to.
@@ -41,8 +46,25 @@ pub const TlsState = enum {
 /// Read buffer size — 8KB per connection.
 const READ_BUF_SIZE = 8192;
 
-/// Write buffer size — 16KB per connection.
-const WRITE_BUF_SIZE = 16384;
+const OUTBOX_RING_SIZE = 16384;
+const OUTBOX_MAX_BYTES = 1 << 20;
+const OUTBOX_FLUSH_BUDGET = 64 << 10;
+
+/// Transport outcome of one bounded outbox flush.
+pub const FlushWriteResult = enum {
+    drained,
+    want_read,
+    want_write,
+    budget_left,
+};
+
+/// Event direction needed to make write progress.
+pub const WriteRetryState = enum {
+    none,
+    read,
+    write,
+    budget,
+};
 
 /// An inbound S2S federation session.
 pub const S2sSession = struct {
@@ -57,20 +79,23 @@ pub const S2sSession = struct {
     /// TLS handshake state for kqueue integration.
     tls_state: ?TlsState = null,
     /// TLS connection — null for plain TCP, set after STARTTLS.
-    tls_conn: ?SslConn = null,
+    /// lib/net owns the data-path wrapper so TLS writes share its exact-pin
+    /// rules; the embedded SslConn remains the handshake/DANE object.
+    tls_conn: ?net.Tls = null,
     /// Read buffer.
     read_buf: [READ_BUF_SIZE]u8 = undefined,
     read_start: usize = 0,
     read_end: usize = 0,
-    /// Write buffer.
-    write_buf: [WRITE_BUF_SIZE]u8 = undefined,
-    write_start: usize = 0,
-    write_end: usize = 0,
-    /// Length of the pinned TLS write starting at write_start. While > 0,
-    /// flushWrite retries exactly that slice: OpenSSL retains the caller
-    /// buffer across WANT_READ/WANT_WRITE (AGENTS.md identical pointer and
-    /// length rule), so bytes queued after the stall wait behind it (S23).
-    pinned_tls_len: usize = 0,
+    /// Write byte storage. The ring is one heap slice allocated at init;
+    /// lib/net Outbox pins TLS retries only in that stable memory and uses
+    /// its bounded spill behind the ring.
+    alloc: std.mem.Allocator,
+    outbox_ring: []u8,
+    outbox: net.Outbox,
+    /// Readiness direction required by the latest incomplete outbox flush.
+    write_retry: WriteRetryState = .none,
+    /// Number of bounded outbox flush attempts with bytes outstanding.
+    write_flush_attempts: u64 = 0,
     /// <proceed/> queued but not fully flushed: the TLS upgrade waits for
     /// the drain (T250: a partially sent proceed must never reach the
     /// peer through the TLS record layer).
@@ -255,11 +280,15 @@ pub const S2sSession = struct {
         return std.ascii.eqlIgnoreCase(from, self.getRemoteDomain());
     }
 
-    pub fn init(fd: posix.fd_t, id: usize, local_domain: []const u8) S2sSession {
+    pub fn init(fd: posix.fd_t, id: usize, local_domain: []const u8, alloc: std.mem.Allocator) !S2sSession {
+        const ring = try alloc.alloc(u8, OUTBOX_RING_SIZE);
         var session = S2sSession{
             .fd = fd,
             .id = id,
             .stream = S2sStream.init(.receiving, local_domain),
+            .alloc = alloc,
+            .outbox_ring = ring,
+            .outbox = net.Outbox.init(ring, alloc, OUTBOX_MAX_BYTES, &inbound_outbox_counters),
         };
         // Generate a simple stream ID
         const id_str = std.fmt.bufPrint(&session.stream_id_buf, "s2s-{d}-{d}", .{ id, std.time.milliTimestamp() }) catch "s2s-0";
@@ -268,15 +297,14 @@ pub const S2sSession = struct {
     }
 
     pub fn deinit(self: *S2sSession) void {
-        if (!self.closed) {
-            if (self.tls_conn) |*tls| {
-                tls.shutdown();
-                tls.deinit();
-                self.tls_conn = null;
-            }
-            posix.close(self.fd);
-            self.closed = true;
-        }
+        self.close();
+    }
+
+    fn releaseOutbox(self: *S2sSession) void {
+        if (self.outbox_ring.len == 0) return;
+        self.outbox.deinit();
+        self.alloc.free(self.outbox_ring);
+        self.outbox_ring = &.{};
     }
 
     /// Get the stream ID string.
@@ -394,7 +422,7 @@ pub const S2sSession = struct {
         const buf = self.read_buf[self.read_end..];
 
         if (self.tls_conn) |*tls| {
-            const result = tls.read(buf) catch |err| {
+            const result = tls.conn.read(buf) catch |err| {
                 return switch (err) {
                     ssl.SslError.ConnectionClosed => @as(usize, 0),
                     else => error.ConnectionReset,
@@ -431,84 +459,72 @@ pub const S2sSession = struct {
         self.read_start += n;
     }
 
-    /// Queue data to the write buffer.
+    /// Queue data to the lib/net outbox. The outbox copies immediately, so
+    /// caller-owned frames may be reused as soon as this returns.
     pub fn queueWrite(self: *S2sSession, data: []const u8) !void {
         if (self.closed) return error.ConnectionClosed;
-        const available = self.write_buf.len - self.write_end;
-        if (data.len > available) return error.BufferFull;
-        @memcpy(self.write_buf[self.write_end .. self.write_end + data.len], data);
-        self.write_end += data.len;
+        const parts = [_][]const u8{data};
+        switch (self.outbox.append(&parts)) {
+            .queued, .spilled => {},
+            .failed_closed => return error.OutboxFull,
+        }
     }
 
-    /// Flush the write buffer to the socket.
-    /// Returns true if all data was flushed.
-    ///
-    /// When a TLS write stalls, this retries only the pinned prefix; bytes
-    /// queued after the stall are flushed by later calls once the pin
-    /// releases. The TLS record layer never sees a slice that differs from
-    /// the stalled one in pointer or length (S23).
-    pub fn flushWrite(self: *S2sSession) !bool {
+    /// Flush the outbox through the lib/net transport union. Outbox owns
+    /// TLS retry pinning: ring bytes never move, and bytes queued behind a
+    /// stalled retry are never joined into that retry (kTLS D3/S23).
+    /// Returns the readiness needed by an incomplete flush. A retry already
+    /// blocked on input reports want_read without touching the transport;
+    /// only readable dispatch resumes it through resumeReadBlockedWrite.
+    pub fn flushWrite(self: *S2sSession) !FlushWriteResult {
         if (self.closed) return error.ConnectionClosed;
-        if (self.write_start >= self.write_end) return true; // Nothing to write
-
-        const flush_end = if (self.pinned_tls_len > 0)
-            self.write_start + self.pinned_tls_len
-        else
-            self.write_end;
-        const data = self.write_buf[self.write_start..flush_end];
-
-        if (self.tls_conn) |*tls| {
-            const result = tls.write(data) catch |err| {
-                return switch (err) {
-                    ssl.SslError.WriteFailed => error.ConnectionReset,
-                    else => error.ConnectionReset,
-                };
-            };
-            switch (result) {
-                .ok => |n| {
-                    self.write_start += n;
-                    self.pinned_tls_len -|= n;
-                    if (self.write_start >= self.write_end) {
-                        self.write_start = 0;
-                        self.write_end = 0;
-                        self.pinned_tls_len = 0;
-                        return true;
-                    }
-                    return false;
-                },
-                .want_read, .want_write => {
-                    // OpenSSL retains the caller buffer across the retry;
-                    // pin the exact slice and let nothing grow it.
-                    self.pinned_tls_len = data.len;
-                    return false;
-                },
-            }
+        if (!self.hasPendingWrite()) {
+            self.write_retry = .none;
+            return .drained;
         }
+        if (self.write_retry == .read) return .want_read;
+        return self.flushWriteNow();
+    }
 
-        const n = posix.write(self.fd, data) catch |err| {
-            return switch (err) {
-                error.WouldBlock => false,
-                else => error.ConnectionReset,
-            };
+    /// Retry a read-blocked write after readable dispatch. This is the only
+    /// path that lifts the inbound flush driver's read gate.
+    pub fn resumeReadBlockedWrite(self: *S2sSession) !FlushWriteResult {
+        if (self.closed) return error.ConnectionClosed;
+        if (self.write_retry != .read) return self.flushWrite();
+        self.write_retry = .none;
+        return self.flushWriteNow();
+    }
+
+    fn flushWriteNow(self: *S2sSession) !FlushWriteResult {
+        var transport: net.Transport = .{ .plain = self.fd };
+        if (self.tls_conn) |*tls| transport = .{ .tls = tls };
+        self.write_flush_attempts += 1;
+        const result = self.outbox.flush(&transport, OUTBOX_FLUSH_BUDGET);
+        const outcome: FlushWriteResult = switch (result) {
+            .drained => .drained,
+            .want_read => .want_read,
+            .want_write => .want_write,
+            .budget_left => .budget_left,
+            .err => return error.ConnectionReset,
         };
-        self.write_start += n;
-        if (self.write_start >= self.write_end) {
-            self.write_start = 0;
-            self.write_end = 0;
-            return true;
-        }
-        return false;
+        self.write_retry = switch (outcome) {
+            .drained => .none,
+            .want_read => .read,
+            .want_write => .write,
+            .budget_left => .budget,
+        };
+        return outcome;
     }
 
     /// Whether there is pending write data.
     pub fn hasPendingWrite(self: *const S2sSession) bool {
-        return self.write_start < self.write_end;
+        return self.outbox.bytes() != 0;
     }
 
     /// Upgrade this session to TLS using the server-side context.
     /// Initiates a non-blocking handshake.
     pub fn upgradeToTls(self: *S2sSession, ctx: SslContext) !void {
-        self.tls_conn = SslConn.init(ctx, self.fd) catch return error.TlsInitFailed;
+        self.tls_conn = .{ .conn = SslConn.init(ctx, self.fd) catch return error.TlsInitFailed };
         self.tls_state = .handshake_want_read;
     }
 
@@ -516,7 +532,7 @@ pub const S2sSession = struct {
     /// Returns true when the handshake is complete.
     pub fn continueHandshake(self: *S2sSession) !bool {
         if (self.tls_conn) |*tls| {
-            const result = tls.doHandshake() catch return error.HandshakeFailed;
+            const result = tls.conn.doHandshake() catch return error.HandshakeFailed;
             switch (result) {
                 .complete => {
                     self.tls_state = .established;
@@ -535,17 +551,19 @@ pub const S2sSession = struct {
         return error.NoTlsConnection;
     }
 
-    /// Close the session.
+    /// Close the session and release its write storage. The outbox teardown
+    /// is idempotent so deinit can run after an earlier close.
     pub fn close(self: *S2sSession) void {
         if (!self.closed) {
             if (self.tls_conn) |*tls| {
-                tls.shutdown();
-                tls.deinit();
+                tls.conn.shutdown();
+                tls.conn.deinit();
                 self.tls_conn = null;
             }
             posix.close(self.fd);
             self.closed = true;
         }
+        self.releaseOutbox();
     }
 
     /// Build the stream open response XML for an inbound connection.
@@ -731,7 +749,8 @@ pub fn xmlEscapeWrite(writer: anytype, text: []const u8) !void {
 // ============================================================================
 
 test "S2sSession: init and basic state" {
-    var session = S2sSession.init(-1, 42, "a.example");
+    var session = try S2sSession.init(-1, 42, "a.example", std.testing.allocator);
+    defer session.deinit();
     try std.testing.expectEqual(@as(usize, 42), session.id);
     try std.testing.expect(!session.isEstablished());
     try std.testing.expect(!session.isTlsHandshaking());
@@ -740,14 +759,16 @@ test "S2sSession: init and basic state" {
 }
 
 test "S2sSession: set and get remote domain" {
-    var session = S2sSession.init(-1, 1, "a.example");
+    var session = try S2sSession.init(-1, 1, "a.example", std.testing.allocator);
+    defer session.deinit();
     session.closed = true;
     session.setRemoteDomain("b.example");
     try std.testing.expectEqualStrings("b.example", session.getRemoteDomain());
 }
 
 test "S2sSession: buildStreamOpenResponse" {
-    var session = S2sSession.init(-1, 1, "a.example");
+    var session = try S2sSession.init(-1, 1, "a.example", std.testing.allocator);
+    defer session.deinit();
     session.closed = true;
     session.setRemoteDomain("b.example");
     var buf: [1024]u8 = undefined;
@@ -759,7 +780,8 @@ test "S2sSession: buildStreamOpenResponse" {
 }
 
 test "S2sSession: buildFeatures — TLS required" {
-    var session = S2sSession.init(-1, 1, "a.example");
+    var session = try S2sSession.init(-1, 1, "a.example", std.testing.allocator);
+    defer session.deinit();
     session.closed = true;
     // Set stream to features_tls state
     _ = session.stream.handleStreamOpen("b.example", "a.example", "1.0");
@@ -770,7 +792,8 @@ test "S2sSession: buildFeatures — TLS required" {
 }
 
 test "S2sSession: buildFeatures — auth with DANE" {
-    var session = S2sSession.init(-1, 1, "a.example");
+    var session = try S2sSession.init(-1, 1, "a.example", std.testing.allocator);
+    defer session.deinit();
     session.closed = true;
     _ = session.stream.handleStreamOpen("b.example", "a.example", "1.0");
     _ = session.stream.handleStarttls();
@@ -784,7 +807,8 @@ test "S2sSession: buildFeatures — auth with DANE" {
 }
 
 test "S2sSession: buildFeatures — auth without DANE" {
-    var session = S2sSession.init(-1, 1, "a.example");
+    var session = try S2sSession.init(-1, 1, "a.example", std.testing.allocator);
+    defer session.deinit();
     session.closed = true;
     _ = session.stream.handleStreamOpen("b.example", "a.example", "1.0");
     _ = session.stream.handleStarttls();
@@ -804,7 +828,8 @@ test "S2sSession: buildFeatures — auth without DANE" {
 }
 
 test "S2sSession: buildSaslSuccess" {
-    var session = S2sSession.init(-1, 1, "a.example");
+    var session = try S2sSession.init(-1, 1, "a.example", std.testing.allocator);
+    defer session.deinit();
     session.closed = true;
     var buf: [256]u8 = undefined;
     const out = try session.buildSaslSuccess(&buf);
@@ -812,7 +837,8 @@ test "S2sSession: buildSaslSuccess" {
 }
 
 test "S2sSession: buildSaslFailure" {
-    var session = S2sSession.init(-1, 1, "a.example");
+    var session = try S2sSession.init(-1, 1, "a.example", std.testing.allocator);
+    defer session.deinit();
     session.closed = true;
     var buf: [256]u8 = undefined;
     const out = try session.buildSaslFailure(&buf, "not-authorized");
@@ -820,7 +846,8 @@ test "S2sSession: buildSaslFailure" {
 }
 
 test "S2sSession: buildTlsProceed" {
-    var session = S2sSession.init(-1, 1, "a.example");
+    var session = try S2sSession.init(-1, 1, "a.example", std.testing.allocator);
+    defer session.deinit();
     session.closed = true;
     var buf: [256]u8 = undefined;
     const out = try session.buildTlsProceed(&buf);
@@ -828,7 +855,8 @@ test "S2sSession: buildTlsProceed" {
 }
 
 test "S2sSession: stream-open response escapes peer-controlled and local attrs" {
-    var session = S2sSession.init(-1, 1, "a.example");
+    var session = try S2sSession.init(-1, 1, "a.example", std.testing.allocator);
+    defer session.deinit();
     session.closed = true; // no real fd: nothing to close on teardown
     session.setRemoteDomain("bad' to='injected.attacker.example' x='");
     var buf: [512]u8 = undefined;
@@ -838,7 +866,8 @@ test "S2sSession: stream-open response escapes peer-controlled and local attrs" 
 }
 
 test "S2sSession: buildStreamError" {
-    var session = S2sSession.init(-1, 1, "a.example");
+    var session = try S2sSession.init(-1, 1, "a.example", std.testing.allocator);
+    defer session.deinit();
     session.closed = true;
     var buf: [512]u8 = undefined;
     const out = try session.buildStreamError(&buf, "host-unknown");
@@ -853,15 +882,74 @@ test "S2sSession: write buffer operations" {
     if (rc != 0) return error.SocketPairFailed;
     defer posix.close(fds[1]);
 
-    var session = S2sSession.init(fds[0], 1, "a.example");
-    defer session.close();
+    var session = try S2sSession.init(fds[0], 1, "a.example", std.testing.allocator);
+    defer session.deinit();
 
     try session.queueWrite("hello");
     try std.testing.expect(session.hasPendingWrite());
 
     const flushed = try session.flushWrite();
-    try std.testing.expect(flushed);
+    try std.testing.expectEqual(FlushWriteResult.drained, flushed);
     try std.testing.expect(!session.hasPendingWrite());
+}
+
+test "S2sSession: flushed ring space accepts bytes behind a partial write" {
+    const fds = try makeTestTcpPair();
+    defer posix.close(fds[1]);
+
+    const sndbuf: c_int = 2048;
+    try posix.setsockopt(fds[0], posix.SOL.SOCKET, posix.SO.SNDBUF, std.mem.asBytes(&sndbuf));
+    var actual_sndbuf: c_int = 0;
+    var optlen: posix.socklen_t = @sizeOf(c_int);
+    if (std.c.getsockopt(fds[0], posix.SOL.SOCKET, posix.SO.SNDBUF, std.mem.asBytes(&actual_sndbuf), &optlen) != 0)
+        return error.SkipZigTest;
+
+    var filler: [16384]u8 = undefined;
+    for (&filler, 0..) |*b, i| b.* = @truncate(i);
+    if (actual_sndbuf >= filler.len) return error.SkipZigTest;
+
+    var session = try S2sSession.init(fds[0], 1, "a.example", std.testing.allocator);
+    defer session.deinit();
+
+    var pfd = [1]posix.pollfd{.{ .fd = fds[0], .events = std.c.POLL.OUT, .revents = 0 }};
+    try std.testing.expect(try posix.poll(&pfd, 1000) > 0);
+
+    try session.queueWrite(&filler);
+    try std.testing.expect((try session.flushWrite()) != .drained);
+
+    var rin = [1]posix.pollfd{.{ .fd = fds[1], .events = std.c.POLL.IN, .revents = 0 }};
+    try std.testing.expect(try posix.poll(&rin, 1000) > 0);
+    var first: [1]u8 = undefined;
+    const first_n = posix.read(fds[1], &first) catch return error.PeerReadFailed;
+    try std.testing.expectEqual(@as(usize, 1), first_n);
+    try std.testing.expectEqual(filler[0], first[0]);
+
+    // The retired linear buffer kept write_end at its cap even after the
+    // flush advanced write_start. Freed ring space must accept this byte.
+    try session.queueWrite("x");
+
+    var received: [filler.len - 1 + 1]u8 = undefined;
+    var got: usize = 0;
+    var chunk: [4096]u8 = undefined;
+    const deadline = std.time.milliTimestamp() + 5000;
+    while (got < received.len and std.time.milliTimestamp() < deadline) {
+        if (session.hasPendingWrite()) {
+            _ = session.flushWrite() catch return error.FlushFailed;
+        }
+        const n = posix.read(fds[1], &chunk) catch |err| switch (err) {
+            error.WouldBlock => 0,
+            else => return error.PeerReadFailed,
+        };
+        if (n == 0) {
+            std.Thread.sleep(1 * std.time.ns_per_ms);
+            continue;
+        }
+        @memcpy(received[got .. got + n], chunk[0..n]);
+        got += n;
+    }
+    try std.testing.expectEqual(received.len, got);
+    try std.testing.expect(std.mem.eql(u8, filler[1..], received[0 .. filler.len - 1]));
+    try std.testing.expectEqual(@as(u8, 'x'), received[received.len - 1]);
 }
 
 test "S2sSession: recv into read buffer" {
@@ -870,8 +958,8 @@ test "S2sSession: recv into read buffer" {
     if (rc != 0) return error.SocketPairFailed;
     defer posix.close(fds[1]);
 
-    var session = S2sSession.init(fds[0], 1, "a.example");
-    defer session.close();
+    var session = try S2sSession.init(fds[0], 1, "a.example", std.testing.allocator);
+    defer session.deinit();
 
     // Write to the other end
     _ = try posix.write(fds[1], "test data");
@@ -984,20 +1072,20 @@ test "S2sSession: stalled TLS write pins its slice; bytes queued behind it still
     defer client_ctx.deinit();
     client_ctx.disableKtls();
 
-    var session = S2sSession.init(fds[0], 1, "a.example");
-    defer session.close(); // also closes fds[0]
-    session.tls_conn = try SslConn.init(server_ctx, fds[0]);
+    var session = try S2sSession.init(fds[0], 1, "a.example", std.testing.allocator);
+    defer session.deinit(); // also closes fds[0]
+    session.tls_conn = .{ .conn = try SslConn.init(server_ctx, fds[0]) };
     session.tls_state = .established;
     var client = try SslConn.initClient(client_ctx, fds[1], null);
     defer {
         client.deinit();
         posix.close(fds[1]);
     }
-    try driveTestTlsHandshake(&session.tls_conn.?, &client);
+    try driveTestTlsHandshake(&session.tls_conn.?.conn, &client);
 
     // Q11: the accessors behind the post-handshake kTLS log line.
     {
-        const tls = &(session.tls_conn orelse unreachable);
+        const tls = &(session.tls_conn orelse unreachable).conn;
         try std.testing.expect(tls.versionName().len > 0);
         try std.testing.expect(tls.cipherName().len > 0);
         _ = tls.ktlsSend();
@@ -1010,8 +1098,8 @@ test "S2sSession: stalled TLS write pins its slice; bytes queued behind it still
 
     // First flush exceeds the send buffer: it must stall and pin the slice.
     try session.queueWrite(&head);
-    try std.testing.expect(!(try session.flushWrite()));
-    try std.testing.expectEqual(@as(usize, head_len), session.pinned_tls_len);
+    try std.testing.expect((try session.flushWrite()) != .drained);
+    try std.testing.expect(session.write_retry != .none);
 
     // Queue while pinned: the tail must wait behind the pinned slice, not
     // grow the retry.
@@ -1037,12 +1125,13 @@ test "S2sSession: stalled TLS write pins its slice; bytes queued behind it still
     try std.testing.expectEqual(received.len, got);
     try std.testing.expect(std.mem.eql(u8, &head, received[0..head_len]));
     try std.testing.expectEqualStrings(tail, received[head_len..][0..tail.len]);
-    try std.testing.expectEqual(@as(usize, 0), session.pinned_tls_len);
+    try std.testing.expectEqual(WriteRetryState.none, session.write_retry);
     try std.testing.expect(!session.hasPendingWrite());
 }
 
 test "S2sSession: authenticated-domain set" {
-    var session = S2sSession.init(-1, 1, "us.example");
+    var session = try S2sSession.init(-1, 1, "us.example", std.testing.allocator);
+    defer session.deinit();
     session.closed = true; // no real fd
 
     try std.testing.expectEqual(@as(usize, 0), session.auth_domain_count);
@@ -1058,7 +1147,8 @@ test "S2sSession: authenticated-domain set" {
 }
 
 test "S2sSession: the 9th authenticated domain is refused loudly, not dropped silently" {
-    var session = S2sSession.init(-1, 1, "us.example");
+    var session = try S2sSession.init(-1, 1, "us.example", std.testing.allocator);
+    defer session.deinit();
     session.closed = true; // no real fd
 
     var name: [32]u8 = undefined;
@@ -1080,7 +1170,8 @@ test "S2sSession: the 9th authenticated domain is refused loudly, not dropped si
 }
 
 test "S2sSession: DANE candidate promotes only on demand" {
-    var session = S2sSession.init(-1, 1, "us.example");
+    var session = try S2sSession.init(-1, 1, "us.example", std.testing.allocator);
+    defer session.deinit();
     session.closed = true;
 
     session.setDaneCandidate("them.example");
@@ -1090,7 +1181,8 @@ test "S2sSession: DANE candidate promotes only on demand" {
 }
 
 test "S2sSession: a full domain set rejects the DANE promotion" {
-    var session = S2sSession.init(-1, 1, "us.example");
+    var session = try S2sSession.init(-1, 1, "us.example", std.testing.allocator);
+    defer session.deinit();
     session.closed = true;
 
     // The set holds 8 domains: the candidate is the 9th.
@@ -1106,7 +1198,8 @@ test "S2sSession: a full domain set rejects the DANE promotion" {
 }
 
 test "S2sSession: restart from= pins origin until auth, then uses the set" {
-    var session = S2sSession.init(-1, 1, "us.example");
+    var session = try S2sSession.init(-1, 1, "us.example", std.testing.allocator);
+    defer session.deinit();
     session.closed = true;
 
     session.setRemoteDomain("them.example");
@@ -1122,7 +1215,8 @@ test "S2sSession: restart from= pins origin until auth, then uses the set" {
 }
 
 test "S2sSession: isTlsHandshaking" {
-    var session = S2sSession.init(-1, 1, "a.example");
+    var session = try S2sSession.init(-1, 1, "a.example", std.testing.allocator);
+    defer session.deinit();
     session.closed = true;
     try std.testing.expect(!session.isTlsHandshaking());
 
@@ -1134,7 +1228,8 @@ test "S2sSession: isTlsHandshaking" {
 }
 
 test "S2sSession: prefixed attributes are not stanza addressing" {
-    var session = S2sSession.init(-1, 1, "a.example");
+    var session = try S2sSession.init(-1, 1, "a.example", std.testing.allocator);
+    defer session.deinit();
     session.closed = true;
     session.startStanza(.{
         .name = "message",

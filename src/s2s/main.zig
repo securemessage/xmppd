@@ -390,7 +390,11 @@ pub const S2sDaemon = struct {
             posix.close(client_fd);
             return null;
         };
-        session.* = S2sSession.init(client_fd, slot, self.local_domain);
+        session.* = S2sSession.init(client_fd, slot, self.local_domain, self.allocator) catch {
+            posix.close(client_fd);
+            self.allocator.destroy(session);
+            return null;
+        };
         self.inbound[slot] = session;
 
         // Create XML reader for this session
@@ -1148,7 +1152,10 @@ pub const S2sDaemon = struct {
             executeAction(self, session, features_action, batch);
         } else if (session.stream.isEstablished()) {
             // Post-auth stream: send empty features
-            session.queueWrite("<stream:features/>") catch {};
+            session.queueWrite("<stream:features/>") catch {
+                failInboundQueueWrite(self, session, batch, "empty stream features");
+                return;
+            };
             log.info("inbound S2S stream established: remote={s}", .{session.getRemoteDomain()});
         }
     }
@@ -1660,9 +1667,15 @@ fn handleInboundReadable(daemon: *S2sDaemon, batch: *ChangeList, slot: usize) vo
         return;
     }
 
-    // Request one-shot write notification when there's data to flush
+    // Input has been consumed; this is where a pinned TLS retry waiting
+    // for that input is explicitly resumed. Otherwise arm the writable
+    // edge for bytes whose retry needs output progress.
+    if (session.write_retry == .read) {
+        resumeReadBlockedInboundWrite(daemon, batch, slot, session);
+        return;
+    }
     if (session.hasPendingWrite()) {
-        batch.addWriteOnce(session.fd, INBOUND_UDATA_BASE + slot) catch {};
+        _ = armInboundWriteRetry(daemon, batch, slot, session, "readable write arm");
     }
 }
 
@@ -1678,8 +1691,9 @@ fn continueTlsHandshake(daemon: *S2sDaemon, batch: *ChangeList, slot: usize, ses
         // Q11: offload fallback is silent, so engagement, version and cipher
         // are logged once per handshake (tokens: ktls, ktls-tx, ktls-rx, sw).
         if (session.tls_conn) |*tls| {
-            const mode: []const u8 = if (tls.ktlsSend() and tls.ktlsRecv()) "ktls" else if (tls.ktlsSend()) "ktls-tx" else if (tls.ktlsRecv()) "ktls-rx" else "sw";
-            log.info("inbound S2S id={d} TLS handshake complete version={s} cipher={s} mode={s}", .{ slot, tls.versionName(), tls.cipherName(), mode });
+            const sc = &tls.conn;
+            const mode: []const u8 = if (sc.ktlsSend() and sc.ktlsRecv()) "ktls" else if (sc.ktlsSend()) "ktls-tx" else if (sc.ktlsRecv()) "ktls-rx" else "sw";
+            log.info("inbound S2S id={d} TLS handshake complete version={s} cipher={s} mode={s}", .{ slot, sc.versionName(), sc.cipherName(), mode });
         } else {
             log.info("inbound S2S id={d} TLS handshake complete mode=none", .{slot});
         }
@@ -1719,6 +1733,7 @@ fn continueTlsHandshake(daemon: *S2sDaemon, batch: *ChangeList, slot: usize, ses
 
 /// Process a single XML event for an inbound S2S session.
 fn processInboundEvent(daemon: *S2sDaemon, session: *S2sSession, reader: *XmlReader, event: XmlEvent, batch: *ChangeList) void {
+    const session_id = session.id;
     switch (event) {
         .stream_open => |elem| {
             // Extract 'from' and 'to' attributes
@@ -1768,16 +1783,17 @@ fn processInboundEvent(daemon: *S2sDaemon, session: *S2sSession, reader: *XmlRea
             }
             const action = session.stream.handleStreamOpen(from, to, version);
             executeAction(daemon, session, action, batch);
+            const live_session = daemon.getInbound(session_id) orelse return;
 
             // After post-TLS stream open, start the async DANE chain on the
             // peer cert (X2b). While it runs the features defer: the SASL
             // EXTERNAL advertisement depends on the result.
             var dane_pending = false;
-            if (session.stream.state == .features_auth and session.tls_conn != null and from.len > 0) {
-                dane_pending = performInboundDane(daemon, batch, session, from);
+            if (live_session.stream.state == .features_auth and live_session.tls_conn != null and from.len > 0) {
+                dane_pending = performInboundDane(daemon, batch, live_session, from);
             }
 
-            if (!dane_pending) daemon.sendInboundFeaturesTail(batch, session);
+            if (!dane_pending) daemon.sendInboundFeaturesTail(batch, live_session);
         },
         .element_start => |elem| {
             // Child structure is still parsed and validated; raw capture owns
@@ -1817,9 +1833,10 @@ fn processInboundEvent(daemon: *S2sDaemon, session: *S2sSession, reader: *XmlRea
                 if (std.mem.eql(u8, mechanism, "EXTERNAL")) {
                     const action = session.stream.handleSaslExternal();
                     executeAction(daemon, session, action, batch);
+                    const live_session = daemon.getInbound(session_id) orelse return;
                     // After successful SASL, the remote will restart the stream.
                     // State is awaiting_stream_open_tls (reused for post-SASL restart).
-                    if (session.stream.state == .awaiting_stream_open_tls) {
+                    if (live_session.stream.state == .awaiting_stream_open_tls) {
                         reader.reset();
                     }
                 } else {
@@ -1864,7 +1881,10 @@ fn processInboundEvent(daemon: *S2sDaemon, session: *S2sSession, reader: *XmlRea
         .stream_close => {
             _ = session.stream.handleClose();
             // Send closing </stream:stream>
-            session.queueWrite("</stream:stream>") catch {};
+            session.queueWrite("</stream:stream>") catch {
+                failInboundQueueWrite(daemon, session, batch, "stream close");
+                return;
+            };
         },
         .xml_declaration => {},
         .element_end => |name| {
@@ -1928,7 +1948,11 @@ fn processInboundEvent(daemon: *S2sDaemon, session: *S2sSession, reader: *XmlRea
                     verify_id,
                     valid,
                 ) catch return;
-                session.queueWrite(resp) catch {};
+                session.queueWrite(resp) catch {
+                    session.db_verify_pending = false;
+                    failInboundQueueWrite(daemon, session, batch, "db:verify response");
+                    return;
+                };
                 session.db_verify_pending = false;
                 if (valid) {
                     log.info("dialback verify: valid key from {s} for stream {s}", .{ from, verify_id });
@@ -2521,9 +2545,12 @@ fn answerDbResultInvalid(daemon: *S2sDaemon, batch: *ChangeList, session: *S2sSe
         failDbResultAnswer(daemon, batch, session, session.id, origin);
         return;
     };
-    if (session.hasPendingWrite()) {
-        batch.addWriteOnce(session.fd, INBOUND_UDATA_BASE + session.id) catch {};
-    }
+    _ = session.flushWrite() catch {
+        failDbResultAnswer(daemon, batch, session, session.id, origin);
+        return;
+    };
+    if (session.hasPendingWrite() and
+        !armInboundWriteRetry(daemon, batch, session.id, session, "db:result write arm")) return;
 }
 
 /// A db:result submission must always be answered: when the answer cannot
@@ -2602,9 +2629,12 @@ fn handleDbVerifyResponse(daemon: *S2sDaemon, batch: *ChangeList, conn: *Outboun
         failDbResultAnswer(daemon, batch, session, inbound_slot, origin);
         return;
     };
-    if (session.hasPendingWrite()) {
-        batch.addWriteOnce(session.fd, INBOUND_UDATA_BASE + inbound_slot) catch {};
-    }
+    _ = session.flushWrite() catch {
+        failDbResultAnswer(daemon, batch, session, inbound_slot, origin);
+        return;
+    };
+    if (session.hasPendingWrite() and
+        !armInboundWriteRetry(daemon, batch, inbound_slot, session, "db:result verdict write arm")) return;
 
     if (accepted) {
         session.inbound_dialback.setValid();
@@ -2630,6 +2660,14 @@ fn beginInboundSaslSuccess(session: *S2sSession, buf: []u8) ![]const u8 {
     return success;
 }
 
+/// A protocol write that cannot be admitted to the bounded outbox is
+/// fail-closed: without those bytes the peer would otherwise wait forever
+/// on a stream state we no longer share.
+fn failInboundQueueWrite(daemon: *S2sDaemon, session: *S2sSession, batch: ?*ChangeList, op: []const u8) void {
+    log.warn("inbound S2S id={d}: {s} cannot enter the outbox; closing", .{ session.id, op });
+    if (batch) |b| daemon.closeInbound(b, session.id);
+}
+
 /// Execute an S2sStreamAction by building and queuing the appropriate XML response.
 fn executeAction(daemon: *S2sDaemon, session: *S2sSession, action: S2sStreamAction, batch: ?*ChangeList) void {
     var buf: [2048]u8 = undefined;
@@ -2640,7 +2678,10 @@ fn executeAction(daemon: *S2sDaemon, session: *S2sSession, action: S2sStreamActi
                 log.err("failed to build stream open response", .{});
                 return;
             };
-            session.queueWrite(response) catch {};
+            session.queueWrite(response) catch {
+                failInboundQueueWrite(daemon, session, batch, "stream-open response");
+                return;
+            };
             session.stream_header_sent = true;
         },
         .send_features => {
@@ -2648,11 +2689,17 @@ fn executeAction(daemon: *S2sDaemon, session: *S2sSession, action: S2sStreamActi
                 log.err("failed to build features", .{});
                 return;
             };
-            session.queueWrite(features) catch {};
+            session.queueWrite(features) catch {
+                failInboundQueueWrite(daemon, session, batch, "stream features");
+                return;
+            };
         },
         .send_tls_proceed => {
             const proceed = session.buildTlsProceed(&buf) catch return;
-            session.queueWrite(proceed) catch {};
+            session.queueWrite(proceed) catch {
+                failInboundQueueWrite(daemon, session, batch, "STARTTLS proceed");
+                return;
+            };
 
             // Only upgrade once the plaintext buffer is fully flushed: a
             // partially sent <proceed/> would otherwise leak into the TLS
@@ -2663,7 +2710,7 @@ fn executeAction(daemon: *S2sDaemon, session: *S2sSession, action: S2sStreamActi
                 if (batch) |b| daemon.closeInbound(b, session.id);
                 return;
             };
-            if (flushed) {
+            if (flushed == .drained) {
                 if (daemon.tls_ctx) |ctx| {
                     session.upgradeToTls(ctx) catch {
                         log.err("inbound S2S id={d} TLS upgrade failed", .{session.id});
@@ -2687,35 +2734,52 @@ fn executeAction(daemon: *S2sDaemon, session: *S2sSession, action: S2sStreamActi
                 if (err == error.AuthenticatedDomainSetFull) {
                     log.warn("inbound S2S id={d}: authenticated-domain set full; SASL EXTERNAL rejected", .{session.id});
                     const failure = session.buildSaslFailure(&buf, "policy") catch return;
-                    session.queueWrite(failure) catch {};
+                    session.queueWrite(failure) catch {
+                        failInboundQueueWrite(daemon, session, batch, "SASL policy failure");
+                        return;
+                    };
                 } else {
                     log.err("inbound S2S id={d}: cannot build the SASL success", .{session.id});
                     const failure = session.buildSaslFailure(&buf, "internal-server-error") catch return;
-                    session.queueWrite(failure) catch {};
+                    session.queueWrite(failure) catch {
+                        failInboundQueueWrite(daemon, session, batch, "SASL internal-error failure");
+                        return;
+                    };
                 }
                 return;
             };
             session.queueWrite(success) catch {
-                log.warn("inbound S2S id={d}: SASL success does not fit the write buffer; closing", .{session.id});
+                failInboundQueueWrite(daemon, session, batch, "SASL success");
+                return;
+            };
+            _ = session.flushWrite() catch {
                 if (batch) |b| daemon.closeInbound(b, session.id);
                 return;
             };
-            _ = session.flushWrite() catch {};
             log.info("inbound S2S authenticated: remote={s}", .{session.getRemoteDomain()});
         },
         .send_sasl_failure => |reason| {
             const failure = session.buildSaslFailure(&buf, reason) catch return;
-            session.queueWrite(failure) catch {};
+            session.queueWrite(failure) catch {
+                failInboundQueueWrite(daemon, session, batch, "SASL failure");
+                return;
+            };
         },
         .send_error => |err| {
             const error_xml = session.buildStreamError(&buf, err.toString()) catch return;
-            session.queueWrite(error_xml) catch {};
+            session.queueWrite(error_xml) catch {
+                failInboundQueueWrite(daemon, session, batch, "stream error");
+                return;
+            };
         },
         .stream_established => {
             log.info("inbound S2S stream established: remote={s}", .{session.getRemoteDomain()});
         },
         .close => {
-            session.queueWrite("</stream:stream>") catch {};
+            session.queueWrite("</stream:stream>") catch {
+                failInboundQueueWrite(daemon, session, batch, "stream close");
+                return;
+            };
         },
         .none => {},
         .start_tls => {},
@@ -2750,6 +2814,58 @@ fn closeInboundWithStreamError(daemon: *S2sDaemon, batch: *ChangeList, slot: usi
     daemon.closeInbound(batch, slot);
 }
 
+/// Arm the direction that can advance the inbound byte cursor. A TLS
+/// retry blocked on read progress is the exception: read dispatch resumes
+/// it explicitly, so writable interest would only spin.
+fn armInboundWriteRetry(daemon: *S2sDaemon, batch: *ChangeList, slot: usize, session: *S2sSession, op: []const u8) bool {
+    if (session.write_retry == .read) return true;
+    batch.addWriteOnce(session.fd, INBOUND_UDATA_BASE + slot) catch {
+        log.warn("inbound S2S id={d}: {s} failed; closing session", .{ slot, op });
+        daemon.closeInbound(batch, slot);
+        return false;
+    };
+    return true;
+}
+
+/// Finish one inbound flush pass: run the deferred STARTTLS upgrade only
+/// after plaintext drained, and re-arm the direction an incomplete outbox
+/// needs. T250 keeps a partially sent <proceed/> out of the TLS record layer.
+fn finishInboundWriteFlush(daemon: *S2sDaemon, batch: *ChangeList, slot: usize, session: *S2sSession) void {
+    if (session.tls_upgrade_pending and !session.hasPendingWrite()) {
+        session.tls_upgrade_pending = false;
+        if (session.pending_tls_ctx) |ctx| {
+            session.pending_tls_ctx = null;
+            session.upgradeToTls(ctx) catch {
+                log.err("inbound S2S id={d} deferred TLS upgrade failed", .{session.id});
+                daemon.closeInbound(batch, slot);
+                return;
+            };
+            log.info("inbound S2S id={d} starting TLS handshake (deferred)", .{session.id});
+            batch.addRead(session.fd, INBOUND_UDATA_BASE + slot) catch {
+                log.warn("inbound S2S id={d}: deferred TLS read arm failed; closing session", .{slot});
+                daemon.closeInbound(batch, slot);
+            };
+        }
+        return;
+    }
+
+    if (session.hasPendingWrite()) {
+        _ = armInboundWriteRetry(daemon, batch, slot, session, "write re-arm");
+    }
+}
+
+/// Readable progress is what a read-blocked TLS write was waiting for.
+/// Resume it after input has been drained, then finish the same bounded
+/// write work a writable edge would have performed.
+fn resumeReadBlockedInboundWrite(daemon: *S2sDaemon, batch: *ChangeList, slot: usize, session: *S2sSession) void {
+    _ = session.resumeReadBlockedWrite() catch {
+        daemon.closeInbound(batch, slot);
+        return;
+    };
+    if (session.write_retry == .read) return;
+    finishInboundWriteFlush(daemon, batch, slot, session);
+}
+
 fn handleInboundWritable(daemon: *S2sDaemon, batch: *ChangeList, slot: usize) void {
     const session = daemon.getInbound(slot) orelse return;
 
@@ -2763,28 +2879,7 @@ fn handleInboundWritable(daemon: *S2sDaemon, batch: *ChangeList, slot: usize) vo
         daemon.closeInbound(batch, slot);
         return;
     };
-
-    // A <proceed/> whose flush had fallen short now drained: run the
-    // deferred TLS upgrade (T250).
-    if (session.tls_upgrade_pending and !session.hasPendingWrite()) {
-        session.tls_upgrade_pending = false;
-        if (session.pending_tls_ctx) |ctx| {
-            session.pending_tls_ctx = null;
-            session.upgradeToTls(ctx) catch {
-                log.err("inbound S2S id={d} deferred TLS upgrade failed", .{session.id});
-                daemon.closeInbound(batch, slot);
-                return;
-            };
-            log.info("inbound S2S id={d} starting TLS handshake (deferred)", .{session.id});
-            batch.addRead(session.fd, INBOUND_UDATA_BASE + slot) catch {};
-        }
-        return;
-    }
-
-    // If still more to write, re-register for another one-shot write event
-    if (session.hasPendingWrite()) {
-        batch.addWriteOnce(session.fd, INBOUND_UDATA_BASE + slot) catch {};
-    }
+    finishInboundWriteFlush(daemon, batch, slot, session);
 }
 
 // ============================================================================
@@ -4100,6 +4195,7 @@ fn applyInboundDaneResult(self: *S2sDaemon, session: *S2sSession, status: dns_as
 /// the deferred features go out, and buffered inbound data drains.
 fn finishInboundDane(self: *S2sDaemon, session: *S2sSession, status: dns_async.TlsaStatus) void {
     const batch = self.batch orelse return;
+    const slot = session.id;
     session.dane_lookup_pending = false;
     session.dane_phase = .none;
     session.dane_key = 0;
@@ -4134,7 +4230,8 @@ fn finishInboundDane(self: *S2sDaemon, session: *S2sSession, status: dns_async.T
     }
 
     self.sendInboundFeaturesTail(batch, session);
-    handleInboundReadable(self, batch, session.id);
+    if (self.getInbound(slot) == null) return;
+    handleInboundReadable(self, batch, slot);
 }
 
 /// Verify an inbound peer against the TLSA records DANE resolved for its
@@ -4168,7 +4265,7 @@ fn verifyInboundPeer(daemon: *S2sDaemon, session: *S2sSession, tlsa_records: []c
     defer state.deinit();
     if (state.set.len() == 0) return null;
 
-    return tls.verifyPeerDane(verify_ctx, &state);
+    return tls.conn.verifyPeerDane(verify_ctx, &state);
 }
 
 /// True only for a verified peer; every other outcome keeps dialback.
@@ -4317,7 +4414,10 @@ fn attachInboundSocketpairForTest(daemon: *S2sDaemon, slot: usize) !posix.fd_t {
     errdefer posix.close(fds[1]);
 
     const session = try daemon.allocator.create(S2sSession);
-    session.* = S2sSession.init(fds[0], slot, daemon.local_domain);
+    session.* = S2sSession.init(fds[0], slot, daemon.local_domain, daemon.allocator) catch |err| {
+        daemon.allocator.destroy(session);
+        return err;
+    };
     daemon.inbound[slot] = session;
     daemon_owns_fd = true;
     const reader = try daemon.allocator.create(XmlReader);
@@ -5730,6 +5830,64 @@ test "S2sDaemon: a read-blocked TLS write waits for readable progress" {
     try std.testing.expectEqual(attempts_before_read + 1, conn.write_flush_attempts);
 }
 
+test "S2sDaemon: an inbound read-blocked TLS write waits for readable progress" {
+    const alloc = std.testing.allocator;
+    var daemon = try S2sDaemon.init(alloc, "us.example");
+    defer daemon.deinit();
+
+    const in1 = try makeTestInbound(alloc, &daemon, 1);
+    defer posix.close(in1.peer_fd);
+    var peer = try attachInboundTestTls(&daemon, in1.session, in1.peer_fd);
+    defer {
+        peer.shutdown();
+        peer.deinit();
+    }
+
+    // The established server SSL is put back into accept state only as a
+    // deterministic WANT_READ shape, matching the outbound event-state rig.
+    // Both ends otherwise remain userland TLS on loopback (PR 296498).
+    tc.SSL_set_accept_state(@ptrCast(in1.session.tls_conn.?.conn.ssl));
+    try in1.session.queueWrite("pinned-by-inbound-tls");
+    try std.testing.expect((try in1.session.flushWrite()) == .want_read);
+    try std.testing.expect(in1.session.hasPendingWrite());
+
+    // Writable readiness is the wrong direction for this retry: dispatching
+    // it must not re-arm another writable turn while the pinned write is
+    // waiting for TLS input.
+    var scratch: [8]posix.Kevent = undefined;
+    var cl = ChangeList.init(&scratch);
+    const attempts_before_writable = in1.session.write_flush_attempts;
+    handleInboundWritable(&daemon, &cl, 1);
+    try std.testing.expectEqual(attempts_before_writable, in1.session.write_flush_attempts);
+    try std.testing.expectEqual(@as(usize, 0), cl.count());
+    try std.testing.expect(daemon.getInbound(1) == in1.session);
+
+    // Bytes queued behind the pin do not unlock it; only input progress does.
+    try in1.session.queueWrite("queued-behind-pin");
+    const attempts_before_producer = in1.session.write_flush_attempts;
+    handleInboundWritable(&daemon, &cl, 1);
+    try std.testing.expectEqual(attempts_before_producer, in1.session.write_flush_attempts);
+    try std.testing.expect(in1.session.hasPendingWrite());
+    try std.testing.expect(daemon.getInbound(1) == in1.session);
+
+    // Feed the accept-state machine a real client flight through a raw
+    // relay. After the handshake input is consumed, readable dispatch must
+    // explicitly resume the pinned write rather than stop at receive work.
+    const relay_fds = try makeS2sTestTcpPair();
+    defer posix.close(relay_fds[0]);
+    defer posix.close(relay_fds[1]);
+    var relay_client = try SslConn.initClient(daemon.tls_client_ctx.?, relay_fds[0], "localhost");
+    defer relay_client.deinit();
+    _ = relay_client.doHandshake() catch {};
+    try std.testing.expect((try moveRawTlsFlight(relay_fds[1], in1.peer_fd)) > 0);
+
+    const attempts_before_read = in1.session.write_flush_attempts;
+    cl.reset();
+    handleInboundReadable(&daemon, &cl, 1);
+    try std.testing.expect(daemon.getInbound(1) == in1.session);
+    try std.testing.expectEqual(attempts_before_read + 1, in1.session.write_flush_attempts);
+}
+
 test "S2sDaemon: teardown reports only stanzas the write cursor did not finish" {
     const alloc = std.testing.allocator;
     var daemon = try S2sDaemon.init(alloc, "us.example");
@@ -6331,7 +6489,10 @@ fn makeTestInbound(alloc: std.mem.Allocator, daemon: *S2sDaemon, slot: usize) !s
     errdefer posix.close(fds[0]);
     errdefer posix.close(fds[1]);
     const session = try alloc.create(S2sSession);
-    session.* = S2sSession.init(fds[0], slot, daemon.local_domain);
+    session.* = S2sSession.init(fds[0], slot, daemon.local_domain, alloc) catch |err| {
+        alloc.destroy(session);
+        return err;
+    };
     daemon.inbound[slot] = session;
     const reader = try alloc.create(XmlReader);
     errdefer alloc.destroy(reader);
@@ -6339,6 +6500,18 @@ fn makeTestInbound(alloc: std.mem.Allocator, daemon: *S2sDaemon, slot: usize) !s
     reader.setRawItemCapture(true);
     daemon.readers[slot] = reader;
     return .{ .session = session, .peer_fd = fds[1] };
+}
+
+/// Fill an inbound outbox exactly to its 1 MiB fail-closed byte cap.
+fn fillInboundOutboxForTest(alloc: std.mem.Allocator, session: *S2sSession) !void {
+    const cap = 1 << 20;
+    const pending = session.outbox.bytes();
+    try std.testing.expect(pending < cap);
+    const filler = try alloc.alloc(u8, cap - pending);
+    defer alloc.free(filler);
+    @memset(filler, ' ');
+    try session.queueWrite(filler);
+    try std.testing.expectEqual(cap, session.outbox.bytes());
 }
 
 /// Read what a non-blocking peer fd has sent. A write on loopback is not
@@ -7027,10 +7200,10 @@ test "S2sDaemon: an inbound DANE failure keeps EXTERNAL closed and rejects it" {
     // certificate off the session's connection, so the peer must present one.
     var peer_ctx = try initTestPeerCtx(alloc, tmp.dir);
     defer peer_ctx.deinit();
-    in1.session.tls_conn = try SslConn.init(daemon.tls_ctx.?, in1.session.fd);
+    in1.session.tls_conn = .{ .conn = try SslConn.init(daemon.tls_ctx.?, in1.session.fd) };
     var peer = try SslConn.initClient(peer_ctx, in1.peer_fd, "localhost");
     defer peer.deinit();
-    try completeTestTlsHandshake(&in1.session.tls_conn.?, &peer);
+    try completeTestTlsHandshake(&in1.session.tls_conn.?.conn, &peer);
 
     var scratch: [16]posix.Kevent = undefined;
     var cl = ChangeList.init(&scratch);
@@ -7104,10 +7277,10 @@ test "S2sDaemon: an inbound DANE match opens EXTERNAL to the verified domain" {
 
     var peer_ctx = try initTestPeerCtx(alloc, tmp.dir);
     defer peer_ctx.deinit();
-    in1.session.tls_conn = try SslConn.init(daemon.tls_ctx.?, in1.session.fd);
+    in1.session.tls_conn = .{ .conn = try SslConn.init(daemon.tls_ctx.?, in1.session.fd) };
     var peer = try SslConn.initClient(peer_ctx, in1.peer_fd, "localhost");
     defer peer.deinit();
-    try completeTestTlsHandshake(&in1.session.tls_conn.?, &peer);
+    try completeTestTlsHandshake(&in1.session.tls_conn.?.conn, &peer);
 
     var scratch: [16]posix.Kevent = undefined;
     var cl = ChangeList.init(&scratch);
@@ -7352,14 +7525,14 @@ fn runTestInboundDane(
         posix.close(fds[1]);
     }
 
-    var session = S2sSession.init(fds[0], 0, daemon.local_domain);
+    var session = try S2sSession.init(fds[0], 0, daemon.local_domain, alloc);
     defer session.deinit();
-    session.tls_conn = SslConn.init(daemon.tls_ctx.?, fds[0]) catch |err| {
+    session.tls_conn = .{ .conn = SslConn.init(daemon.tls_ctx.?, fds[0]) catch |err| {
         posix.close(fds[0]);
         session.closed = true;
         return err;
-    };
-    try completeTestTlsHandshake(&peer, &session.tls_conn.?);
+    } };
+    try completeTestTlsHandshake(&peer, &session.tls_conn.?.conn);
 
     session.setDaneCandidate(remote_domain);
     return verifyInboundPeer(daemon, &session, tlsa_records);
@@ -8715,6 +8888,21 @@ fn attachTestTls(daemon: *S2sDaemon, conn: *OutboundConnection, peer_fd: posix.f
     return peer;
 }
 
+/// Start TLS on an inbound test session and its peer, completing the
+/// handshake. The session owns the server-side SSL object; the returned
+/// client object is the test peer.
+fn attachInboundTestTls(daemon: *S2sDaemon, session: *S2sSession, peer_fd: posix.fd_t) !SslConn {
+    try ensureTestTlsContexts(daemon);
+    var server = try SslConn.init(daemon.tls_ctx.?, session.fd);
+    errdefer server.deinit();
+    var peer = try SslConn.initClient(daemon.tls_client_ctx.?, peer_fd, "localhost");
+    errdefer peer.deinit();
+    try completeTestTlsHandshake(&server, &peer);
+    session.tls_conn = .{ .conn = server };
+    session.tls_state = .established;
+    return peer;
+}
+
 /// An established callback connection over TLS: db:verify is written to
 /// the returned peer instead of the network, so no DNS happens.
 fn makeTestCallbackConn(daemon: *S2sDaemon, origin: []const u8) !TestTlsLink {
@@ -9812,10 +10000,9 @@ test "S2sDaemon: a db:result verdict whose answer cannot be queued fails the inb
     const key = "8888888888888888888888888888888888888888888888888888888888888888";
     submitDbResult(&daemon, in1.session, &cl, "them.example", "us.example", key);
 
-    // Fill the inbound write buffer: the verdict answer no longer fits.
+    // Fill the inbound outbox to its byte cap: the verdict answer fails closed.
     try std.testing.expect(daemon.getInbound(1) != null);
-    var filler: [16384]u8 = @splat(' ');
-    try daemon.getInbound(1).?.queueWrite(filler[0 .. 16384 - 64]);
+    try fillInboundOutboxForTest(alloc, daemon.getInbound(1).?);
 
     var reader = XmlReader.init(alloc);
     defer reader.deinit();
@@ -9979,12 +10166,9 @@ test "S2sDaemon: a SASL success that cannot be queued closes the inbound session
     defer posix.close(in1.peer_fd);
     in1.session.setDaneCandidate("them.example");
 
-    // Leave fewer bytes than the success answer needs: the domain is
-    // recorded and the stream is marked authenticated before the queue
-    // attempt, which then fails.
-    var filler: [16384 - 8]u8 = undefined;
-    @memset(filler[0..], ' ');
-    try in1.session.queueWrite(filler[0..]);
+    // Fill the outbox to its byte cap: the domain is recorded and the
+    // stream is marked authenticated before the queue attempt fails closed.
+    try fillInboundOutboxForTest(alloc, in1.session);
 
     var scratch: [8]posix.Kevent = undefined;
     var cl = ChangeList.init(&scratch);
@@ -10689,11 +10873,11 @@ test "S2sDaemon: an inbound DANE lookup defers then releases features" {
     try std.testing.expect(performInboundDane(&daemon, &cl, in1.session, "them.example"));
     try std.testing.expect(in1.session.dane_lookup_pending);
     try std.testing.expectEqual(session_mod.InboundDanePhase.srv_tls, in1.session.dane_phase);
-    try std.testing.expectEqual(in1.session.write_start, in1.session.write_end);
+    try std.testing.expect(!in1.session.hasPendingWrite());
 
     // While the lookup pends, inbound reads defer entirely.
     handleInboundReadable(&daemon, &cl, 1);
-    try std.testing.expectEqual(in1.session.write_start, in1.session.write_end);
+    try std.testing.expect(!in1.session.hasPendingWrite());
 
     // Both SRV hops come back absent; the fallback TLSA hop too.
     applyInboundDaneResult(&daemon, in1.session, .nxdomain, null);
@@ -10834,10 +11018,10 @@ test "S2sDaemon: bytes pipelined behind the post-TLS stream open wait for the DA
 
     // The post-TLS stream open only kicks the chain when tls_conn is
     // set, so the session needs a real link on both ends.
-    in1.session.tls_conn = try SslConn.init(daemon.tls_ctx.?, in1.session.fd);
+    in1.session.tls_conn = .{ .conn = try SslConn.init(daemon.tls_ctx.?, in1.session.fd) };
     var peer = try SslConn.initClient(daemon.tls_client_ctx.?, in1.peer_fd, "localhost");
     defer peer.deinit();
-    try completeTestTlsHandshake(&in1.session.tls_conn.?, &peer);
+    try completeTestTlsHandshake(&in1.session.tls_conn.?.conn, &peer);
     in1.session.tls_state = .established;
     in1.session.stream.state = .awaiting_stream_open_tls;
 
@@ -10855,10 +11039,12 @@ test "S2sDaemon: bytes pipelined behind the post-TLS stream open wait for the DA
 
     handleInboundReadable(&daemon, &cl, 1);
     try std.testing.expect(in1.session.dane_lookup_pending);
-    // The verify element is unparsed: only the stream-open reply was
-    // queued, and the pipelined bytes stay buffered for the completion.
-    const queued = in1.session.write_buf[in1.session.write_start..in1.session.write_end];
-    try std.testing.expect(std.mem.indexOf(u8, queued, "db:verify") == null);
+    // The verify element is unparsed: the stream-open reply can flush, but
+    // no verdict exists before the completion releases the buffered input.
+    _ = try in1.session.flushWrite();
+    var early_buf: [4096]u8 = undefined;
+    const early = early_buf[0..drainTlsPeer(&peer, &early_buf)];
+    try std.testing.expect(std.mem.indexOf(u8, early, "type='invalid'") == null);
     try std.testing.expect(in1.session.read_end > in1.session.read_start);
 
     // Land the chain as absent; the completion sends the features and
