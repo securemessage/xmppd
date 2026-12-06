@@ -137,27 +137,26 @@ pub fn main() !void {
         // Child: become session leader, detach from terminal
         _ = std.c.setsid();
 
-        // Open log file for stderr (append mode) — all children inherit this fd
-        const log_fd = blk: {
-            break :blk std.fs.cwd().openFile(log_file, .{ .mode = .write_only }) catch {
-                // Try to create it
-                break :blk std.fs.cwd().createFile(log_file, .{ .truncate = false }) catch {
-                    // Last resort: /dev/null
-                    break :blk std.fs.cwd().openFile("/dev/null", .{ .mode = .read_write }) catch
-                        return error.DaemonizeFailed;
-                };
-            };
+        // Open the log file for stderr; every child inherits this
+        // descriptor. O_APPEND keeps each write at the end of the file even
+        // after an external truncation.
+        const log_flags: posix.O = .{ .ACCMODE = .WRONLY, .CREAT = true, .APPEND = true };
+        const log_fd = posix.open(log_file, log_flags, std.fs.File.default_mode) catch |err| blk: {
+            // stderr still belongs to the launcher here: report why the
+            // daemon's log output is about to be discarded.
+            log.err("cannot open log file {s}: {}; logging to /dev/null", .{ log_file, err });
+            break :blk posix.open("/dev/null", .{ .ACCMODE = .WRONLY }, 0) catch
+                return error.DaemonizeFailed;
         };
-        // Seek to end for append behavior
-        log_fd.seekFromEnd(0) catch {};
 
-        const devnull = std.fs.cwd().openFile("/dev/null", .{ .mode = .read_write }) catch
+        const devnull = posix.open("/dev/null", .{ .ACCMODE = .RDWR }, 0) catch
             return error.DaemonizeFailed;
-        posix.dup2(devnull.handle, 0) catch {};
-        posix.dup2(devnull.handle, 1) catch {};
-        posix.dup2(log_fd.handle, 2) catch {};
-        if (devnull.handle > 2) devnull.close();
-        if (log_fd.handle > 2) log_fd.close();
+        redirectStdio(devnull, log_fd) catch |err| {
+            log.err("cannot redirect stdio: {}", .{err});
+            return error.DaemonizeFailed;
+        };
+        if (devnull > 2) posix.close(devnull);
+        if (log_fd > 2) posix.close(log_fd);
     }
 
     log.info("xmppd master starting, host={s} port={d}", .{ host, v.server.c2s_port });
@@ -184,13 +183,15 @@ pub fn main() !void {
         }
     }
 
-    // Write our PID
+    // Write our PID. Operators and the rc script read this file, so a
+    // failed write is a startup error rather than a silently empty file.
     {
         var pid_buf: [20]u8 = undefined;
         const pid_str = std.fmt.bufPrint(&pid_buf, "{d}\n", .{std.c.getpid()}) catch unreachable;
-        pidfile.seekTo(0) catch {};
-        pidfile.writeAll(pid_str) catch {};
-        pidfile.setEndPos(pid_str.len) catch {};
+        writePidFile(pidfile, pid_str) catch |err| {
+            log.err("cannot write PID file {s}: {}", .{ pidfile_path, err });
+            return error.PidFileFailed;
+        };
     }
 
     // --- Orphan child cleanup ---
@@ -401,6 +402,22 @@ pub fn main() !void {
     if (rt.start_failed) return error.StartupFailed;
     if (rt.runtime_failed) return error.SupervisionFailed;
     log.info("xmppd master shutdown complete", .{});
+}
+
+/// Point stdin and stdout at `devnull` and stderr at `log_fd` for the
+/// daemonized master and every child it spawns.
+fn redirectStdio(devnull: posix.fd_t, log_fd: posix.fd_t) !void {
+    try posix.dup2(devnull, 0);
+    try posix.dup2(devnull, 1);
+    try posix.dup2(log_fd, 2);
+}
+
+/// Replace the PID file's contents with `pid_str`. The file stays open and
+/// locked for the life of the master.
+fn writePidFile(file: std.fs.File, pid_str: []const u8) !void {
+    try file.seekTo(0);
+    try file.writeAll(pid_str);
+    try file.setEndPos(pid_str.len);
 }
 
 /// Build a supervisor for one child. A root process without a run user is
