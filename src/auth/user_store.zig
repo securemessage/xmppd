@@ -23,7 +23,7 @@ pub const UserEntry = struct {
 };
 
 pub const UserStore = struct {
-    entries: std.ArrayListUnmanaged(UserEntry),
+    entries: std.ArrayList(UserEntry),
     /// Allocator for string data.
     arena: std.heap.ArenaAllocator,
     /// Backing allocator (for ArrayListUnmanaged).

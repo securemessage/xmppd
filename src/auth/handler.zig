@@ -225,7 +225,7 @@ pub fn AuthHandler(comptime Store: type) type {
         /// lane, so admission is rejected when no pool is attached.
         crypto_pool: ?*crypto_pool_mod.CryptoPool = null,
         /// Deferred PLAIN auths awaiting pool completion, keyed by job id.
-        pending_plain: std.AutoHashMapUnmanaged(u64, plain_mech.PendingPlain) = .{},
+        pending_plain: std.AutoHashMapUnmanaged(u64, plain_mech.PendingPlain) = .empty,
         /// Deferred account mutations awaiting pool completion. Fixed to the
         /// pool's outstanding-job bound so enqueue never allocates or strands
         /// an accepted job behind an allocation failure.

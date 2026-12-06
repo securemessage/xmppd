@@ -420,7 +420,7 @@ pub const Session = struct {
 
     /// PEP item payload accumulation (dynamic — avatars can be 100KB+).
     pep_collecting: bool = false,
-    pep_payload: std.ArrayListUnmanaged(u8) = .{},
+    pep_payload: std.ArrayList(u8) = .empty,
 
     /// Presence priority accumulation — tracks <priority> child text during presence stanza.
     pres_priority_collecting: bool = false,

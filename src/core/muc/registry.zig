@@ -180,9 +180,9 @@ pub const Room = struct {
     /// Allocator for hash map internals.
     allocator: std.mem.Allocator = undefined,
     /// O(1) nick → slot index lookup.
-    nick_map: std.StringHashMapUnmanaged(u8) = .{},
+    nick_map: std.StringHashMapUnmanaged(u8) = .empty,
     /// O(1) real_jid → slot index lookup.
-    jid_map: std.StringHashMapUnmanaged(u8) = .{},
+    jid_map: std.StringHashMapUnmanaged(u8) = .empty,
 
     pub fn init(allocator: std.mem.Allocator) Room {
         return .{ .allocator = allocator };

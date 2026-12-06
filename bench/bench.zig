@@ -41,7 +41,7 @@ fn rateLine(comptime fmt: []const u8, args: anytype) void {
 
 fn benchXmlParse() !void {
     const stanza = "<message from='m2u-17@localhost/load-3' to='m2u-88@localhost/lab-1' type='chat' id='v091-0042' xml:lang='en'><body>the quick brown fox jumps over the lazy dog while the carrier-grade server chews stanzas at ten thousand per second and nobody even notices the kqueue loop</body><received xmlns='urn:xmpp:receipts' id='m2-13'/></message>";
-    var corpus = std.ArrayList(u8){};
+    var corpus: std.ArrayList(u8) = .empty;
     defer corpus.deinit(GPA);
     const target = 64 << 20;
     while (corpus.items.len < target) {

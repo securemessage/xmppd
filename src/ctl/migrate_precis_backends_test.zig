@@ -1162,7 +1162,7 @@ test "migrate-precis op commit failure leaves auth unchanged" {
 }
 
 fn dumpBackend(allocator: std.mem.Allocator, backend: anytype) ![]u8 {
-    var out: std.ArrayListUnmanaged(u8) = .{};
+    var out: std.ArrayList(u8) = .empty;
     errdefer out.deinit(allocator);
     for (backend_mod.canonical_namespaces) |ns| {
         var iter = try backend.iterator(ns, "");

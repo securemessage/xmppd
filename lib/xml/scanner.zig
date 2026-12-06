@@ -103,24 +103,24 @@ pub const Scanner = struct {
     item_active: bool = false,
     /// Optional byte-for-byte capture of the current top-level stream child.
     raw_capture_enabled: bool = false,
-    raw_capture: std.ArrayList(u8) = .{},
+    raw_capture: std.ArrayList(u8) = .empty,
     raw_capture_active: bool = false,
     raw_capture_discard: bool = false,
     raw_item: []const u8 = "",
     raw_item_ready: bool = false,
-    buf: std.ArrayList(u8) = .{},
+    buf: std.ArrayList(u8) = .empty,
     /// Secondary buffer for attribute values
-    val_buf: std.ArrayList(u8) = .{},
+    val_buf: std.ArrayList(u8) = .empty,
     /// Entity name accumulator for `&...;` references, kept separate from
     /// buf and val_buf: buf holds the attribute name and val_buf the value
     /// while a reference is read inside an attribute value.
-    ent_buf: std.ArrayList(u8) = .{},
+    ent_buf: std.ArrayList(u8) = .empty,
     /// The quote character for the current attribute value
     quote_char: u8 = 0,
     /// Track if we just saw a `/` that might precede `>`
     saw_slash: bool = false,
     /// Pending tokens queue (for multi-token emissions like element + attrs)
-    pending: std.ArrayList(Token) = .{},
+    pending: std.ArrayList(Token) = .empty,
     /// Stored token data (owned copies for returned tokens)
     token_arena: std.heap.ArenaAllocator,
     /// Allocator for dynamic buffers

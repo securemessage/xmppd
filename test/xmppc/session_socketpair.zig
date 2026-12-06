@@ -163,7 +163,7 @@ fn onClosed(reason: []const u8) void {
 }
 
 /// Inbound application stanzas land here; copies survive the callback.
-var cur_stanzas: std.ArrayListUnmanaged(Stanza) = .{};
+var cur_stanzas: std.ArrayList(Stanza) = .empty;
 fn onStanza(st: Stanza) void {
     cur_mutex.lock();
     defer cur_mutex.unlock();

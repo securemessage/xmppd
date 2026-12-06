@@ -68,7 +68,7 @@ pub const RosterItem = struct {
 
 /// Roster store — all users' roster items in memory.
 pub const RosterStore = struct {
-    items: std.ArrayListUnmanaged(RosterItem),
+    items: std.ArrayList(RosterItem),
     /// Arena allocator for string data.
     arena: std.heap.ArenaAllocator,
     /// Backing allocator (for ArrayListUnmanaged).

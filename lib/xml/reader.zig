@@ -173,7 +173,7 @@ pub const Reader = struct {
     /// Current element depth (0 = outside stream, 1 = inside stream, 2+ = inside stanza)
     depth: u32 = 0,
     /// Accumulated attributes for the current element being opened
-    attrs: std.ArrayList(Attribute) = .{},
+    attrs: std.ArrayList(Attribute) = .empty,
     attribute_count: u32 = 0,
     /// Namespace prefix-to-URI bindings for the current scope
     ns_bindings: [max_ns_bindings]NsBinding = undefined,
@@ -671,7 +671,7 @@ test "reader: namespace prefix bindings are element-scoped (T232)" {
         "<message><outer xmlns:y='urn:inner'><y:b/></outer><c/></message>";
     var pos: usize = 0;
 
-    var uris = std.ArrayList([]const u8){};
+    var uris: std.ArrayList([]const u8) = .empty;
     defer {
         for (uris.items) |u| allocator.free(u);
         uris.deinit(allocator);
@@ -1312,7 +1312,7 @@ test "reader: root name survives an arena reset past the retain limit (S11)" {
     // A stanza past max_arena_retain makes the next reset free the backing
     // buffer instead of reusing it, so the root name in elem_names[0] dangles
     // unless it was copied into ns_arena.
-    var big = std.ArrayList(u8){};
+    var big: std.ArrayList(u8) = .empty;
     defer big.deinit(allocator);
     try big.appendSlice(allocator, "<message><body>");
     try big.appendNTimes(allocator, 'x', 96 * 1024);

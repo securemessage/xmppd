@@ -3539,7 +3539,7 @@ fn certDerFromPem(allocator: Allocator, pem: []const u8) ![]u8 {
     const end = "-----END CERTIFICATE-----";
     const s0 = std.mem.indexOf(u8, pem, begin) orelse return error.InvalidPem;
     const s1 = std.mem.indexOf(u8, pem, end) orelse return error.InvalidPem;
-    var b64: std.ArrayList(u8) = .{};
+    var b64: std.ArrayList(u8) = .empty;
     defer b64.deinit(allocator);
     for (pem[s0 + begin.len .. s1]) |ch| {
         if (ch == '\n' or ch == '\r' or ch == ' ' or ch == '\t') continue;

@@ -3721,7 +3721,7 @@ test "T256: remote-join twin collapses onto the existing occupant" {
 /// Payloads point into reusable queue slots, so they are copied.
 const StanzaCollector = struct {
     allocator: std.mem.Allocator,
-    stanzas: std.ArrayList([]const u8) = .{},
+    stanzas: std.ArrayList([]const u8) = .empty,
 
     fn deinit(self: *StanzaCollector) void {
         for (self.stanzas.items) |s| self.allocator.free(s);

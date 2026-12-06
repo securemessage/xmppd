@@ -241,7 +241,7 @@ pub const Session = struct {
     write_registered: bool = false,
     /// Bytes queued while write_buf is pinned by a pending TLS write and
     /// full, in order; moved into write_buf once the pending write completes.
-    overflow: std.ArrayListUnmanaged(u8) = .{},
+    overflow: std.ArrayList(u8) = .empty,
     /// Bumped every time the parse state restarts mid-stream (TLS upgrade
     /// completion, stream restart after SASL). parseAll snapshots it before
     /// each handler call so a reset detected afterwards can drop the stale

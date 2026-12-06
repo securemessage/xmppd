@@ -54,7 +54,7 @@ pub const ResumeBundle = struct {
     /// Remaining unacked stanzas (source queue was ack()-trimmed first).
     /// Blob references, not copies (C11): the producer's allocation crosses
     /// workers under an atomic refcount.
-    stanzas: std.ArrayListUnmanaged(*delivery_queue.Blob) = .{},
+    stanzas: std.ArrayList(*delivery_queue.Blob) = .empty,
     /// sm_out_seq value of stanzas[0], i.e. the source queue's base_seq.
     base_seq: u32,
     /// Source queue's last acked h (S24). Carried so a backwards h after the
@@ -64,7 +64,7 @@ pub const ResumeBundle = struct {
     /// (T177 occupant migration). Nicks/roles/affiliations are NOT bundled:
     /// the canonical occupant record on each room's owning worker is the
     /// source of truth and is moved in place.
-    rooms: std.ArrayListUnmanaged([]u8) = .{},
+    rooms: std.ArrayList([]u8) = .empty,
     /// The detached session's offline tail was still draining at handoff
     /// (H3). Resume sends no initial presence, so without this the target
     /// worker clears the flag and the tail is stranded until the next login.
@@ -89,7 +89,7 @@ pub const ResumeBundle = struct {
 pub const allocator = std.heap.c_allocator;
 
 var mutex: std.Thread.Mutex = .{};
-var bundles: std.StringHashMapUnmanaged(*ResumeBundle) = .{};
+var bundles: std.StringHashMapUnmanaged(*ResumeBundle) = .empty;
 
 /// Publish a bundle keyed by previd. Fails if the store is full or the key
 /// is already present (a stale bundle for the same id is replaced).

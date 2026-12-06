@@ -62,7 +62,7 @@ pub fn PepStore(comptime Backend: type) type {
             var iter = try self.backend.iterator(NAMESPACE, prefix);
             defer iter.deinit();
 
-            var list: std.ArrayListUnmanaged(PepItem) = .{};
+            var list: std.ArrayList(PepItem) = .empty;
             errdefer {
                 for (list.items) |item| {
                     allocator.free(item.id);
@@ -126,7 +126,7 @@ pub fn PepStore(comptime Backend: type) type {
             defer iter.deinit();
 
             // Collect keys first (can't modify during iteration)
-            var keys: std.ArrayListUnmanaged([]const u8) = .{};
+            var keys: std.ArrayList([]const u8) = .empty;
             defer {
                 for (keys.items) |k| allocator.free(k);
                 keys.deinit(allocator);

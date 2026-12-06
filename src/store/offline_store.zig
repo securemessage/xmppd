@@ -250,7 +250,7 @@ pub fn GenericOfflineStore(comptime Backend: type) type {
             const prefix = try self.buildRecipientPrefix(recipient);
             defer self.allocator.free(prefix);
 
-            var pointers = std.ArrayListUnmanaged(OfflinePointer){};
+            var pointers: std.ArrayList(OfflinePointer) = .empty;
             errdefer self.deinitPointerList(&pointers);
             try self.appendLegacyPointers(recipient, prefix, &pointers);
             const legacy_count = pointers.items.len;
@@ -295,7 +295,7 @@ pub fn GenericOfflineStore(comptime Backend: type) type {
             const prefix = try self.buildRecipientPrefix(recipient);
             defer self.allocator.free(prefix);
 
-            var keys = std.ArrayListUnmanaged(StoredKey){};
+            var keys: std.ArrayList(StoredKey) = .empty;
             defer {
                 for (keys.items) |item| self.allocator.free(item.key);
                 keys.deinit(self.allocator);
@@ -430,7 +430,7 @@ pub fn GenericOfflineStore(comptime Backend: type) type {
             return count;
         }
 
-        fn collectKeys(self: *Self, ns: []const u8, prefix: []const u8, is_v2: bool, keys: *std.ArrayListUnmanaged(StoredKey)) !void {
+        fn collectKeys(self: *Self, ns: []const u8, prefix: []const u8, is_v2: bool, keys: *std.ArrayList(StoredKey)) !void {
             var iter = try self.db.iterator(ns, prefix);
             defer iter.deinit();
             while (iter.next()) |entry| {
@@ -441,7 +441,7 @@ pub fn GenericOfflineStore(comptime Backend: type) type {
             }
         }
 
-        fn appendLegacyPointers(self: *Self, recipient: []const u8, prefix: []const u8, pointers: *std.ArrayListUnmanaged(OfflinePointer)) !void {
+        fn appendLegacyPointers(self: *Self, recipient: []const u8, prefix: []const u8, pointers: *std.ArrayList(OfflinePointer)) !void {
             var iter = try self.db.iterator(NS_OFFLINE, prefix);
             defer iter.deinit();
             while (iter.next()) |entry| {
@@ -451,7 +451,7 @@ pub fn GenericOfflineStore(comptime Backend: type) type {
             }
         }
 
-        fn appendV2Pointers(self: *Self, recipient: []const u8, prefix: []const u8, pointers: *std.ArrayListUnmanaged(OfflinePointer)) !void {
+        fn appendV2Pointers(self: *Self, recipient: []const u8, prefix: []const u8, pointers: *std.ArrayList(OfflinePointer)) !void {
             var iter = try self.db.iterator(NS_OFFLINE_V2, prefix);
             defer iter.deinit();
             while (iter.next()) |entry| {
@@ -519,7 +519,7 @@ pub fn GenericOfflineStore(comptime Backend: type) type {
             self.allocator.free(@constCast(ptr.from_jid));
         }
 
-        fn deinitPointerList(self: *Self, pointers: *std.ArrayListUnmanaged(OfflinePointer)) void {
+        fn deinitPointerList(self: *Self, pointers: *std.ArrayList(OfflinePointer)) void {
             for (pointers.items) |ptr| self.freePointer(ptr);
             pointers.deinit(self.allocator);
         }

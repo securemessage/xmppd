@@ -464,7 +464,7 @@ pub const Server = struct {
     /// AutoHashMapUnmanaged: the old fixed 64-entry open-addressing table
     /// silently failed inserts when full and broke probe chains on remove
     /// (no tombstones) — spurious item-not-found on resume.
-    sm_id_map: std.AutoHashMapUnmanaged([sm_state.SM_ID_HEX_LEN]u8, usize) = .{},
+    sm_id_map: std.AutoHashMapUnmanaged([sm_state.SM_ID_HEX_LEN]u8, usize) = .empty,
 
     /// C11: detached-session expiry wheel. Worker-local; every link lives
     /// and dies on this loop thread. One one-shot EVFILT_TIMER at the
@@ -485,7 +485,7 @@ pub const Server = struct {
     /// Breadcrumbs form a chain (A→B→C) resolved hop by hop; entries expire
     /// with the SM resume window. Worker-local memory: only this worker
     /// touches its own map, always on its own event loop.
-    sm_redirects: std.AutoHashMapUnmanaged([sm_state.SM_ID_HEX_LEN]u8, c2s_sm.SmRedirect) = .{},
+    sm_redirects: std.AutoHashMapUnmanaged([sm_state.SM_ID_HEX_LEN]u8, c2s_sm.SmRedirect) = .empty,
 
     /// Monotonic counter for generating unique stanza IDs (XEP-0359).
     /// Combined with worker_id to ensure uniqueness across threads.
@@ -3442,7 +3442,7 @@ test "Re-review 5.3: a buffer the server filled itself is flushed, not torn down
     // Delivered, not torn down, and the sender got no bounce. The buffer was
     // pre-filled, so drain every writable pass to reach the stanza at the end.
     try std.testing.expect(!target.sm_overflow);
-    var wire = std.ArrayList(u8){};
+    var wire: std.ArrayList(u8) = .empty;
     defer wire.deinit(allocator);
     var buf: [8192]u8 = undefined;
     var rounds: usize = 0;
@@ -3994,7 +3994,7 @@ test "Server: H4 an inbound S2S message lands behind an existing offline tail" {
     target.stream.setBoundJid(.{ .local = "bob", .domain = "localhost" });
     session_lifecycle.deliverOfflineMessages(&server, target, &changes);
     _ = target.conn.flushSend() catch {};
-    var wire = std.ArrayList(u8){};
+    var wire: std.ArrayList(u8) = .empty;
     defer wire.deinit(allocator);
     var buf: [4096]u8 = undefined;
     while (true) {
@@ -4080,7 +4080,7 @@ test "Server: H4 a type normal message lands behind an existing offline tail" {
     target.stream.setBoundJid(.{ .local = "bob", .domain = "localhost" });
     session_lifecycle.deliverOfflineMessages(&server, target, &changes);
     _ = target.conn.flushSend() catch {};
-    var wire = std.ArrayList(u8){};
+    var wire: std.ArrayList(u8) = .empty;
     defer wire.deinit(allocator);
     var buf: [4096]u8 = undefined;
     while (true) {
@@ -4964,7 +4964,7 @@ test "Server: S13 writable handler resumes the stalled offline drain" {
 
     // Collect every byte that reaches the peer across all writable passes so
     // ordering can be checked at the end.
-    var wire = std.ArrayList(u8){};
+    var wire: std.ArrayList(u8) = .empty;
     defer wire.deinit(allocator);
     var buf: [65536]u8 = undefined;
 

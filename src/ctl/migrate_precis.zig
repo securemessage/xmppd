@@ -89,13 +89,13 @@ pub const Rename = struct {
 
 pub const Plan = struct {
     allocator: std.mem.Allocator,
-    renames: std.ArrayListUnmanaged(Rename) = .{},
-    issues: std.ArrayListUnmanaged(Issue) = .{},
+    renames: std.ArrayList(Rename) = .empty,
+    issues: std.ArrayList(Issue) = .empty,
     rename_bytes: usize = 0,
     rekey_count: usize = 0,
     recovery_digest: ?[]u8 = null,
-    seq_targets: std.StringHashMapUnmanaged(void) = .{},
-    rekey_ids: std.StringHashMapUnmanaged([]u8) = .{},
+    seq_targets: std.StringHashMapUnmanaged(void) = .empty,
+    rekey_ids: std.StringHashMapUnmanaged([]u8) = .empty,
 
     pub fn init(allocator: std.mem.Allocator) Plan {
         return .{ .allocator = allocator };
@@ -376,7 +376,7 @@ const Identity = struct {
 
 const IdentityTracker = struct {
     plan: *Plan,
-    identities: std.StringHashMapUnmanaged(Identity) = .{},
+    identities: std.StringHashMapUnmanaged(Identity) = .empty,
     db: Database,
     namespace: []const u8,
 
@@ -769,7 +769,7 @@ fn rewriteOfflineV2Value(
     const new_id = lookupRekeyId(ctx.identities.plan, source_owner, target_owner, ts8, old_id) orelse old_id;
     const new_from = try rewriteJid(allocator, value[from_offset..], ctx, .reference) orelse return null;
     defer allocator.free(new_from);
-    var out: std.ArrayListUnmanaged(u8) = .{};
+    var out: std.ArrayList(u8) = .empty;
     errdefer out.deinit(allocator);
     try out.appendSlice(allocator, value[0..8]);
     var id_len_buf: [4]u8 = undefined;
@@ -988,7 +988,7 @@ fn planNamespace(
     // LMDB allows one transaction per thread. Collect every rewrite first,
     // close the iterator's read transaction, and only then issue collision
     // reads against the same backend.
-    var pending: std.ArrayListUnmanaged(Rename) = .{};
+    var pending: std.ArrayList(Rename) = .empty;
     var transferred: usize = 0;
     defer {
         for (pending.items[transferred..]) |rename| {
@@ -1051,7 +1051,7 @@ fn planNamespace(
 
     // A rename whose target is another row's old key can proceed after that
     // occupant moves away (for example --rename bob bob2 frees bob for Bob).
-    var old_keys: std.StringHashMapUnmanaged(void) = .{};
+    var old_keys: std.StringHashMapUnmanaged(void) = .empty;
     defer old_keys.deinit(plan.allocator);
     for (pending.items) |rename| {
         if (!rename.same_key) try old_keys.put(plan.allocator, rename.old_key, {});
@@ -1261,7 +1261,7 @@ fn v2QueueKey(allocator: std.mem.Allocator, owner: []const u8, sequence: u64) ![
 
 const V2Queue = struct {
     target: []u8,
-    rows: std.ArrayListUnmanaged(V2QueueRow) = .{},
+    rows: std.ArrayList(V2QueueRow) = .empty,
     target_max: u64 = 0,
 };
 
@@ -1325,7 +1325,7 @@ fn planV2Queues(
     ctx: *const RewriteContext,
 ) !void {
     const allocator = plan.allocator;
-    var all: std.ArrayListUnmanaged(V2QueueRow) = .{};
+    var all: std.ArrayList(V2QueueRow) = .empty;
     defer {
         for (all.items) |row| {
             allocator.free(row.owner);
@@ -1362,7 +1362,7 @@ fn planV2Queues(
             });
         }
     }
-    var queues: std.ArrayListUnmanaged(V2Queue) = .{};
+    var queues: std.ArrayList(V2Queue) = .empty;
     defer {
         for (queues.items) |*queue| {
             allocator.free(queue.target);
@@ -1458,7 +1458,7 @@ fn planV2Queues(
             }
             const new_sender = try rewriteJid(allocator, sender, ctx, .reference) orelse try allocator.dupe(u8, sender);
             defer allocator.free(new_sender);
-            var value_out: std.ArrayListUnmanaged(u8) = .{};
+            var value_out: std.ArrayList(u8) = .empty;
             defer value_out.deinit(allocator);
             try value_out.appendSlice(allocator, ts8);
             var id_len_buf: [4]u8 = undefined;
@@ -1599,7 +1599,7 @@ pub fn planMigration(
         if (!std.mem.eql(u8, prepared, rename.new_localpart)) return error.InvalidAccountName;
     }
 
-    var targets: std.StringHashMapUnmanaged(void) = .{};
+    var targets: std.StringHashMapUnmanaged(void) = .empty;
     defer {
         var keys = targets.keyIterator();
         while (keys.next()) |key| allocator.free(key.*);
@@ -1608,7 +1608,7 @@ pub fn planMigration(
 
     var identities = IdentityTracker{ .plan = &plan, .db = .auth, .namespace = "" };
     defer identities.deinit(allocator);
-    const empty_users: std.StringHashMapUnmanaged(void) = .{};
+    const empty_users: std.StringHashMapUnmanaged(void) = .empty;
     const auth_ctx = RewriteContext{
         .hosted_domains = hosted_domains,
         .forced = forced,
@@ -1619,7 +1619,7 @@ pub fn planMigration(
 
     // Reference writers into one freed prepared key prefer the spelling that
     // is a real users row (bobref3: Bob over stale BOB).
-    var users_sources: std.StringHashMapUnmanaged(void) = .{};
+    var users_sources: std.StringHashMapUnmanaged(void) = .empty;
     defer {
         var keys = users_sources.keyIterator();
         while (keys.next()) |key| allocator.free(key.*);
@@ -1682,11 +1682,11 @@ fn appendOrderedNamespace(
     allocator: std.mem.Allocator,
     items: []const Rename,
     base: usize,
-    ordered: *std.ArrayListUnmanaged(usize),
+    ordered: *std.ArrayList(usize),
 ) !void {
     const n = items.len;
     if (n == 0) return;
-    var old_index: std.StringHashMapUnmanaged(usize) = .{};
+    var old_index: std.StringHashMapUnmanaged(usize) = .empty;
     defer old_index.deinit(allocator);
     try old_index.ensureTotalCapacity(allocator, @intCast(n));
     for (items, 0..) |rename, i| try old_index.put(allocator, rename.old_key, i);
@@ -1708,7 +1708,7 @@ fn appendOrderedNamespace(
         }
     }
 
-    var queue: std.ArrayListUnmanaged(usize) = .{};
+    var queue: std.ArrayList(usize) = .empty;
     defer queue.deinit(allocator);
     for (indegree, 0..) |degree, i| {
         if (degree == 0) try queue.append(allocator, i);
@@ -1727,7 +1727,7 @@ fn appendOrderedNamespace(
 }
 
 fn orderForDb(allocator: std.mem.Allocator, plan: *const Plan, db: Database) ![]usize {
-    var ordered: std.ArrayListUnmanaged(usize) = .{};
+    var ordered: std.ArrayList(usize) = .empty;
     errdefer ordered.deinit(allocator);
     var start: usize = 0;
     while (start < plan.renames.items.len) {
@@ -1750,7 +1750,7 @@ fn stateMatches(backend: anytype, allocator: std.mem.Allocator, key: []const u8,
 }
 
 fn clearState(backend: anytype, allocator: std.mem.Allocator) !void {
-    var keys: std.ArrayListUnmanaged([]u8) = .{};
+    var keys: std.ArrayList([]u8) = .empty;
     defer {
         for (keys.items) |key| allocator.free(key);
         keys.deinit(allocator);
@@ -1790,7 +1790,7 @@ fn applySingleDb(
 
     // Fetch source values before opening the write transaction, and retain
     // them through commit so the batch never references freed memory.
-    var values: std.ArrayListUnmanaged(?[]u8) = .{};
+    var values: std.ArrayList(?[]u8) = .empty;
     defer {
         for (values.items) |value| {
             if (value) |bytes| allocator.free(bytes);
@@ -1929,7 +1929,7 @@ fn applyGroupedDb(
             continue;
         }
 
-        var values: std.ArrayListUnmanaged(?[]u8) = .{};
+        var values: std.ArrayList(?[]u8) = .empty;
         defer {
             for (values.items) |value| {
                 if (value) |bytes| allocator.free(bytes);
@@ -2234,7 +2234,7 @@ fn entryMatchesRaw(
 }
 
 fn collectRawDeletions(
-    deletions: *std.ArrayListUnmanaged(Deletion),
+    deletions: *std.ArrayList(Deletion),
     allocator: std.mem.Allocator,
     db: Database,
     backend: anytype,
@@ -2273,7 +2273,7 @@ fn deleteRawDb(backend: anytype, deletions: []const Deletion, db: Database) !voi
     try batch.commit();
 }
 
-fn freeDeletions(deletions: *std.ArrayListUnmanaged(Deletion), allocator: std.mem.Allocator) void {
+fn freeDeletions(deletions: *std.ArrayList(Deletion), allocator: std.mem.Allocator) void {
     for (deletions.items) |deletion| allocator.free(deletion.key);
     deletions.deinit(allocator);
 }
@@ -2319,7 +2319,7 @@ pub fn deleteRawAccount(
         if (!owned) return error.UserNotFound;
     }
 
-    var deletions: std.ArrayListUnmanaged(Deletion) = .{};
+    var deletions: std.ArrayList(Deletion) = .empty;
     defer freeDeletions(&deletions, allocator);
     try collectRawDeletions(&deletions, allocator, .auth, auth, &.{ NS_USERS, NS_LOCKS }, raw, hosted_domains, raw_has_users);
     try collectRawDeletions(&deletions, allocator, .op, op, &.{
@@ -2342,7 +2342,7 @@ pub fn deleteRawAccount(
     try deleteRawDb(op, deletions.items, .op);
     try deleteRawDb(archive, deletions.items, .archive);
 
-    var remaining: std.ArrayListUnmanaged(Deletion) = .{};
+    var remaining: std.ArrayList(Deletion) = .empty;
     defer freeDeletions(&remaining, allocator);
     try collectRawDeletions(&remaining, allocator, .auth, auth, &.{ NS_USERS, NS_LOCKS }, raw, hosted_domains, raw_has_users);
     try collectRawDeletions(&remaining, allocator, .op, op, &.{
@@ -2420,7 +2420,7 @@ const SnapshotRow = struct {
 
 const Snapshot = struct {
     allocator: std.mem.Allocator,
-    rows: std.ArrayListUnmanaged(SnapshotRow) = .{},
+    rows: std.ArrayList(SnapshotRow) = .empty,
 
     fn deinit(self: *Snapshot) void {
         for (self.rows.items) |row| {

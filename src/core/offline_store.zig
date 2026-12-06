@@ -53,7 +53,7 @@ pub const OfflineMessage = struct {
 
 /// Offline message store — all pending messages in memory.
 pub const OfflineStore = struct {
-    messages: std.ArrayListUnmanaged(OfflineMessage),
+    messages: std.ArrayList(OfflineMessage),
     /// Arena allocator for string data.
     arena: std.heap.ArenaAllocator,
     /// Backing allocator (for ArrayListUnmanaged).

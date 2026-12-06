@@ -117,7 +117,7 @@ pub fn parseTlsaRdata(rdata: []const u8, alloc: std.mem.Allocator) !TlsaRecord {
 /// RFC 2782 / RFC 3597 section 4), and the whole name is at most 255
 /// wire octets (253 dotted). Anything else is error.InvalidDnsName.
 fn parseDnsName(data: []const u8, alloc: std.mem.Allocator) ![]const u8 {
-    var result = std.ArrayList(u8){};
+    var result: std.ArrayList(u8) = .empty;
     errdefer result.deinit(alloc);
     var pos: usize = 0;
     // The root terminator octet is charged up front: a well-formed name
@@ -171,7 +171,7 @@ pub fn resolveXmppTargets(
     srv_records: []const SrvRecord,
     direct_tls_records: []const SrvRecord,
 ) ![]ConnectionTarget {
-    var targets = std.ArrayList(ConnectionTarget){};
+    var targets: std.ArrayList(ConnectionTarget) = .empty;
     errdefer {
         for (targets.items) |t| alloc.free(t.host);
         targets.deinit(alloc);

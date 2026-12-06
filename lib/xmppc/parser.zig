@@ -121,12 +121,12 @@ pub const Parser = struct {
     // Features block
     in_features: bool = false,
     feats: stream.Features = .{},
-    mech_names: std.ArrayListUnmanaged([]const u8) = .{},
+    mech_names: std.ArrayList([]const u8) = .empty,
     in_mechanism: bool = false,
 
     // SASL stanza payloads (base64 text)
     sasl_kind: enum { none, auth, challenge, success, failure } = .none,
-    sasl_text: std.ArrayListUnmanaged(u8) = .{},
+    sasl_text: std.ArrayList(u8) = .empty,
     sasl_cond: []const u8 = "",
     sasl_challenge_buf: [SASL_RAW_MAX]u8 = undefined,
     sasl_challenge_len: usize = 0,
@@ -139,7 +139,7 @@ pub const Parser = struct {
     iq_is_session: bool = false,
     iq_is_error: bool = false,
     in_jid: bool = false,
-    jid_text: std.ArrayListUnmanaged(u8) = .{},
+    jid_text: std.ArrayList(u8) = .empty,
 
     // SM bare stanzas
     sm_kind: enum { none, enabled, resumed, failed } = .none,
@@ -181,14 +181,14 @@ pub const Parser = struct {
     // public StanzaChild slices only in finishStanza, once both backing
     // lists are final for the stanza (no realloc can move data under an
     // already-handed-out slice).
-    st_children_b: std.ArrayListUnmanaged(ChildBuilder) = .{},
-    st_attrs: std.ArrayListUnmanaged(Attribute) = .{},
-    st_children_out: std.ArrayListUnmanaged(StanzaChild) = .{},
+    st_children_b: std.ArrayList(ChildBuilder) = .empty,
+    st_attrs: std.ArrayList(Attribute) = .empty,
+    st_children_out: std.ArrayList(StanzaChild) = .empty,
     st_child_open: bool = false,
-    st_text: std.ArrayListUnmanaged(u8) = .{},
+    st_text: std.ArrayList(u8) = .empty,
     // Raw wire bytes of the open stanza, accumulated from the per-event
     // spans onReaderEvent is given; empty when spans are not supplied.
-    st_raw: std.ArrayListUnmanaged(u8) = .{},
+    st_raw: std.ArrayList(u8) = .empty,
     cur_span: ?[]const u8 = null,
 
     /// Set by the Session when the stream becomes active; bind1/sess1

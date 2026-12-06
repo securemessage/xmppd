@@ -1192,7 +1192,7 @@ test "Server: H4 a cross-worker message lands behind an existing offline tail" {
     target.stream.setBoundJid(.{ .local = "bob", .domain = "localhost" });
     session_lifecycle.deliverOfflineMessages(&server, target, &changes);
     _ = target.conn.flushSend() catch {};
-    var wire = std.ArrayList(u8){};
+    var wire: std.ArrayList(u8) = .empty;
     defer wire.deinit(allocator);
     var buf: [4096]u8 = undefined;
     while (true) {
@@ -1413,7 +1413,7 @@ test "Server: attribute-limit S2S message with a materialized binding is held of
     // The ingress reader accepts the 64 attributes on the original root:
     // from/to/type/id plus 60 extension attributes. Namespace reconstruction
     // then materializes the inherited ext binding as attribute 65.
-    var stanza_builder: std.ArrayList(u8) = .{};
+    var stanza_builder: std.ArrayList(u8) = .empty;
     defer stanza_builder.deinit(allocator);
     try stanza_builder.appendSlice(allocator, "<message from='carol@example.com/res' to='bob@localhost' type='chat' id='boundary-1'");
     for (0..60) |i| {
@@ -2740,7 +2740,7 @@ test "S2S: attribute-limit stanza keeps facts across a cross-worker hop" {
     _ = try sm.bind(0, w0.sessionToken(6), "bob", "localhost", "phone");
     sm.setPresenceAvailable("bob", "localhost", "phone", true);
 
-    var stanza_builder: std.ArrayList(u8) = .{};
+    var stanza_builder: std.ArrayList(u8) = .empty;
     defer stanza_builder.deinit(allocator);
     try stanza_builder.appendSlice(allocator, "<message from='carol@example.com/res' to='bob@localhost' type='chat' id='boundary-cross'");
     for (0..60) |i| {

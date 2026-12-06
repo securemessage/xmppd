@@ -176,7 +176,7 @@ pub fn ArchiveStore(comptime Backend: type) type {
             var iter = try self.db.iterator(NS_MESSAGES, prefix);
             defer iter.deinit();
 
-            var keys_to_delete = std.ArrayListUnmanaged([]u8){};
+            var keys_to_delete: std.ArrayList([]u8) = .empty;
             defer {
                 for (keys_to_delete.items) |k| self.allocator.free(k);
                 keys_to_delete.deinit(self.allocator);
@@ -224,7 +224,7 @@ pub fn ArchiveStore(comptime Backend: type) type {
             defer self.allocator.free(prefix);
 
             const Hit = struct { ts: u64, stanza_id: []u8 };
-            var hits = std.ArrayListUnmanaged(Hit){};
+            var hits: std.ArrayList(Hit) = .empty;
             defer {
                 for (hits.items) |hit| self.allocator.free(hit.stanza_id);
                 hits.deinit(self.allocator);
@@ -281,7 +281,7 @@ pub fn ArchiveStore(comptime Backend: type) type {
             }
 
             // Fetch the actual stanzas
-            var messages = std.ArrayListUnmanaged(ArchivedMessage){};
+            var messages: std.ArrayList(ArchivedMessage) = .empty;
             for (hits.items) |hit| {
                 const primary_key = try self.buildPrimaryKey(owner, hit.ts, hit.stanza_id);
                 defer self.allocator.free(primary_key);
@@ -298,7 +298,7 @@ pub fn ArchiveStore(comptime Backend: type) type {
         }
 
         fn collectResults(self: *Self, iter: *Backend.Iterator, owner: []const u8, opts: QueryOptions) !QueryResult {
-            var messages = std.ArrayListUnmanaged(ArchivedMessage){};
+            var messages: std.ArrayList(ArchivedMessage) = .empty;
             var skipping = opts.after_id != null;
             var count: u32 = 0;
             var complete = true;

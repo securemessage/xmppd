@@ -71,7 +71,7 @@ pub fn querySrv(alloc: std.mem.Allocator, name: []const u8) ![]dns.SrvRecord {
     const answer_count: usize = @intCast(c.ns_msg_count(msg, c.ns_s_an));
     if (answer_count == 0) return &.{};
 
-    var results = std.ArrayList(dns.SrvRecord){};
+    var results: std.ArrayList(dns.SrvRecord) = .empty;
     errdefer {
         for (results.items) |item| alloc.free(item.target);
         results.deinit(alloc);
@@ -137,7 +137,7 @@ pub fn queryTlsa(alloc: std.mem.Allocator, port: u16, hostname: []const u8) ![]d
     const answer_count: usize = @intCast(c.ns_msg_count(msg, c.ns_s_an));
     if (answer_count == 0) return &.{};
 
-    var results = std.ArrayList(dns.TlsaRecord){};
+    var results: std.ArrayList(dns.TlsaRecord) = .empty;
     errdefer {
         for (results.items) |item| alloc.free(item.association_data);
         results.deinit(alloc);

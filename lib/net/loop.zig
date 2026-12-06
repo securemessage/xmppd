@@ -1969,9 +1969,9 @@ test "Loop: dirty list invariants hold across a random op mix" {
 
     var rng = std.Random.DefaultPrng.init(0xD1817);
     const r = rng.random();
-    var live: std.ArrayListUnmanaged(Handle) = .{};
+    var live: std.ArrayList(Handle) = .empty;
     defer live.deinit(std.testing.allocator);
-    var peers: std.ArrayListUnmanaged(posix.fd_t) = .{};
+    var peers: std.ArrayList(posix.fd_t) = .empty;
     defer {
         for (peers.items) |fd| posix.close(fd);
         peers.deinit(std.testing.allocator);

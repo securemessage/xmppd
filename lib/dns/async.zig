@@ -248,7 +248,7 @@ const Job = struct {
     /// cannot use DANE (plain transports) skip them entirely.
     want_tlsa: bool = false,
 
-    srv_list: std.ArrayListUnmanaged(SrvEnt) = .{},
+    srv_list: std.ArrayList(SrvEnt) = .empty,
     srv_pos: usize = 0,
     /// A fallback address query that hard-failed (timeout, SERVFAIL):
     /// when neither family yields an address this decides between
@@ -279,10 +279,10 @@ const Job = struct {
     tries: u8 = 0,
     use_tcp: bool = false,
     tcp_fd: posix.fd_t = -1,
-    tcp_buf: std.ArrayListUnmanaged(u8) = .{},
+    tcp_buf: std.ArrayList(u8) = .empty,
     /// Outbound TCP frame staged once and flushed incrementally;
     /// tcp_connected marks whether connect() has completed.
-    tcp_out: std.ArrayListUnmanaged(u8) = .{},
+    tcp_out: std.ArrayList(u8) = .empty,
     tcp_out_pos: usize = 0,
     tcp_connected: bool = false,
     /// Per-socket nonce stamped into TCP knote udata: close() then
@@ -307,7 +307,7 @@ const Job = struct {
     /// stays on `jobs`, so the refresh-only reclaim must not free it.
     answering: bool = false,
 
-    targets: std.ArrayListUnmanaged(Target) = .{},
+    targets: std.ArrayList(Target) = .empty,
 };
 
 const SrvEnt = struct {
@@ -365,7 +365,7 @@ const OwnerEnt = struct {
     exp_list: enum(u2) { none, wheel, stale } = .none,
     /// The absolute expiry second the owner is filed under.
     exp_sec: i64 = 0,
-    types: std.ArrayListUnmanaged(*TypeEnt) = .{},
+    types: std.ArrayList(*TypeEnt) = .empty,
     bytes: usize = 0,
     /// Rate limiter for the stale-serve log line, per owner name;
     /// minInt so the first serve always logs, even at low uptime.
@@ -402,7 +402,7 @@ pub const Resolver = struct {
     /// Path read once at init; a field so tests can point at a fixture
     /// instead of the host resolver configuration.
     resolv_conf_path: []const u8 = "/etc/resolv.conf",
-    jobs: std.ArrayListUnmanaged(*Job) = .{},
+    jobs: std.ArrayList(*Job) = .empty,
     /// Slot table for event udata: a queued deadline or TCP socket
     /// event carries (gen, slot) so a job freed by an earlier event in
     /// the same kevent batch is recognized as stale and never touched.
@@ -418,7 +418,7 @@ pub const Resolver = struct {
     /// intrusive owner LRU (MRU head) and the accounted byte total.
     /// Bounded by CACHE_ENTRIES_MAX and CACHE_BYTES_MAX; a hit hashes
     /// a stack-folded name and never allocates (ADR-13, RFC 8767).
-    owners: std.StringHashMapUnmanaged(*OwnerEnt) = .{},
+    owners: std.StringHashMapUnmanaged(*OwnerEnt) = .empty,
     /// Owner removals since the last in-place rehash: std's map
     /// deletes by tombstone and never reclaims them on put, so probe
     /// lengths grow under churn until rehash clears them.
@@ -439,7 +439,7 @@ pub const Resolver = struct {
     evict_scans: usize = 0,
     /// Requests queued behind a full in-flight set; promoted FIFO as
     /// jobs complete.
-    wait_queue: std.ArrayListUnmanaged(WaitEnt) = .{},
+    wait_queue: std.ArrayList(WaitEnt) = .empty,
     /// Whole-chain deadline for resolve() jobs; a field so tests can
     /// shrink it instead of sleeping ten seconds.
     chain_deadline_ms: i64 = CHAIN_DEADLINE_MS,
@@ -2578,7 +2578,7 @@ pub const Resolver = struct {
                 self.emitAndAdvance(job, &.{}, .absent);
             },
             .tlsa => {
-                var tlsa_recs: std.ArrayList(dns.TlsaRecord) = .{};
+                var tlsa_recs: std.ArrayList(dns.TlsaRecord) = .empty;
                 defer {
                     for (tlsa_recs.items) |r| self.alloc.free(r.association_data);
                     tlsa_recs.deinit(self.alloc);
@@ -2598,7 +2598,7 @@ pub const Resolver = struct {
                 self.emitAndAdvance(job, tlsa_recs.items, status);
             },
             .fallback_tlsa => {
-                var tlsa_recs: std.ArrayList(dns.TlsaRecord) = .{};
+                var tlsa_recs: std.ArrayList(dns.TlsaRecord) = .empty;
                 defer {
                     for (tlsa_recs.items) |r| self.alloc.free(r.association_data);
                     tlsa_recs.deinit(self.alloc);
@@ -3260,7 +3260,7 @@ const FakeDns = struct {
             return 12 + qlen;
         }
 
-        var answers: std.ArrayListUnmanaged(u8) = .{};
+        var answers: std.ArrayList(u8) = .empty;
         var ancount: u16 = 0;
         if ((q.qtype == wire.TYPE_A or q.qtype == wire.TYPE_AAAA) and self.a_silent.load(.monotonic)) return 0;
         if (q.qtype == wire.TYPE_SRV and self.srv_silent.load(.monotonic)) return 0;
@@ -3408,7 +3408,7 @@ const FakeDns = struct {
 
         var nscount: u16 = 0;
         var arcount: u16 = 0;
-        var extra: std.ArrayListUnmanaged(u8) = .{};
+        var extra: std.ArrayList(u8) = .empty;
         if (q.qtype == wire.TYPE_A and self.poison_sections.load(.monotonic)) {
             // Authority SOA whose rdata is opaque to the filter, plus an
             // additional A record for an owner the query never asked
@@ -3502,7 +3502,7 @@ fn encLen(name: []const u8) usize {
     return len;
 }
 
-fn appendEncodedName(alloc: std.mem.Allocator, list: *std.ArrayListUnmanaged(u8), name: []const u8) void {
+fn appendEncodedName(alloc: std.mem.Allocator, list: *std.ArrayList(u8), name: []const u8) void {
     var it = std.mem.splitScalar(u8, name, '.');
     while (it.next()) |lbl| {
         list.append(alloc, @intCast(lbl.len)) catch return;
@@ -3523,14 +3523,14 @@ fn appendEncodedNameTo(out: []u8, off: *usize, name: []const u8) void {
     off.* += 1;
 }
 
-fn appendAnswerHdr(a: std.mem.Allocator, list: *std.ArrayListUnmanaged(u8), rtype: u16, ttl: u32, rdlen: usize) void {
+fn appendAnswerHdr(a: std.mem.Allocator, list: *std.ArrayList(u8), rtype: u16, ttl: u32, rdlen: usize) void {
     list.appendSlice(a, &.{ 0xC0, 0x0C }) catch return;
     appendAnswerTail(a, list, rtype, ttl, rdlen);
 }
 
 /// The type/class/ttl/rdlen tail of a resource record, when the owner
 /// name was already emitted (a pointer or an encoded name).
-fn appendAnswerTail(a: std.mem.Allocator, list: *std.ArrayListUnmanaged(u8), rtype: u16, ttl: u32, rdlen: usize) void {
+fn appendAnswerTail(a: std.mem.Allocator, list: *std.ArrayList(u8), rtype: u16, ttl: u32, rdlen: usize) void {
     list.appendSlice(a, std.mem.asBytes(&std.mem.nativeToBig(u16, rtype))) catch return;
     list.appendSlice(a, std.mem.asBytes(&std.mem.nativeToBig(u16, 1))) catch return;
     list.appendSlice(a, std.mem.asBytes(&std.mem.nativeToBig(u32, ttl))) catch return;
@@ -8851,7 +8851,7 @@ test "dns-async: resolv.conf keywords only count at line start" {
 test "dns-async: a nameserver past the first kilobyte is still found" {
     var tmp = std.testing.tmpDir(.{});
     defer tmp.cleanup();
-    var conf: std.ArrayListUnmanaged(u8) = .{};
+    var conf: std.ArrayList(u8) = .empty;
     defer conf.deinit(std.testing.allocator);
     for (0..40) |_| {
         conf.appendSlice(std.testing.allocator, "# padding comment line padding padding padding\n") catch unreachable;
@@ -9118,7 +9118,7 @@ test "dns-async: a real TLSA send failure in finishTarget is lookup_failed" {
     // Every stage before TLSA is answered from cache, so the only
     // wire send is the TLSA query, and it fails for real.
     r.cacheInsert("_xmpps-client._tcp.svc.test", KIND_SRV, &.{}, .nodata, 60);
-    var rdata: std.ArrayListUnmanaged(u8) = .{};
+    var rdata: std.ArrayList(u8) = .empty;
     defer rdata.deinit(std.testing.allocator);
     try rdata.appendSlice(std.testing.allocator, &.{ 0, 10, 0, 100, 0x14, 0x76 });
     appendEncodedName(std.testing.allocator, &rdata, "t.test");
@@ -9151,7 +9151,7 @@ test "dns-async: an over-long per-target TLSA owner is absent" {
     // exist, so the per-target status is absent, never lookup_failed.
     const long_host = "a" ** 63 ++ "." ++ "b" ** 63 ++ "." ++ "c" ** 63 ++ "." ++ "d" ** 50 ++ ".test";
     r.cacheInsert("_xmpps-client._tcp.svc.test", KIND_SRV, &.{}, .nodata, 60);
-    var rdata: std.ArrayListUnmanaged(u8) = .{};
+    var rdata: std.ArrayList(u8) = .empty;
     defer rdata.deinit(std.testing.allocator);
     try rdata.appendSlice(std.testing.allocator, &.{ 0, 10, 0, 100, 0x14, 0x76 });
     appendEncodedName(std.testing.allocator, &rdata, long_host);
@@ -9184,9 +9184,9 @@ test "dns-async: an over-long SRV target is skipped for the good one" {
     const long_host = "x" ** 63 ++ "." ++ "y" ** 63 ++ "." ++ "z" ** 63 ++ "." ++ "w" ** 63 ++ "." ++ "v" ** 30;
     try std.testing.expect(long_host.len > 280);
     r.cacheInsert("_xmpps-client._tcp.svc.test", KIND_SRV, &.{}, .nodata, 60);
-    var bad_rdata: std.ArrayListUnmanaged(u8) = .{};
+    var bad_rdata: std.ArrayList(u8) = .empty;
     defer bad_rdata.deinit(std.testing.allocator);
-    var good_rdata: std.ArrayListUnmanaged(u8) = .{};
+    var good_rdata: std.ArrayList(u8) = .empty;
     defer good_rdata.deinit(std.testing.allocator);
     // RFC 2782 sorts the lower priority first, so the dead target is
     // the one tried before srv.test.

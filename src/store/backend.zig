@@ -331,7 +331,7 @@ pub const MemoryBackend = struct {
 
     pub const WriteBatch = struct {
         backend: *Self,
-        ops: std.ArrayListUnmanaged(BatchOp),
+        ops: std.ArrayList(BatchOp),
         /// End attempts so far (commit or abort). abort() after a commit
         /// attempt is a no-op (S9); the count keeps a guard violation
         /// observable instead of a silent double free.
@@ -889,7 +889,7 @@ const Decl = struct {
 /// The scan is textual and bounded to one file: no type inference, no
 /// cross-file lookup, and no tracking of later assignments.
 fn collectDecls(text: []const u8, allocator: std.mem.Allocator) !std.ArrayList(Decl) {
-    var decls = std.ArrayList(Decl){};
+    var decls: std.ArrayList(Decl) = .empty;
     errdefer decls.deinit(allocator);
     var depth: isize = 0;
     var i: usize = 0;

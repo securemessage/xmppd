@@ -87,7 +87,7 @@ pub fn buildQuery(buf: []u8, id: u16, qname: []const u8, qtype: u16) !usize {
 /// (0xC0) jumps are followed WITHOUT advancing the outer cursor.
 /// Names exceeding 255 bytes decoded are rejected.
 pub fn decompressName(msg: []const u8, offset: usize, alloc: std.mem.Allocator) !struct { name: []const u8, next: usize } {
-    var out = std.ArrayList(u8){};
+    var out: std.ArrayList(u8) = .empty;
     errdefer out.deinit(alloc);
 
     var cursor = offset;

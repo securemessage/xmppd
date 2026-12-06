@@ -970,7 +970,7 @@ test "Resolver: concurrent first logins for one localpart bind exactly one" {
 /// ever write oidc_identities rows through the store.
 const WriteSpy = struct {
     inner: backend_mod.MemoryBackend,
-    writes: std.ArrayListUnmanaged([]const u8) = .empty,
+    writes: std.ArrayList([]const u8) = .empty,
 
     const Self = @This();
 

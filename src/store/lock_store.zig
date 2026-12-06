@@ -156,7 +156,7 @@ pub fn LockStore(comptime Backend: type) type {
         /// `out` (caller frees each key and the list). Records
         /// `legacy_free` when the whole namespace is canonical so later
         /// misses skip this scan.
-        fn legacyFindAll(self: *Self, allocator: std.mem.Allocator, canon: []const u8, out: *std.ArrayListUnmanaged([]u8)) !void {
+        fn legacyFindAll(self: *Self, allocator: std.mem.Allocator, canon: []const u8, out: *std.ArrayList([]u8)) !void {
             var legacy_any = false;
             var it = try self.backend.iterator(NAMESPACE, "");
             defer it.deinit();
@@ -184,7 +184,7 @@ pub fn LockStore(comptime Backend: type) type {
                 // A fold-equal legacy row is the same lock; without this
                 // lookup it reads as unlocked (S3).
                 if (self.legacy_free) return null;
-                var legacy_keys: std.ArrayListUnmanaged([]u8) = .{};
+                var legacy_keys: std.ArrayList([]u8) = .empty;
                 defer {
                     for (legacy_keys.items) |k| allocator.free(k);
                     legacy_keys.deinit(allocator);
@@ -230,7 +230,7 @@ pub fn LockStore(comptime Backend: type) type {
             // Every fold-equal legacy row is the same lock under a pre-fold
             // key: remove all of them, or a survivor still reads as locked.
             if (!self.legacy_free) {
-                var legacy_keys: std.ArrayListUnmanaged([]u8) = .{};
+                var legacy_keys: std.ArrayList([]u8) = .empty;
                 defer {
                     for (legacy_keys.items) |k| allocator.free(k);
                     legacy_keys.deinit(allocator);
@@ -250,7 +250,7 @@ pub fn LockStore(comptime Backend: type) type {
         /// write still enforces such rows through the legacy lookup. When a
         /// canonical and a legacy row collide, the canonical row stays.
         pub fn migrateLegacyKeys(self: *Self, allocator: std.mem.Allocator) !void {
-            var legacy: std.ArrayListUnmanaged([]const u8) = .{};
+            var legacy: std.ArrayList([]const u8) = .empty;
             defer {
                 for (legacy.items) |k| allocator.free(k);
                 legacy.deinit(allocator);
