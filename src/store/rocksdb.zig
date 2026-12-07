@@ -394,7 +394,7 @@ pub const RocksDbBackend = struct {
         claim_held: bool = false,
         /// Keys this batch claimed through putIfAbsent (c_allocator dupes;
         /// freed by releaseClaims). Bounded by max_claims_per_batch.
-        claimed: std.ArrayListUnmanaged(Claimed) = .empty,
+        claimed: std.ArrayList(Claimed) = .empty,
         /// Test-only fault hook (S9): the commit fails the way a RocksDB
         /// write error does, without driving the C layer.
         fail_commit: bool = false,

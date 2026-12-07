@@ -256,7 +256,7 @@ pub fn main() !void {
     // Register N sessions (one per client). N>1 gets per-session resources so
     // the rig sees N distinct bind results on one loop.
     engine.setEventHandler(onEvent, null);
-    var idxs = std.ArrayList(Handle){};
+    var idxs: std.ArrayList(Handle) = .empty;
     defer idxs.deinit(std.heap.page_allocator);
     for (0..o.count) |i| {
         const res: []const u8 = if (o.count == 1) o.resource else blk: {

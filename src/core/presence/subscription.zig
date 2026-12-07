@@ -15,7 +15,7 @@ const muc_actor = @import("../muc/actor.zig");
 /// serving a stale subscriber list (cross-worker presence broadcast was
 /// silently skipped: e2e-subscription Test 7 at workers>1).
 pub fn invalidateSubCache(self: *Server, bare_jid: []const u8) void {
-    self.sub_cache.invalidate(sub_cache_mod.hashBareJid(bare_jid));
+    self.sub_cache.invalidate(bare_jid);
     const wc = muc_actor.getWorkerCount(self);
     if (wc <= 1) return;
     var w: u16 = 0;

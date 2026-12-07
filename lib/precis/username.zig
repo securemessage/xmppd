@@ -458,7 +458,7 @@ test "xmppLocalpart: 1023-octet boundary is measured after preparation" {
 }
 
 test "usernameCaseMapped: sigma, no final-sigma rule" {
-    // zed's expected values: U+03A3 always maps to U+03C3.
+    // U+03A3 always maps to U+03C3, in every position.
     try expectUsername("\u{03BF}\u{03B4}\u{03BF}\u{03C3}", "\u{039F}\u{0394}\u{039F}\u{03A3}");
     try expectUsername("\u{03B1}\u{03C3}", "\u{0391}\u{03A3}");
     try expectUsername("\u{03C3}\u{03B1}", "\u{03A3}\u{0391}");

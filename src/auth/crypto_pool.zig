@@ -1,8 +1,8 @@
-//! # Crypto Pool: offload PBKDF2/Argon2id from the auth event loop (T121)
+//! # Crypto Pool: offload PBKDF2 from the auth event loops (T121)
 //!
-//! The auth daemon's event loop is single-threaded; PBKDF2 (and eventually
-//! Argon2id) blocks every other IPC request while deriving. This pool moves
-//! derivation onto a fixed set of worker threads.
+//! A PBKDF2 derive run on an auth lane's event loop would block every other
+//! IPC request on that lane. This pool moves derivation onto a fixed set of
+//! worker threads shared by all lanes.
 //!
 //! ## Discipline
 //!

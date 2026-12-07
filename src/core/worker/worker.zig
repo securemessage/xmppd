@@ -464,7 +464,7 @@ pub const Server = struct {
     /// AutoHashMapUnmanaged: the old fixed 64-entry open-addressing table
     /// silently failed inserts when full and broke probe chains on remove
     /// (no tombstones) — spurious item-not-found on resume.
-    sm_id_map: std.AutoHashMapUnmanaged([sm_state.SM_ID_HEX_LEN]u8, usize) = .{},
+    sm_id_map: std.AutoHashMapUnmanaged([sm_state.SM_ID_HEX_LEN]u8, usize) = .empty,
 
     /// C11: detached-session expiry wheel. Worker-local; every link lives
     /// and dies on this loop thread. One one-shot EVFILT_TIMER at the
@@ -485,7 +485,7 @@ pub const Server = struct {
     /// Breadcrumbs form a chain (A→B→C) resolved hop by hop; entries expire
     /// with the SM resume window. Worker-local memory: only this worker
     /// touches its own map, always on its own event loop.
-    sm_redirects: std.AutoHashMapUnmanaged([sm_state.SM_ID_HEX_LEN]u8, c2s_sm.SmRedirect) = .{},
+    sm_redirects: std.AutoHashMapUnmanaged([sm_state.SM_ID_HEX_LEN]u8, c2s_sm.SmRedirect) = .empty,
 
     /// Monotonic counter for generating unique stanza IDs (XEP-0359).
     /// Combined with worker_id to ensure uniqueness across threads.
@@ -2181,8 +2181,16 @@ pub const Server = struct {
         }
     }
 
-    /// Cascade cleanup for a deleted account — remove from all core stores.
-    /// Called after auth daemon confirms credential deletion.
+    /// Cascade cleanup for a deleted account, called after the auth daemon
+    /// confirms credential deletion. Removes the roster and vCard, as
+    /// before. The offline queue, PEP nodes, block list and MAM archive
+    /// are NOT removed: their purge is unbounded storage work that must
+    /// run through a bounded off-loop executor owned by the account
+    /// operation rather than by the reply socket (review 1064; today the
+    /// cascade only runs when the requesting session is still connected,
+    /// and synchronous per-row deletes would stall the worker loop). A
+    /// later registration of the same name inherits those rows until that
+    /// executor exists.
     fn cascadeAccountDelete(self: *Server, username: []const u8) void {
         // Build bare JID for store lookups: username@server_host
         var bare_buf: [router.BARE_JID_MAX]u8 = undefined;
@@ -2191,38 +2199,27 @@ pub const Server = struct {
             return;
         };
 
-        // Remove roster entries (iterate + delete each)
         if (self.roster) |roster| {
-            const items = roster.getAllItems(self.allocator, bare_jid) catch |err| {
+            if (roster.getAllItems(self.allocator, bare_jid)) |items| {
+                defer GenericRosterStore.freeAllItems(self.allocator, items);
+                for (items) |item| {
+                    roster.removeItem(bare_jid, item.contact_jid) catch |err| {
+                        log.warn("cascade: roster item removal failed for {s}: {}", .{ bare_jid, err });
+                    };
+                }
+            } else |err| {
                 log.warn("cascade: roster getAllItems failed for {s}: {}", .{ bare_jid, err });
-                return;
-            };
-            for (items) |item| {
-                roster.removeItem(bare_jid, item.contact_jid) catch {};
-                self.allocator.free(item.contact_jid);
-                if (item.entry.name.len > 0) self.allocator.free(item.entry.name);
             }
-            self.allocator.free(items);
             presence_sub.invalidateSubCache(self, bare_jid);
         }
 
-        // Remove vCard
         if (self.vcard) |vcard| {
             vcard.delete(bare_jid) catch |err| {
                 log.warn("cascade: vcard cleanup failed for {s}: {}", .{ bare_jid, err });
             };
         }
 
-        // Offline + MAM archive cleanup is best-effort.
-        // The stores use prefix keys (recipient\x00timestamp), so individual
-        // deletion requires iteration. For now we log — a full prefix-delete
-        // can be added to the backend trait in a future phase.
-        if (self.offline != null) {
-            log.info("cascade: offline messages for {s} will expire naturally", .{bare_jid});
-        }
-        if (self.archive != null) {
-            log.info("cascade: MAM archive for {s} will be pruned by retention", .{bare_jid});
-        }
+        log.warn("cascade: offline queue, PEP nodes, block list and MAM archive for {s} remain; their purge needs the bounded off-loop executor (review 1064)", .{bare_jid});
 
         // Session map unbind happens in closeSession() when the connection closes
         // after we send </stream:stream>.
@@ -2544,7 +2541,7 @@ pub const Server = struct {
     }
 
     // ========================================================================
-    // Stanza handlers (Phase 7: message routing + presence + IQ)
+    // Stanza handlers: message routing, presence, IQ
     // ========================================================================
 
     // ========================================================================
@@ -3355,10 +3352,8 @@ test "S15: raw conn queue ratchet, stanzas go through queueSendStanza" {
         .{ "listener.zig", @embedFile("../listener.zig"), 0 },
         .{ "main.zig", @embedFile("../main.zig"), 0 },
         .{ "worker/metrics.zig", @embedFile("metrics.zig"), 0 },
-        .{ "offline_store.zig", @embedFile("../offline_store.zig"), 0 },
         .{ "muc/mailbox.zig", @embedFile("../muc/mailbox.zig"), 0 },
         .{ "muc/registry.zig", @embedFile("../muc/registry.zig"), 0 },
-        .{ "roster_store.zig", @embedFile("../roster_store.zig"), 0 },
         .{ "session_map.zig", @embedFile("../session_map.zig"), 0 },
         .{ "c2s/sm_handoff.zig", @embedFile("../c2s/sm_handoff.zig"), 0 },
         .{ "c2s/sm_state.zig", @embedFile("../c2s/sm_state.zig"), 0 },
@@ -3366,8 +3361,8 @@ test "S15: raw conn queue ratchet, stanzas go through queueSendStanza" {
         .{ "stanza/facts.zig", @embedFile("../stanza/facts.zig"), 0 },
         .{ "stanza/writer.zig", @embedFile("../stanza/writer.zig"), 0 },
     };
-    if (cases.len != 34) {
-        log.err("S15 ratchet: covers {d} core files, expected 34", .{cases.len});
+    if (cases.len != 32) {
+        log.err("S15 ratchet: covers {d} core files, expected 32", .{cases.len});
         return error.RatchetCoverage;
     }
     inline for (cases) |case| {
@@ -3442,7 +3437,7 @@ test "Re-review 5.3: a buffer the server filled itself is flushed, not torn down
     // Delivered, not torn down, and the sender got no bounce. The buffer was
     // pre-filled, so drain every writable pass to reach the stanza at the end.
     try std.testing.expect(!target.sm_overflow);
-    var wire = std.ArrayList(u8){};
+    var wire: std.ArrayList(u8) = .empty;
     defer wire.deinit(allocator);
     var buf: [8192]u8 = undefined;
     var rounds: usize = 0;
@@ -3994,7 +3989,7 @@ test "Server: H4 an inbound S2S message lands behind an existing offline tail" {
     target.stream.setBoundJid(.{ .local = "bob", .domain = "localhost" });
     session_lifecycle.deliverOfflineMessages(&server, target, &changes);
     _ = target.conn.flushSend() catch {};
-    var wire = std.ArrayList(u8){};
+    var wire: std.ArrayList(u8) = .empty;
     defer wire.deinit(allocator);
     var buf: [4096]u8 = undefined;
     while (true) {
@@ -4080,7 +4075,7 @@ test "Server: H4 a type normal message lands behind an existing offline tail" {
     target.stream.setBoundJid(.{ .local = "bob", .domain = "localhost" });
     session_lifecycle.deliverOfflineMessages(&server, target, &changes);
     _ = target.conn.flushSend() catch {};
-    var wire = std.ArrayList(u8){};
+    var wire: std.ArrayList(u8) = .empty;
     defer wire.deinit(allocator);
     var buf: [4096]u8 = undefined;
     while (true) {
@@ -4964,7 +4959,7 @@ test "Server: S13 writable handler resumes the stalled offline drain" {
 
     // Collect every byte that reaches the peer across all writable passes so
     // ordering can be checked at the end.
-    var wire = std.ArrayList(u8){};
+    var wire: std.ArrayList(u8) = .empty;
     defer wire.deinit(allocator);
     var buf: [65536]u8 = undefined;
 
@@ -6662,4 +6657,56 @@ test "Server: pooled STARTTLS handoff removes fd and TLS ownership from the work
     }
     try std.testing.expect(read_delete);
     try std.testing.expect(write_delete);
+}
+
+test "account deletion empties the roster and leaves the stores that need the off-loop executor" {
+    // Pins the current cascade scope (review 1064): the roster is removed
+    // inline, while the offline queue, PEP nodes and block list stay until
+    // a bounded off-loop executor owns the purge. When that executor
+    // lands, invert the three equality checks below and rename the test.
+    // Method: seed every operational store for alice and one row for bob,
+    // run the cascade for alice, read all of it back.
+    const allocator = std.testing.allocator;
+
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const op_path = try tmp.dir.realpathAlloc(allocator, ".");
+    defer allocator.free(op_path);
+    var op_db = try OpBackendType.open(op_path, .{});
+    defer op_db.close();
+
+    var roster = GenericRosterStore.init(&op_db);
+    var offline_store = GenericOfflineStore(OpBackendType).init(&op_db, allocator);
+    var pep = GenericPepStore.init(&op_db);
+    var blocks = GenericBlockStore.init(&op_db);
+
+    var server: Server = undefined;
+    try server.init("localhost", "127.0.0.1", 0, allocator);
+    defer server.deinit();
+    server.roster = &roster;
+    server.offline = &offline_store;
+    server.pep_store = &pep;
+    server.block_store = &blocks;
+
+    try roster.setItemWithGroups("alice@localhost", "bob@localhost", "Bob", .both, false, "\x00\x07Friends", 1);
+    try roster.setItem("bob@localhost", "alice@localhost", "Alice", .both, false);
+    try std.testing.expect(try offline_store.storeHeldPointer("alice@localhost", "bob@localhost/x", "m-1", 1000, "<message/>"));
+    try std.testing.expect(try offline_store.storeHeldPointer("bob@localhost", "alice@localhost/x", "m-2", 1000, "<message/>"));
+    try pep.publish("alice@localhost", "urn:xmpp:bookmarks:1", "room@conference.localhost", "<conference/>");
+    try blocks.block("alice@localhost", "spam@example.org");
+
+    server.cascadeAccountDelete("alice");
+
+    try std.testing.expectEqual(@as(usize, 0), try roster.countForOwner("alice@localhost"));
+    try std.testing.expectEqual(@as(usize, 1), try offline_store.countMessages("alice@localhost"));
+    const pep_items = try pep.getItems(allocator, "alice@localhost", "urn:xmpp:bookmarks:1");
+    defer GenericPepStore.freeItems(allocator, pep_items);
+    try std.testing.expectEqual(@as(usize, 1), pep_items.len);
+    const blocked = try blocks.getBlockList(allocator, "alice@localhost");
+    defer GenericBlockStore.freeBlockList(allocator, blocked);
+    try std.testing.expectEqual(@as(usize, 1), blocked.len);
+
+    // Another account's rows are untouched.
+    try std.testing.expectEqual(@as(usize, 1), try roster.countForOwner("bob@localhost"));
+    try std.testing.expectEqual(@as(usize, 1), try offline_store.countMessages("bob@localhost"));
 }

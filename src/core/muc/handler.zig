@@ -1,7 +1,9 @@
 //! # MUC Handler — Multi-User Chat (XEP-0045)
 //!
 //! Handles MUC presence (join/part), groupchat messages (fan-out), and
-//! admin IQ commands (kick/ban). Imported by server.zig.
+//! admin IQ commands by role (kick, voice grant and revoke). Affiliation
+//! changes other than the owner set at room creation are not implemented;
+//! a stored outcast affiliation is enforced at join.
 //!
 //! ## Entry Points
 //!
@@ -692,7 +694,7 @@ pub fn handleRoomDiscoInfo(
     queueStanzaOrDrop(session, reply_xml, "room disco#info reply");
 }
 
-/// Handle MUC admin IQ (kick/ban/voice).
+/// Handle a MUC admin IQ that changes a role: kick, voice revoke, voice grant.
 /// Processes <query xmlns='...muc#admin'><item nick='...' role='none'/></query>
 /// Routes to owning worker if the room is not on this worker's shard.
 pub fn handleMucAdminIq(
@@ -738,7 +740,7 @@ pub fn handleMucAdminIq(
         return;
     };
 
-    // Verify requester is moderator+ (for kick) or admin+ (for ban)
+    // The requester must be a moderator, an admin or an owner.
     const req_jid = session.stream.boundFull();
     const requester_idx = room.findByRealJid(req_jid) orelse {
         sendIqErrorFromRoom(server, session, room_jid, iq_id, "not-allowed", changes);
@@ -746,7 +748,6 @@ pub fn handleMucAdminIq(
     };
     const requester = room.occupants[requester_idx].?;
 
-    // For MVP: only moderators can kick, only admins can ban
     if (requester.role != .moderator and requester.affiliation != .admin and requester.affiliation != .owner) {
         sendIqErrorFromRoom(server, session, room_jid, iq_id, "forbidden", changes);
         return;
@@ -3721,7 +3722,7 @@ test "T256: remote-join twin collapses onto the existing occupant" {
 /// Payloads point into reusable queue slots, so they are copied.
 const StanzaCollector = struct {
     allocator: std.mem.Allocator,
-    stanzas: std.ArrayList([]const u8) = .{},
+    stanzas: std.ArrayList([]const u8) = .empty,
 
     fn deinit(self: *StanzaCollector) void {
         for (self.stanzas.items) |s| self.allocator.free(s);
@@ -4014,9 +4015,8 @@ test "S16: local delivery refuses a stale session generation" {
 }
 
 // H5 keeps the slow-reader teardown for a buffer that is genuinely full, so
-// the loss still happens for an occupant whose queue is full. Review 131 and
-// 160 asked for the first fan-out after a loss: the loss must not wedge the
-// fan-out, and every other occupant must still receive the next message.
+// the loss still happens for an occupant whose queue is full. The loss must
+// not wedge the fan-out: every other occupant still receives the next message.
 test "H5: the first fan-out after a genuine buffer-full loss still reaches the room" {
     const posix = std.posix;
     const allocator = std.testing.allocator;
@@ -4086,8 +4086,8 @@ test "H5: the first fan-out after a genuine buffer-full loss still reaches the r
     }
 }
 
-// Review 131 asked for the first fan-out after a loss. A rejected oversized
-// groupchat is a loss the sender is told about; it must not leave the room's
+// A rejected oversized groupchat is a loss the sender is told about; it must
+// not leave the room's
 // fan-out queue or any occupant session in a state where the next groupchat
 // fails to reach everyone.
 test "H5: the first fan-out after a rejected oversized groupchat reaches every occupant" {
@@ -4149,10 +4149,10 @@ test "H5: the first fan-out after a rejected oversized groupchat reaches every o
     }
 }
 
-// H5: a groupchat body larger than a connection's write buffer used to reach
-// every occupant as a WriteBufferFull, which marks each session for the
-// slow-reader teardown: one oversized message disconnected the whole room.
-// It is now rejected at ingress with an error to the sender instead.
+// H5: a groupchat body larger than a connection's write buffer is rejected at
+// ingress with an error to the sender. Delivered, it would reach every
+// occupant as WriteBufferFull and mark each session for the slow-reader
+// teardown, disconnecting the whole room.
 test "H5: an oversized groupchat body is rejected with a bounce, not a room teardown" {
     const posix = std.posix;
     const allocator = std.testing.allocator;

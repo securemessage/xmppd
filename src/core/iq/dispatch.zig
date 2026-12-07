@@ -444,6 +444,7 @@ pub fn dispatchIq(server: *Server, session: *Session, changes: *ChangeList) void
         session.disco_node = "";
         session.caps_disco_features = 0;
         // Reset registration accumulation
+        session.reg_field_overflow = false;
         session.reg_collecting_username = false;
         session.reg_username_len = 0;
         session.reg_collecting_password = false;
@@ -906,10 +907,13 @@ fn handleRosterGet(server: *Server, session: *Session, iq_id: []const u8, change
     };
     defer GenericRosterStore.freeAllItems(server.allocator, items);
 
-    // Build roster response. A reply that cannot fit every item is not
-    // sent half-written: the requester gets a resource-constraint error.
-    var fbs = std.io.fixedBufferStream(&session.write_scratch);
-    const w = fbs.writer();
+    // Build the roster response on the heap: a roster outgrows the
+    // per-session scratch after a few dozen contacts. A reply above the
+    // connection's outbound bound is not sent half-written: the requester
+    // gets a resource-constraint error.
+    var resp: std.ArrayList(u8) = .empty;
+    defer resp.deinit(server.allocator);
+    const w = resp.writer(server.allocator);
     const reply_xml = stanza: {
         writeIqHeader(server, w, session, "result", iq_id) catch break :stanza null;
         w.writeAll("><query xmlns='jabber:iq:roster'>") catch break :stanza null;
@@ -936,12 +940,14 @@ fn handleRosterGet(server: *Server, session: *Session, iq_id: []const u8, change
             } else {
                 w.writeAll("/>") catch break :stanza null;
             }
+            if (resp.items.len > connection_mod.MAX_OUTBOUND_BYTES) break :stanza null;
         }
 
         w.writeAll("</query></iq>") catch break :stanza null;
-        break :stanza fbs.getWritten();
+        if (resp.items.len > connection_mod.MAX_OUTBOUND_BYTES) break :stanza null;
+        break :stanza resp.items;
     } orelse {
-        noteJidOverflow("roster reply to connection {d} exceeds {d} bytes; answering resource-constraint", .{ session.conn.id, session.write_scratch.len });
+        noteJidOverflow("roster reply to connection {d} exceeds {d} bytes or could not be built; answering resource-constraint", .{ session.conn.id, connection_mod.MAX_OUTBOUND_BYTES });
         sendIqError(server, session, iq_id, "resource-constraint");
         return;
     };
@@ -1015,6 +1021,14 @@ fn handleRosterSet(server: *Server, session: *Session, iq_id: []const u8, change
         return;
     }
 
+    // RFC 6121 2.3.3: a name above the server's limit is <not-acceptable/>.
+    // The stored entry has a fixed size, so the bound is enforced here
+    // rather than left to the store.
+    if (session.iq_roster_item_name.len > generic_roster.name_len_max) {
+        sendIqErrorWithType(server, session, iq_id, "modify", "not-acceptable");
+        return;
+    }
+
     const item_sub = session.iq_roster_item_sub;
     const Subscription = @import("roster_store").Subscription;
 
@@ -1024,10 +1038,7 @@ fn handleRosterSet(server: *Server, session: *Session, iq_id: []const u8, change
     if (std.mem.eql(u8, item_sub, "remove")) {
         // RFC 6121 §2.5: Remove roster item and cancel existing subscriptions.
         const old_entry = roster.getItem(server.allocator, bare_jid, item_jid) catch null;
-        defer if (old_entry) |e| {
-            if (e.name.len > 0) server.allocator.free(e.name);
-            if (e.groups.len > 0) server.allocator.free(e.groups);
-        };
+        defer if (old_entry) |e| e.deinit(server.allocator);
 
         // RFC 6121 §2.5: Removing a non-existing item is an error.
         if (old_entry == null) {
@@ -1074,14 +1085,13 @@ fn handleRosterSet(server: *Server, session: *Session, iq_id: []const u8, change
                 if (to_jid_parsed) |to_jid| {
                     if (std.mem.eql(u8, to_jid.domain, server.server_host)) {
                         if (roster.getItem(server.allocator, item_jid, bare_jid) catch null) |contact_entry| {
-                            defer if (contact_entry.name.len > 0) server.allocator.free(contact_entry.name);
-                            defer if (contact_entry.groups.len > 0) server.allocator.free(contact_entry.groups);
+                            defer contact_entry.deinit(server.allocator);
                             const new_sub: Subscription = switch (contact_entry.subscription) {
                                 .from => .none,
                                 .both => .to,
                                 else => contact_entry.subscription,
                             };
-                            roster.setItem(item_jid, bare_jid, "", new_sub, contact_entry.ask) catch |err| {
+                            roster.setItemWithGroups(item_jid, bare_jid, contact_entry.name, new_sub, contact_entry.ask, contact_entry.groups, contact_entry.group_count) catch |err| {
                                 noteDrop("contact roster update failed for {s}: {s}", .{ item_jid, @errorName(err) });
                             };
                             presence_sub.invalidateSubCache(server, item_jid);
@@ -1119,14 +1129,13 @@ fn handleRosterSet(server: *Server, session: *Session, iq_id: []const u8, change
                 if (to_jid_parsed) |to_jid| {
                     if (std.mem.eql(u8, to_jid.domain, server.server_host)) {
                         if (roster.getItem(server.allocator, item_jid, bare_jid) catch null) |contact_entry| {
-                            defer if (contact_entry.name.len > 0) server.allocator.free(contact_entry.name);
-                            defer if (contact_entry.groups.len > 0) server.allocator.free(contact_entry.groups);
+                            defer contact_entry.deinit(server.allocator);
                             const new_sub: Subscription = switch (contact_entry.subscription) {
                                 .to => .none,
                                 .both => .from,
                                 else => contact_entry.subscription,
                             };
-                            roster.setItem(item_jid, bare_jid, "", new_sub, false) catch |err| {
+                            roster.setItemWithGroups(item_jid, bare_jid, contact_entry.name, new_sub, false, contact_entry.groups, contact_entry.group_count) catch |err| {
                                 noteDrop("contact roster update failed for {s}: {s}", .{ item_jid, @errorName(err) });
                             };
                             presence_sub.invalidateSubCache(server, item_jid);
@@ -1139,8 +1148,7 @@ fn handleRosterSet(server: *Server, session: *Session, iq_id: []const u8, change
     } else {
         // Add or update — preserve existing subscription if item exists
         if (roster.getItem(server.allocator, bare_jid, item_jid) catch null) |existing| {
-            defer if (existing.name.len > 0) server.allocator.free(existing.name);
-            defer if (existing.groups.len > 0) server.allocator.free(existing.groups);
+            defer existing.deinit(server.allocator);
             result_sub = existing.subscription;
             result_ask = existing.ask;
         }
@@ -1194,6 +1202,13 @@ fn handlePasswordChange(server: *Server, session: *Session, iq_id: []const u8) v
         sendIqError(server, session, iq_id, "not-authorized");
         return;
     };
+
+    // XEP-0077 3.3: a password that did not fit the accumulation buffer
+    // is refused, never stored as its prefix.
+    if (session.reg_field_overflow) {
+        sendIqErrorWithType(server, session, iq_id, "modify", "not-acceptable");
+        return;
+    }
 
     // Get the new password from accumulated text
     const new_password = session.reg_password_buf[0..session.reg_password_len];
@@ -1256,6 +1271,13 @@ fn handleRegisterGet(server: *Server, session: *Session, iq_id: []const u8) void
 /// Handle registration submission (XEP-0077 §3.1, pre-auth).
 /// Sends RegisterRequest to auth daemon via IPC.
 fn handleRegisterSubmit(server: *Server, session: *Session, iq_id: []const u8) void {
+    // A username, password or invite code that did not fit its buffer is
+    // refused: registering the prefix would create a different account.
+    if (session.reg_field_overflow) {
+        sendIqErrorWithType(server, session, iq_id, "modify", "not-acceptable");
+        return;
+    }
+
     const reg_username = session.reg_username_buf[0..session.reg_username_len];
     const reg_password = session.reg_password_buf[0..session.reg_password_len];
 
@@ -2140,14 +2162,13 @@ fn sendPepNotification(
     defer pep_sub_lease.release();
     const pep_sub_buf = pep_sub_lease.buf;
     var pep_sub_ptrs: [256][]const u8 = undefined;
-    const pep_hash = server_mod.sub_cache_mod.hashBareJid(publisher_bare);
     const pep_now = std.time.timestamp();
-    const pep_sub_count = server.sub_cache.lookupSubscribers(pep_hash, pep_now, pep_sub_buf, &pep_sub_ptrs) orelse blk: {
+    const pep_sub_count = server.sub_cache.lookupSubscribers(publisher_bare, pep_now, pep_sub_buf, &pep_sub_ptrs) orelse blk: {
         const count = roster.getPresenceSubscribersFixed(publisher_bare, pep_sub_buf, &pep_sub_ptrs) catch {
             noteDrop("presence-subscriber lookup for '{s}' failed; PEP notification skipped", .{publisher_bare});
             return;
         };
-        server.sub_cache.storeSubscribers(pep_hash, pep_now, pep_sub_ptrs[0..count]);
+        server.sub_cache.storeSubscribers(publisher_bare, pep_now, pep_sub_ptrs[0..count]);
         break :blk count;
     };
     const subscriber_jids = pep_sub_ptrs[0..pep_sub_count];
@@ -2243,10 +2264,12 @@ fn handleBlocklistGet(server: *Server, session: *Session, iq_id: []const u8, cha
         server.allocator.free(items);
     }
 
-    // A blocklist reply that cannot fit every item is not sent
-    // half-written: the requester gets a resource-constraint error.
-    var fbs = std.io.fixedBufferStream(&session.write_scratch);
-    const w = fbs.writer();
+    // Built on the heap for the same reason as the roster reply; a
+    // blocklist above the connection's outbound bound is answered with
+    // resource-constraint, never sent half-written.
+    var resp: std.ArrayList(u8) = .empty;
+    defer resp.deinit(server.allocator);
+    const w = resp.writer(server.allocator);
     const reply_xml = stanza: {
         writeIqHeader(server, w, session, "result", iq_id) catch break :stanza null;
         w.writeAll("><blocklist xmlns='urn:xmpp:blocking'>") catch break :stanza null;
@@ -2254,11 +2277,13 @@ fn handleBlocklistGet(server: *Server, session: *Session, iq_id: []const u8, cha
             w.writeAll("<item jid='") catch break :stanza null;
             xml.escapeWrite(w, jid) catch break :stanza null;
             w.writeAll("'/>") catch break :stanza null;
+            if (resp.items.len > connection_mod.MAX_OUTBOUND_BYTES) break :stanza null;
         }
         w.writeAll("</blocklist></iq>") catch break :stanza null;
-        break :stanza fbs.getWritten();
+        if (resp.items.len > connection_mod.MAX_OUTBOUND_BYTES) break :stanza null;
+        break :stanza resp.items;
     } orelse {
-        noteJidOverflow("blocklist reply to connection {d} exceeds {d} bytes; answering resource-constraint", .{ session.conn.id, session.write_scratch.len });
+        noteJidOverflow("blocklist reply to connection {d} exceeds {d} bytes or could not be built; answering resource-constraint", .{ session.conn.id, connection_mod.MAX_OUTBOUND_BYTES });
         sendIqError(server, session, iq_id, "resource-constraint");
         return;
     };
@@ -3176,7 +3201,7 @@ test "R-385: a full buffer on a deliverable stanza still flags overflow teardown
     try std.testing.expectEqual(drops_before, delivery_queue.oversize_queue_drops.load(.monotonic));
 }
 
-// File-scope aliases for the test helpers moved in from server.zig (C7).
+// File-scope aliases for the test helpers.
 const posix = std.posix;
 const xmpp = @import("xmpp");
 const makeSocketPair = @import("../c2s/session.zig").makeSocketPair;
@@ -3443,4 +3468,159 @@ test "Server: pubsub set routes on the verb, not blindly to publish" {
     try std.testing.expect(still != null);
     defer allocator.free(still.?);
     try std.testing.expect(std.mem.indexOf(u8, still.?, "v1") != null);
+}
+
+test "roster set with an over-long item name is not-acceptable and stores nothing" {
+    // Goal: a name above roster_store.name_len_max is refused at ingress
+    // (RFC 6121 2.3.3) instead of reaching the fixed-size stored entry.
+    const allocator = std.testing.allocator;
+
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const path = try tmp.dir.realpathAlloc(allocator, ".");
+    defer allocator.free(path);
+    var db = try server_mod.OpBackendType.open(path, .{});
+    defer db.close();
+    var roster = GenericRosterStore.init(&db);
+
+    var server: Server = undefined;
+    try server.init("localhost", "127.0.0.1", 0, allocator);
+    defer server.deinit();
+    server.roster = &roster;
+
+    var fds: [2]posix.fd_t = undefined;
+    try std.testing.expectEqual(@as(c_int, 0), std.c.socketpair(std.c.AF.UNIX, std.c.SOCK.STREAM | std.c.SOCK.NONBLOCK, 0, &fds));
+    defer posix.close(fds[1]);
+
+    const session = try allocator.create(Session);
+    defer allocator.destroy(session);
+    session.init(fds[0], 0, server.server_host, false, allocator);
+    defer session.deinit();
+    session.stream.setBoundJid(.{ .local = "alice", .domain = "localhost", .resource = "phone" });
+    session.iq_roster_item_jid = "bob@localhost";
+    session.iq_roster_item_count = 1;
+    const long_name = try allocator.alloc(u8, 5000);
+    defer allocator.free(long_name);
+    @memset(long_name, 'A');
+    session.iq_roster_item_name = long_name;
+
+    var scratch: [16]posix.Kevent = undefined;
+    var changes = ChangeList.init(&scratch);
+    handleRosterSet(&server, session, "rs1", &changes);
+
+    try std.testing.expect((try roster.getItem(allocator, "alice@localhost", "bob@localhost")) == null);
+    _ = try session.conn.flushSend();
+    var wire: [2048]u8 = undefined;
+    const n = posix.read(fds[1], &wire) catch 0;
+    try std.testing.expect(std.mem.indexOf(u8, wire[0..n], "not-acceptable") != null);
+
+    // The longest accepted name still stores.
+    session.iq_roster_item_name = long_name[0..generic_roster.name_len_max];
+    handleRosterSet(&server, session, "rs2", &changes);
+    const stored = (try roster.getItem(allocator, "alice@localhost", "bob@localhost")).?;
+    defer stored.deinit(allocator);
+    try std.testing.expectEqual(generic_roster.name_len_max, stored.name.len);
+}
+
+test "roster get returns a roster larger than the session scratch buffer" {
+    // Goal: the roster result is not capped by write_scratch. Method: 120
+    // contacts serialize to well over 4096 bytes; every one must be in the
+    // reply and no resource-constraint error may be sent.
+    const allocator = std.testing.allocator;
+
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const path = try tmp.dir.realpathAlloc(allocator, ".");
+    defer allocator.free(path);
+    var db = try server_mod.OpBackendType.open(path, .{});
+    defer db.close();
+    var roster = GenericRosterStore.init(&db);
+
+    var server: Server = undefined;
+    try server.init("localhost", "127.0.0.1", 0, allocator);
+    defer server.deinit();
+    server.roster = &roster;
+
+    const contact_count = 120;
+    var jid_buf: [64]u8 = undefined;
+    for (0..contact_count) |i| {
+        const jid = try std.fmt.bufPrint(&jid_buf, "contact-{d:0>3}@example.org", .{i});
+        try roster.setItemWithGroups("alice@localhost", jid, "A Contact Name", .both, false, "\x00\x07Friends", 1);
+    }
+
+    var fds: [2]posix.fd_t = undefined;
+    try std.testing.expectEqual(@as(c_int, 0), std.c.socketpair(std.c.AF.UNIX, std.c.SOCK.STREAM | std.c.SOCK.NONBLOCK, 0, &fds));
+    defer posix.close(fds[1]);
+
+    const session = try allocator.create(Session);
+    defer allocator.destroy(session);
+    session.init(fds[0], 0, server.server_host, false, allocator);
+    defer session.deinit();
+    session.stream.setBoundJid(.{ .local = "alice", .domain = "localhost", .resource = "phone" });
+
+    var scratch: [16]posix.Kevent = undefined;
+    var changes = ChangeList.init(&scratch);
+    handleRosterGet(&server, session, "rg1", &changes);
+
+    _ = try session.conn.flushSend();
+    const wire = try allocator.alloc(u8, 64 * 1024);
+    defer allocator.free(wire);
+    var got: usize = 0;
+    while (got < wire.len) {
+        const n = posix.read(fds[1], wire[got..]) catch break;
+        if (n == 0) break;
+        got += n;
+    }
+    const reply = wire[0..got];
+    try std.testing.expect(reply.len > session.write_scratch.len);
+    try std.testing.expect(std.mem.indexOf(u8, reply, "resource-constraint") == null);
+    try std.testing.expectEqual(@as(usize, contact_count), std.mem.count(u8, reply, "<item jid='"));
+    try std.testing.expect(std.mem.endsWith(u8, reply, "</query></iq>"));
+}
+
+test "roster remove keeps the name and groups of the contact's own item" {
+    // Goal: when alice removes bob, bob's item for alice loses only the
+    // subscription directions, not its name or groups.
+    const allocator = std.testing.allocator;
+
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const path = try tmp.dir.realpathAlloc(allocator, ".");
+    defer allocator.free(path);
+    var db = try server_mod.OpBackendType.open(path, .{});
+    defer db.close();
+    var roster = GenericRosterStore.init(&db);
+
+    var server: Server = undefined;
+    try server.init("localhost", "127.0.0.1", 0, allocator);
+    defer server.deinit();
+    server.roster = &roster;
+
+    const groups = "\x00\x07Friends";
+    try roster.setItem("alice@localhost", "bob@localhost", "Bob", .both, false);
+    try roster.setItemWithGroups("bob@localhost", "alice@localhost", "Alice", .both, false, groups, 1);
+
+    var fds: [2]posix.fd_t = undefined;
+    try std.testing.expectEqual(@as(c_int, 0), std.c.socketpair(std.c.AF.UNIX, std.c.SOCK.STREAM | std.c.SOCK.NONBLOCK, 0, &fds));
+    defer posix.close(fds[1]);
+
+    const session = try allocator.create(Session);
+    defer allocator.destroy(session);
+    session.init(fds[0], 0, server.server_host, false, allocator);
+    defer session.deinit();
+    session.stream.setBoundJid(.{ .local = "alice", .domain = "localhost", .resource = "phone" });
+    session.iq_roster_item_jid = "bob@localhost";
+    session.iq_roster_item_sub = "remove";
+    session.iq_roster_item_count = 1;
+
+    var scratch: [32]posix.Kevent = undefined;
+    var changes = ChangeList.init(&scratch);
+    handleRosterSet(&server, session, "rm1", &changes);
+
+    try std.testing.expect((try roster.getItem(allocator, "alice@localhost", "bob@localhost")) == null);
+    const contact_item = (try roster.getItem(allocator, "bob@localhost", "alice@localhost")).?;
+    defer contact_item.deinit(allocator);
+    try std.testing.expectEqual(generic_roster.Subscription.none, contact_item.subscription);
+    try std.testing.expectEqualStrings("Alice", contact_item.name);
+    try std.testing.expectEqualStrings(groups, contact_item.groups);
 }

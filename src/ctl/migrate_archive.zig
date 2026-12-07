@@ -71,8 +71,8 @@ pub const Issue = struct {
 
 pub const Plan = struct {
     allocator: std.mem.Allocator,
-    ops: std.ArrayListUnmanaged(Op) = .{},
-    issues: std.ArrayListUnmanaged(Issue) = .{},
+    ops: std.ArrayList(Op) = .empty,
+    issues: std.ArrayList(Issue) = .empty,
 
     pub fn init(allocator: std.mem.Allocator) Plan {
         return .{ .allocator = allocator };
@@ -192,7 +192,7 @@ const StanzaAttrs = struct {
 /// double quoted attributes; values are returned entity-decoded into
 /// `out` (one buffer, all three slices alias it). Returns null when the
 /// root tag cannot be scanned.
-fn firstTagAttrs(stanza_xml: []const u8, out: *std.ArrayListUnmanaged(u8), allocator: std.mem.Allocator) !?StanzaAttrs {
+fn firstTagAttrs(stanza_xml: []const u8, out: *std.ArrayList(u8), allocator: std.mem.Allocator) !?StanzaAttrs {
     out.clearRetainingCapacity();
     var i: usize = 0;
     // Skip a prolog or leading whitespace; the stored form starts with '<'.
@@ -252,7 +252,7 @@ const Derived = union(enum) {
 
 /// Derive the `with` the writer used for this primary row. The decoded
 /// slices alias `attr_buf`; the returned slice does too.
-fn deriveWith(owner: []const u8, stanza_xml: []const u8, hosted_domains: []const []const u8, attr_buf: *std.ArrayListUnmanaged(u8), allocator: std.mem.Allocator) !Derived {
+fn deriveWith(owner: []const u8, stanza_xml: []const u8, hosted_domains: []const []const u8, attr_buf: *std.ArrayList(u8), allocator: std.mem.Allocator) !Derived {
     const attrs = try firstTagAttrs(stanza_xml, attr_buf, allocator) orelse return .underivable;
     const from = attrs.from orelse return .underivable;
     const bare_from = bareJid(from);
@@ -287,7 +287,7 @@ pub fn planMigration(allocator: std.mem.Allocator, db: anytype, hosted_domains: 
 
     // v2 keys that will exist after apply: rows already stored plus every
     // target a planned op writes.
-    var v2_keys = std.StringHashMapUnmanaged(void){};
+    var v2_keys: std.StringHashMapUnmanaged(void) = .empty;
     defer {
         var it = v2_keys.keyIterator();
         while (it.next()) |k| allocator.free(k.*);
@@ -339,7 +339,7 @@ pub fn planMigration(allocator: std.mem.Allocator, db: anytype, hosted_domains: 
 
     // Pass 2: rebuild index rows the v1 overwrite lost.
     {
-        var attr_buf: std.ArrayListUnmanaged(u8) = .{};
+        var attr_buf: std.ArrayList(u8) = .empty;
         defer attr_buf.deinit(allocator);
 
         var iter = try db.iterator(NS_MESSAGES, "");
@@ -567,7 +567,7 @@ fn deleteFileCwd(path: []const u8) anyerror!void {
 /// propagate; a delete that finds the artifact already gone is success.
 /// On error `failed_path` names the artifact that could not be removed,
 /// or the directory on an fsync failure; the caller owns the buffer.
-fn clearJournal(allocator: std.mem.Allocator, dir: []const u8, failed_path: ?*std.ArrayListUnmanaged(u8)) !void {
+fn clearJournal(allocator: std.mem.Allocator, dir: []const u8, failed_path: ?*std.ArrayList(u8)) !void {
     if (failed_path) |fp| fp.clearRetainingCapacity();
     const pending = try artifactPath(allocator, dir, pending_file);
     defer allocator.free(pending);
@@ -608,7 +608,7 @@ pub fn journalPending(allocator: std.mem.Allocator, dir: []const u8) !bool {
 /// is safe because puts rewrite the same key and deletes ignore misses.
 /// A non-empty `cleanup_path` on return means the ops committed but the
 /// journal cleanup failed; the buffer names the artifact left behind.
-pub fn applyPlan(allocator: std.mem.Allocator, db: anytype, plan: *const Plan, journal_dir: []const u8, cleanup_path: ?*std.ArrayListUnmanaged(u8)) !void {
+pub fn applyPlan(allocator: std.mem.Allocator, db: anytype, plan: *const Plan, journal_dir: []const u8, cleanup_path: ?*std.ArrayList(u8)) !void {
     if (plan.ops.items.len == 0) return;
     const digest_hex = try writeJournal(allocator, journal_dir, plan);
     defer allocator.free(digest_hex);
@@ -618,7 +618,7 @@ pub fn applyPlan(allocator: std.mem.Allocator, db: anytype, plan: *const Plan, j
 
 /// Replay a journaled plan after an interrupted apply. `cleanup_path`
 /// has the same contract as in applyPlan.
-pub fn resumeMigration(allocator: std.mem.Allocator, db: anytype, journal_dir: []const u8, cleanup_path: ?*std.ArrayListUnmanaged(u8)) !usize {
+pub fn resumeMigration(allocator: std.mem.Allocator, db: anytype, journal_dir: []const u8, cleanup_path: ?*std.ArrayList(u8)) !usize {
     var plan = try readJournal(allocator, journal_dir);
     defer plan.deinit();
     try applyOps(db, plan.ops.items);
@@ -847,7 +847,7 @@ test "migrate-archive: a journal delete failure propagates with the artifact pat
         }
     }.refusePending;
 
-    var failed: std.ArrayListUnmanaged(u8) = .{};
+    var failed: std.ArrayList(u8) = .empty;
     defer failed.deinit(allocator);
     try std.testing.expectError(error.InjectedDelete, applyPlan(allocator, &db, &plan, dir, &failed));
     // The named artifact is the pending marker, and it really is left.
@@ -879,7 +879,7 @@ test "migrate-archive: a journal dir fsync failure propagates with the dir path"
         }
     }.refuseSync;
 
-    var failed: std.ArrayListUnmanaged(u8) = .{};
+    var failed: std.ArrayList(u8) = .empty;
     defer failed.deinit(allocator);
     try std.testing.expectError(error.InjectedSync, clearJournal(allocator, dir, &failed));
     try std.testing.expectEqualStrings(dir, failed.items);

@@ -6,7 +6,6 @@ const std = @import("std");
 ///
 /// PLAIN should ONLY be used over TLS. The server implementation
 /// receives the decoded message and extracts credentials.
-
 pub const PlainCredentials = struct {
     /// Authorization identity (empty = same as authcid)
     authzid: []const u8,

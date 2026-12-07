@@ -192,7 +192,7 @@ pub fn UserStore(comptime Backend: type) type {
             var iter = try self.backend.iterator(NAMESPACE, "");
             defer iter.deinit();
 
-            var list: std.ArrayListUnmanaged([]const u8) = .{};
+            var list: std.ArrayList([]const u8) = .empty;
             errdefer {
                 for (list.items) |item| allocator.free(item);
                 list.deinit(allocator);

@@ -374,7 +374,7 @@ pub const Engine = struct {
     /// running while timers are pending even with no live sessions.
     /// `timers` and `next_timer` are guarded by `timers_lock` (schedule and
     /// cancelTimer may run on any thread); callbacks run outside the lock.
-    timers: std.AutoHashMapUnmanaged(usize, Timer) = .{},
+    timers: std.AutoHashMapUnmanaged(usize, Timer) = .empty,
     next_timer: usize = 0,
     timers_lock: std.Thread.Mutex = .{},
 
@@ -421,7 +421,7 @@ pub const Engine = struct {
     /// Staged kqueue registration changes, folded into the next waiting
     /// kevent() call. Mutex-guarded: attachFromThreadFd callers may stage
     /// from foreign threads.
-    changes: std.ArrayListUnmanaged(Change) = .{},
+    changes: std.ArrayList(Change) = .empty,
     changes_lock: std.Thread.Mutex = .{},
 
     // --- SCRAM SaltedPassword cache + off-loop derivation (T-7AD30E73) ---
@@ -437,7 +437,7 @@ pub const Engine = struct {
     /// Cache hits served without touching the worker.
     scram_cache_hits: usize = 0,
 
-    scram_cache: std.StringHashMapUnmanaged(sasl.scram.SaltedPassword) = .{},
+    scram_cache: std.StringHashMapUnmanaged(sasl.scram.SaltedPassword) = .empty,
 
     crypto_mutex: std.Thread.Mutex = .{},
     /// Signaled on: job queued, done-ring room freed, stop requested.
@@ -458,7 +458,7 @@ pub const Engine = struct {
     crypto_thread: ?std.Thread = null,
     crypto_stop: bool = false,
 
-    sm_queues: std.StringHashMapUnmanaged(SmQueue) = .{},
+    sm_queues: std.StringHashMapUnmanaged(SmQueue) = .empty,
 
     /// Driver-facing cumulative counters (T32). Written only on the engine
     /// thread through the note*() helpers; read via statsSnapshot().
@@ -490,7 +490,7 @@ pub const Engine = struct {
         seq: u32,
     };
     pub const SmQueue = struct {
-        entries: std.ArrayListUnmanaged(SmEntry) = .{},
+        entries: std.ArrayList(SmEntry) = .empty,
         next_seq: u32 = 1,
     };
     /// Backpressure bound: a server that never acks stops the send path

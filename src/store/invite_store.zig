@@ -124,7 +124,7 @@ pub fn InviteStore(comptime Backend: type) type {
         pub fn list(self: *Self, allocator: std.mem.Allocator) ![]InviteEntry {
             var iter = try self.backend.iterator(NAMESPACE, "");
 
-            var results = std.ArrayListUnmanaged(InviteEntry){};
+            var results: std.ArrayList(InviteEntry) = .empty;
             errdefer {
                 for (results.items) |item| allocator.free(item.code);
                 results.deinit(allocator);

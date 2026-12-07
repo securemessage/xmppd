@@ -831,7 +831,7 @@ fn runMigratePrecis(
 
 /// Reports a post-commit journal cleanup failure: the migration ops are
 /// durable, but the named journal artifact remains and a rerun replays.
-fn reportCleanupFailure(allocator: std.mem.Allocator, cleanup_path: *const std.ArrayListUnmanaged(u8), err: anyerror) !void {
+fn reportCleanupFailure(allocator: std.mem.Allocator, cleanup_path: *const std.ArrayList(u8), err: anyerror) !void {
     if (cleanup_path.items.len == 0) return;
     const msg = try std.fmt.allocPrint(allocator, "migration applied, cleanup failed: {s} ({s})\n", .{ cleanup_path.items, @errorName(err) });
     defer allocator.free(msg);
@@ -857,7 +857,7 @@ fn runMigrateArchive(
     var archive = try ArchiveBackendType.open(archive_path, .{ .create = false });
     defer archive.close();
 
-    var cleanup_path: std.ArrayListUnmanaged(u8) = .{};
+    var cleanup_path: std.ArrayList(u8) = .empty;
     defer cleanup_path.deinit(allocator);
 
     if (try migrate_archive.journalPending(allocator, db_path)) {
@@ -982,7 +982,7 @@ fn printMigrationPlan(
 
 fn escapeBytesAlloc(allocator: std.mem.Allocator, bytes: []const u8) ![]u8 {
     const hex = "0123456789abcdef";
-    var out: std.ArrayListUnmanaged(u8) = .{};
+    var out: std.ArrayList(u8) = .empty;
     errdefer out.deinit(allocator);
     for (bytes) |byte| {
         if (byte >= 0x20 and byte <= 0x7e and byte != '\\') {
@@ -1491,7 +1491,7 @@ test "addUserCanonical: invalid names refused; conflicts are on the canonical na
     try addUserCanonical(&store, allocator, "Alice", "pw");
     try std.testing.expectError(error.UserExists, addUserCanonical(&store, allocator, "ALICE", "pw"));
 
-    // The Kelvin sign folds to 'k' (PR #21 account-key semantics).
+    // The Kelvin sign folds to 'k' under the account-key preparation.
     try addUserCanonical(&store, allocator, "\u{212A}", "pw");
     try std.testing.expectError(error.UserExists, addUserCanonical(&store, allocator, "k", "pw"));
 }

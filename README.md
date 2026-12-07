@@ -8,13 +8,13 @@ A carrier-grade XMPP server written in Zig, inspired by Postfix's architecture.
 
 xmppd is a modern XMPP server designed for carrier-grade deployments. It draws
 architectural inspiration from Postfix - separation of concerns, privilege
-separation, sensible defaults - while leveraging Zig's async I/O and compile-time
-polymorphism for performance at scale.
+separation, sensible defaults - built on kqueue event loops and Zig's
+compile-time polymorphism.
 
 ### Key Features
 
 - **Hybrid process model** - master daemon supervises isolated components
-- **Async I/O** - kqueue/kevent event loop handles millions of concurrent connections
+- **Event-driven I/O** - one kqueue/kevent event loop per worker thread, no blocking I/O on a loop
 - **DANE-first** - TLSA certificate validation as primary trust path for S2S federation
 - **Pluggable storage** - LMDB, RocksDB, SQLite selected at build time
 - **Pluggable auth** - internal SCRAM/PLAIN or OIDC OAUTHBEARER/PLAIN daemon
@@ -23,7 +23,7 @@ polymorphism for performance at scale.
 ### Target Platforms
 
 - **Primary:** FreeBSD (kqueue)
-- **Secondary:** Linux (epoll, post-MVP)
+- **Not supported yet:** Linux (epoll)
 
 ## Standards Compliance
 
@@ -70,10 +70,11 @@ implemented (§2.1.6), as is roster set validation (§2.1.5: exactly-one-item, f
 for other users' rosters, empty/duplicate group rejection). Missing: roster
 versioning (§2.6 'ver' attribute).
 
-² MUC core functionality works (join, part, groupchat, kick, ban, history, MAM, disco),
+² MUC core functionality works (join, part, groupchat, kick, history, MAM, disco),
 plus persistent rooms, owner configuration forms (XEP-0045 §10 via XEP-0004),
-password-protected rooms, outcast enforcement, and moderator voice grant/revoke.
-Missing: invitations (§7.8) and occupant voice requests (§7.13).
+password-protected rooms and moderator voice grant/revoke. A stored outcast
+affiliation is enforced at join. Missing: banning and other affiliation changes
+by admin IQ (§9), invitations (§7.8) and occupant voice requests (§7.13).
 
 ³ PEP supports publish, item retrieval, auto-create, persistent items, and metadata
 notifications to presence subscribers (auto-subscribe model: no explicit
@@ -133,11 +134,12 @@ lib/          Shared libraries
   xmppc/      Reusable XMPP client core and load-driver substrate
 src/          Server daemons
   master/     Master process supervisor
-  core/       C2S listener, stanza router, presence engine
+  core/       C2S listener, stanza router, presence engine, Multi-User Chat
   auth/       Authentication daemon
-  store/      Storage daemon + backends
+  store/      Storage backends and stores, linked into the daemons
   s2s/        S2S federation daemon
-  muc/        Multi-User Chat service
+  ipc/        Inter-daemon IPC protocol
+  config/     Shared configuration schema
   ctl/        xmppctl admin CLI
 config/       Sample configuration
 doc/          Documentation

@@ -296,12 +296,12 @@ var g = struct {
     failed: usize = 0, // login-phase closes
     post_closes: usize = 0, // established sessions that died later
     /// Session handles by ramp position (storm reconnects replace in place).
-    handles: std.ArrayListUnmanaged(SessRef) = .{},
+    handles: std.ArrayList(SessRef) = .empty,
     /// ramp keyOf -> position in handles (inserted at ramp time only).
-    pos_of: std.AutoHashMapUnmanaged(usize, usize) = .{},
-    jids: std.ArrayListUnmanaged(?[]u8) = .{}, // by keyOf(engine, index)
-    was_established: std.ArrayListUnmanaged(bool) = .{},
-    fail_reasons: std.StringHashMapUnmanaged(u64) = .{},
+    pos_of: std.AutoHashMapUnmanaged(usize, usize) = .empty,
+    jids: std.ArrayList(?[]u8) = .empty, // by keyOf(engine, index)
+    was_established: std.ArrayList(bool) = .empty,
+    fail_reasons: std.StringHashMapUnmanaged(u64) = .empty,
     first_fail: []const u8 = "",
     stanzas_rx: u64 = 0,
     stanzas_posted: u64 = 0,
@@ -317,47 +317,47 @@ var g = struct {
     rx_distinct: u64 = 0, // seqs seen exactly once, by bitset
     rx_untracked: u64 = 0, // seqs past the bitset
     rx_dupes: u64 = 0,
-    lat_ns: std.ArrayListUnmanaged(u64) = .{},
+    lat_ns: std.ArrayList(u64) = .empty,
     /// Set by main right before the stopSession teardown: closes after this
     /// are our own, not load-phase failures.
     draining: bool = false,
     /// Per-phase establishment latency samples in ns (T-E232E8AE): tcp
     /// connect, stream-open to STARTTLS schedule, TLS handshake, SASL,
     /// bind+SM. Sampled at .established from Session milestones.
-    ph_connect_ns: std.ArrayListUnmanaged(u64) = .{},
-    ph_starttls_ns: std.ArrayListUnmanaged(u64) = .{},
-    ph_tls_ns: std.ArrayListUnmanaged(u64) = .{},
-    ph_sasl_ns: std.ArrayListUnmanaged(u64) = .{},
-    ph_bind_ns: std.ArrayListUnmanaged(u64) = .{},
+    ph_connect_ns: std.ArrayList(u64) = .empty,
+    ph_starttls_ns: std.ArrayList(u64) = .empty,
+    ph_tls_ns: std.ArrayList(u64) = .empty,
+    ph_sasl_ns: std.ArrayList(u64) = .empty,
+    ph_bind_ns: std.ArrayList(u64) = .empty,
     // --- muc --------------------------------------------------------------
     muc_joined: usize = 0, // occupants with their self-presence observed
     muc_joined_bits: std.DynamicBitSetUnmanaged = .{}, // by handles position
     /// Per posted seq: how many copies arrived. Complete fan-out == the
     /// joined occupant count (or the server's observed reflection count).
-    muc_fan: std.ArrayListUnmanaged(u32) = .{},
+    muc_fan: std.ArrayList(u32) = .empty,
     // --- smstorm / login churn ---------------------------------------------
     /// new handle keyOf -> (handles pos, reconnect start ns), engine thread.
-    storm_pending: std.AutoHashMapUnmanaged(usize, StormEntry) = .{},
+    storm_pending: std.AutoHashMapUnmanaged(usize, StormEntry) = .empty,
     storm_attempts: u64 = 0,
     storm_resumed: u64 = 0,
     storm_fresh: u64 = 0, // re-established WITHOUT SM resume (server lost it)
     storm_sm_failed: u64 = 0, // explicit SM <failed/> on resume attempt
     storm_churn: u64 = 0, // closes caused by our own storm stops
-    storm_lat_ns: std.ArrayListUnmanaged(u64) = .{},
+    storm_lat_ns: std.ArrayList(u64) = .empty,
     // --- worker-aware pairing (-to same|cross) ------------------------------
     /// Server worker per handles pos, parsed from the session's sm_id
     /// (server embeds worker_id in its first four hex chars). -1 unknown.
-    worker_of: std.ArrayListUnmanaged(i32) = .{},
+    worker_of: std.ArrayList(i32) = .empty,
     /// pair_of[i] = handles pos of i's traffic target for -to same|cross,
     /// computed once after the ramp; -1 falls back to peer pairing.
-    pair_of: std.ArrayListUnmanaged(i32) = .{},
+    pair_of: std.ArrayList(i32) = .empty,
     pairs_same: u64 = 0,
     pairs_cross: u64 = 0,
     pairs_unknown: u64 = 0,
     workers_seen: u64 = 0,
     // --- slowread ---------------------------------------------------------
     /// fd of each slow reader at removeRead time, by handles position.
-    sr_fd: std.ArrayListUnmanaged(std.posix.fd_t) = .{},
+    sr_fd: std.ArrayList(std.posix.fd_t) = .empty,
     sr_posted: u64 = 0, // stanzas addressed to slow readers
     sr_closed: u64 = 0, // slow readers the server closed
     /// smstorm stop gate: hold end as ns epoch; 0 until the hold starts.
@@ -423,7 +423,7 @@ fn computePairs(o: *const Options) void {
     }
 }
 
-fn slotEnsure(comptime T: type, list: *std.ArrayListUnmanaged(T), idx: usize, fill: T) !*T {
+fn slotEnsure(comptime T: type, list: *std.ArrayList(T), idx: usize, fill: T) !*T {
     while (list.items.len <= idx) try list.append(std.heap.c_allocator, fill);
     return &list.items[idx];
 }
@@ -1193,8 +1193,8 @@ fn reportScenario(o: *const Options) void {
             }
             std.debug.print("load: large sizes={d},{d},{d},{d} posted={d},{d},{d},{d} lost={d},{d},{d},{d}\n", .{
                 LARGE_SIZES[0], LARGE_SIZES[1], LARGE_SIZES[2], LARGE_SIZES[3],
-                posted_c[0],     posted_c[1],     posted_c[2],     posted_c[3],
-                lost_c[0],       lost_c[1],       lost_c[2],       lost_c[3],
+                posted_c[0],    posted_c[1],    posted_c[2],    posted_c[3],
+                lost_c[0],      lost_c[1],      lost_c[2],      lost_c[3],
             });
         },
         else => {},

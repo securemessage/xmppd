@@ -2820,7 +2820,7 @@ fn refusedStore(allocator: Allocator, port: u16, url_buf: []u8) !OidcStore {
 const FreeSnapshot = struct {
     inner: Allocator,
     mutex: std.Thread.Mutex = .{},
-    freed: std.ArrayListUnmanaged([]u8) = .empty,
+    freed: std.ArrayList([]u8) = .empty,
 
     fn allocator(self: *FreeSnapshot) Allocator {
         return .{

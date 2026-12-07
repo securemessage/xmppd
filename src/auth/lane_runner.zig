@@ -744,9 +744,8 @@ fn readFrameTimeout(fd: posix.fd_t, buf: []u8) ![]const u8 {
 fn exercisePlainLanes(allocator: std.mem.Allocator, lane_count: usize, socket_name: []const u8) !void {
     var tmp = std.testing.tmpDir(.{});
     defer tmp.cleanup();
-    const base = try tmp.dir.realpathAlloc(allocator, ".");
-    defer allocator.free(base);
-    const socket_path = try std.fs.path.join(allocator, &.{ base, socket_name });
+    // Cwd-relative so the path fits sun_path however deep the checkout is.
+    const socket_path = try std.fs.path.join(allocator, &.{ ".zig-cache", "tmp", &tmp.sub_path, socket_name });
     defer allocator.free(socket_path);
 
     const creds = try sasl.StoredCredentials.derive("secret123", @splat(11), 4096);
@@ -823,9 +822,8 @@ test "LaneRunner: an unrelated lane progresses while a store lookup is held" {
     const allocator = std.testing.allocator;
     var tmp = std.testing.tmpDir(.{});
     defer tmp.cleanup();
-    const base = try tmp.dir.realpathAlloc(allocator, ".");
-    defer allocator.free(base);
-    const socket_path = try std.fs.path.join(allocator, &.{ base, "blocking-store.sock" });
+    // Cwd-relative so the path fits sun_path however deep the checkout is.
+    const socket_path = try std.fs.path.join(allocator, &.{ ".zig-cache", "tmp", &tmp.sub_path, "blocking-store.sock" });
     defer allocator.free(socket_path);
 
     const creds = try sasl.StoredCredentials.derive("secret123", @splat(11), 4096);

@@ -10,7 +10,6 @@ const std = @import("std");
 ///
 /// TLSA parsing and matching live in the shared `pacyworld/dane-zig` module
 /// (`dane`); `lib/tls/ssl.zig` is the only place that bridges it to OpenSSL.
-
 /// TLS verification mode.
 pub const VerifyMode = enum {
     /// DANE-first: TLSA → PKIX fallback

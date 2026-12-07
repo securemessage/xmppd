@@ -117,7 +117,7 @@ pub fn parseTlsaRdata(rdata: []const u8, alloc: std.mem.Allocator) !TlsaRecord {
 /// RFC 2782 / RFC 3597 section 4), and the whole name is at most 255
 /// wire octets (253 dotted). Anything else is error.InvalidDnsName.
 fn parseDnsName(data: []const u8, alloc: std.mem.Allocator) ![]const u8 {
-    var result = std.ArrayList(u8){};
+    var result: std.ArrayList(u8) = .empty;
     errdefer result.deinit(alloc);
     var pos: usize = 0;
     // The root terminator octet is charged up front: a well-formed name
@@ -160,10 +160,8 @@ pub const ConnectionTarget = struct {
 
 /// Resolve XMPP connection targets for a domain.
 /// Returns targets sorted by priority/weight, with direct TLS preferred.
-/// This is the high-level function that combines SRV lookups.
-///
-/// In a real implementation, this would call res_query(). For now,
-/// it defines the interface that the daemon will use.
+/// Combines SRV record sets the caller already resolved; this function
+/// performs no DNS queries itself.
 pub fn resolveXmppTargets(
     alloc: std.mem.Allocator,
     domain: []const u8,
@@ -171,7 +169,7 @@ pub fn resolveXmppTargets(
     srv_records: []const SrvRecord,
     direct_tls_records: []const SrvRecord,
 ) ![]ConnectionTarget {
-    var targets = std.ArrayList(ConnectionTarget){};
+    var targets: std.ArrayList(ConnectionTarget) = .empty;
     errdefer {
         for (targets.items) |t| alloc.free(t.host);
         targets.deinit(alloc);

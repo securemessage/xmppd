@@ -753,8 +753,7 @@ test "AuthHandler: account mutations defer through the crypto pool" {
         .client_ip = "10.0.0.70",
     } }) orelse return error.NoResponse;
     try std.testing.expect(params == .scram_params);
-    const hash = handler_mod.hashUsername("alice");
-    try std.testing.expect(handler.cacheLookup(hash, std.time.timestamp()) != null);
+    try std.testing.expect(handler.cacheLookup("alice", std.time.timestamp()) != null);
 
     const change_initial = handler.handleMessage(.{ .password_change_request = .{
         .conn_id = 702,
@@ -768,7 +767,7 @@ test "AuthHandler: account mutations defer through the crypto pool" {
     defer change_reply.deinit(allocator);
     try std.testing.expect(change_reply.msg == .password_change_result);
     try std.testing.expect(change_reply.msg.password_change_result.success);
-    try std.testing.expect(handler.cacheLookup(hash, std.time.timestamp()) == null);
+    try std.testing.expect(handler.cacheLookup("alice", std.time.timestamp()) == null);
 
     const delete_initial = handler.handleMessage(.{ .account_delete_request = .{
         .conn_id = 703,

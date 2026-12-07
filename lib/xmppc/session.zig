@@ -241,7 +241,7 @@ pub const Session = struct {
     write_registered: bool = false,
     /// Bytes queued while write_buf is pinned by a pending TLS write and
     /// full, in order; moved into write_buf once the pending write completes.
-    overflow: std.ArrayListUnmanaged(u8) = .{},
+    overflow: std.ArrayList(u8) = .empty,
     /// Bumped every time the parse state restarts mid-stream (TLS upgrade
     /// completion, stream restart after SASL). parseAll snapshots it before
     /// each handler call so a reset detected afterwards can drop the stale
@@ -857,11 +857,11 @@ pub const Session = struct {
                 }
                 return;
             }
-            // TCP up — open the stream and leave the connecting phase so a
+            // TCP up: open the stream and leave the connecting phase so a
             // later write event goes to flushWrites, not back through here
-            // (the old code left phase stuck until .established, which
-            // re-ran this branch and staged duplicate EV_DELETEs — with a
-            // changelist those surface as spurious EV_ERROR events).
+            // (a phase left at connecting would re-run this branch and stage
+            // duplicate EV_DELETEs, which a changelist reports as spurious
+            // EV_ERROR events).
             self.phase = .connected;
             self.mark(.tcp_up);
             if (!self.read_registered) {

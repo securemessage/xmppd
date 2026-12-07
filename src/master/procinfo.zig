@@ -15,8 +15,8 @@ const posix = std.posix;
 
 const log = std.log.scoped(.master);
 
-/// Build `{run_dir}/{file}` into `buf` for the child pid-file paths
-/// (T259: nothing under /var/run/xmppd is hardcoded anymore).
+/// Build `{run_dir}/{file}` into `buf` for the child pid-file paths; the
+/// run directory always comes from configuration (T259).
 pub fn pidFilePath(buf: []u8, run_dir: []const u8, file: []const u8) ![]const u8 {
     if (run_dir.len + 1 + file.len > buf.len) return error.PathTooLong;
     return std.fmt.bufPrint(buf, "{s}/{s}", .{ run_dir, file }) catch unreachable;

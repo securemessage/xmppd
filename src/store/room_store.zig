@@ -207,7 +207,9 @@ pub const RoomConfig = struct {
         return pos;
     }
 
-    /// Deserialize from binary storage format.
+    /// Deserialize from binary storage format. Null for a row that is
+    /// truncated or whose length fields exceed the config's own buffers:
+    /// stored bytes are validated, never trusted.
     pub fn deserialize(data: []const u8) ?RoomConfig {
         if (data.len < 2 + 2 + 2 + 8 + 1 + 64) return null;
 
@@ -239,6 +241,7 @@ pub const RoomConfig = struct {
 
         // password
         config.password_len = data[pos];
+        if (config.password_len > password_max_len) return null;
         pos += 1;
         @memcpy(&config.password_buf, data[pos..][0..password_max_len]);
         pos += password_max_len;
@@ -246,6 +249,7 @@ pub const RoomConfig = struct {
         // name
         if (pos + 2 > data.len) return null;
         config.name_len = std.mem.readInt(u16, data[pos..][0..2], .big);
+        if (config.name_len > config.name_buf.len) return null;
         pos += 2;
         if (config.name_len > 0) {
             if (pos + config.name_len > data.len) return null;
@@ -256,6 +260,7 @@ pub const RoomConfig = struct {
         // subject
         if (pos + 2 > data.len) return null;
         config.subject_len = std.mem.readInt(u16, data[pos..][0..2], .big);
+        if (config.subject_len > config.subject_buf.len) return null;
         pos += 2;
         if (config.subject_len > 0) {
             if (pos + config.subject_len > data.len) return null;
@@ -332,7 +337,8 @@ pub fn RoomStore(comptime Backend: type) type {
             }
         }
 
-        /// Set a user's affiliation in a room.
+        /// Set a user's affiliation in a room. `.none` deletes the row; a
+        /// failed delete is returned so a revocation never reports success.
         pub fn setAffiliation(self: *Self, room_jid: []const u8, bare_jid: []const u8, affiliation: Affiliation) !void {
             var key_buf: [MAX_KEY_LEN]u8 = undefined;
             const key_len = room_jid.len + 1 + bare_jid.len;
@@ -343,15 +349,15 @@ pub fn RoomStore(comptime Backend: type) type {
             const key = key_buf[0..key_len];
 
             if (affiliation == .none) {
-                // Remove affiliation entry (default is "none")
-                self.db.delete(NS_AFFILIATIONS, key) catch {};
+                try self.db.delete(NS_AFFILIATIONS, key);
             } else {
                 const val = [_]u8{@intFromEnum(affiliation)};
                 try self.db.put(NS_AFFILIATIONS, key, &val);
             }
         }
 
-        /// Get a user's affiliation in a room.
+        /// Get a user's affiliation in a room. error.CorruptRow for a
+        /// stored byte outside the Affiliation range.
         pub fn getAffiliation(self: *Self, room_jid: []const u8, bare_jid: []const u8) !Affiliation {
             var key_buf: [MAX_KEY_LEN]u8 = undefined;
             const key_len = room_jid.len + 1 + bare_jid.len;
@@ -364,7 +370,7 @@ pub fn RoomStore(comptime Backend: type) type {
             const data = try self.db.get(self.allocator, NS_AFFILIATIONS, key) orelse return .none;
             defer self.allocator.free(data);
             if (data.len < 1) return .none;
-            return @enumFromInt(data[0]);
+            return std.enums.fromInt(Affiliation, data[0]) orelse error.CorruptRow;
         }
 
         /// Load all persistent room JIDs (for startup).
@@ -710,4 +716,49 @@ test "RoomStore: S4 affiliation keys bounded at 511, destroyRoom clears long key
     var iter = try db.iterator(NS_AFFILIATIONS, room_jid);
     defer iter.deinit();
     try std.testing.expect(iter.next() == null);
+}
+
+test "RoomConfig: deserialize rejects length fields beyond the config buffers" {
+    // Goal: a stored row whose password, name or subject length exceeds the
+    // in-memory buffer reads as null instead of indexing past the buffer.
+    // Method: serialize a valid config, then overwrite one length field.
+    var config = RoomConfig{};
+    config.setName("Room");
+    config.setSubject("Topic");
+    try config.setPassword("secret");
+
+    var buf: [1024]u8 = undefined;
+    const len = config.serialize(&buf).?;
+    try std.testing.expect(RoomConfig.deserialize(buf[0..len]) != null);
+
+    const password_len_at = 2 + 2 + 2 + 8;
+    const name_len_at = password_len_at + 1 + RoomConfig.password_max_len;
+
+    var row: [1024]u8 = undefined;
+    @memcpy(&row, &buf);
+    row[password_len_at] = RoomConfig.password_max_len + 1;
+    try std.testing.expect(RoomConfig.deserialize(row[0..len]) == null);
+
+    // A name length of 600 with enough trailing bytes to satisfy the
+    // data-length check must still be refused: the name buffer holds 256.
+    @memcpy(&row, &buf);
+    @memset(row[len..], 'x');
+    std.mem.writeInt(u16, row[name_len_at..][0..2], 600, .big);
+    try std.testing.expect(RoomConfig.deserialize(&row) == null);
+
+    // Same for the subject (buffer 512): name stays valid, subject claims 700.
+    @memcpy(&row, &buf);
+    @memset(row[len..], 'x');
+    const subject_len_at = name_len_at + 2 + config.name_len;
+    std.mem.writeInt(u16, row[subject_len_at..][0..2], 700, .big);
+    try std.testing.expect(RoomConfig.deserialize(&row) == null);
+}
+
+test "RoomStore: an affiliation byte outside the enum is CorruptRow" {
+    var db = try MemoryBackend.open("", .{});
+    defer db.close();
+    var store = TestRoomStore.init(&db, std.testing.allocator);
+
+    try db.put(NS_AFFILIATIONS, "room@conference.localhost\x00alice@localhost", "\x09");
+    try std.testing.expectError(error.CorruptRow, store.getAffiliation("room@conference.localhost", "alice@localhost"));
 }

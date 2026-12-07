@@ -62,7 +62,7 @@ pub fn PepStore(comptime Backend: type) type {
             var iter = try self.backend.iterator(NAMESPACE, prefix);
             defer iter.deinit();
 
-            var list: std.ArrayListUnmanaged(PepItem) = .{};
+            var list: std.ArrayList(PepItem) = .empty;
             errdefer {
                 for (list.items) |item| {
                     allocator.free(item.id);
@@ -105,19 +105,25 @@ pub fn PepStore(comptime Backend: type) type {
             try self.backend.delete(NAMESPACE, key);
         }
 
-        /// Delete all items in a PEP node.
+        /// Delete all items in a PEP node. Every item is attempted; the
+        /// first failure is returned afterwards.
         pub fn deleteNode(self: *Self, allocator: std.mem.Allocator, user: []const u8, node: []const u8) !void {
             const items = try self.getItems(allocator, user, node);
             defer freeItems(allocator, items);
 
+            var first_err: ?anyerror = null;
             for (items) |item| {
                 var key_buf: [512]u8 = undefined;
                 const key = try store_keys.join3(&key_buf, user, node, item.id);
-                self.backend.delete(NAMESPACE, key) catch {};
+                self.backend.delete(NAMESPACE, key) catch |err| {
+                    if (first_err == null) first_err = err;
+                };
             }
+            if (first_err) |err| return err;
         }
 
-        /// Remove all PEP data for a user (account deletion cascade).
+        /// Remove all PEP data for a user (account deletion cascade). Every
+        /// key is attempted; the first failure is returned afterwards.
         pub fn removeAll(self: *Self, allocator: std.mem.Allocator, user: []const u8) !void {
             var prefix_buf: [512]u8 = undefined;
             const prefix = try store_keys.prefix(&prefix_buf, user);
@@ -126,19 +132,25 @@ pub fn PepStore(comptime Backend: type) type {
             defer iter.deinit();
 
             // Collect keys first (can't modify during iteration)
-            var keys: std.ArrayListUnmanaged([]const u8) = .{};
+            var keys: std.ArrayList([]const u8) = .empty;
             defer {
                 for (keys.items) |k| allocator.free(k);
                 keys.deinit(allocator);
             }
 
             while (iter.next()) |kv| {
-                try keys.append(allocator, try allocator.dupe(u8, kv.key));
+                const key = try allocator.dupe(u8, kv.key);
+                errdefer allocator.free(key);
+                try keys.append(allocator, key);
             }
 
+            var first_err: ?anyerror = null;
             for (keys.items) |key| {
-                self.backend.delete(NAMESPACE, key) catch {};
+                self.backend.delete(NAMESPACE, key) catch |err| {
+                    if (first_err == null) first_err = err;
+                };
             }
+            if (first_err) |err| return err;
         }
     };
 }

@@ -220,8 +220,8 @@ pub fn main() !void {
     }
     defer if (archive_backend) |*b| b.close();
 
-    // T87: single archive writer thread — workers enqueue, it alone calls
-    // store(). Compaction stalls no longer freeze an event loop.
+    // T87: single archive writer thread. Workers enqueue and it alone calls
+    // store(), so a compaction stall never blocks an event loop.
     var archive_queue: ?ArchiveWriteQueue = null;
     var archive_writer_thread: ?std.Thread = null;
     if (archive_store != null) {

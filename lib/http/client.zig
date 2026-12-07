@@ -2982,7 +2982,7 @@ test "responseComplete: a field line without a colon is rejected" {
 test "responseComplete: field lines follow the grammar, not a blocklist" {
     // RFC 9110 5.6.2 and RFC 9112 2.2: a bare CR, NUL or other CTL in a
     // field line must not hide a field or reframe the body. Both shapes
-    // below used to degrade to EOF framing with the field gone.
+    // below are refused rather than read as EOF framing without the field.
     const nul_te = "HTTP/1.1 200 OK\r\n\x00Transfer-Encoding: chunked\r\n\r\nhello";
     try std.testing.expectEqual(
         Complete{ .err = HttpError.InvalidResponse },
@@ -3539,7 +3539,7 @@ fn certDerFromPem(allocator: Allocator, pem: []const u8) ![]u8 {
     const end = "-----END CERTIFICATE-----";
     const s0 = std.mem.indexOf(u8, pem, begin) orelse return error.InvalidPem;
     const s1 = std.mem.indexOf(u8, pem, end) orelse return error.InvalidPem;
-    var b64: std.ArrayList(u8) = .{};
+    var b64: std.ArrayList(u8) = .empty;
     defer b64.deinit(allocator);
     for (pem[s0 + begin.len .. s1]) |ch| {
         if (ch == '\n' or ch == '\r' or ch == ' ' or ch == '\t') continue;

@@ -1258,7 +1258,7 @@ test "S23: TLS write retry resends only the pinned slice" {
     try std.testing.expectEqual(@as(usize, a.len), server_conn.ob().pin.?.len);
 
     // Drain: alternate server flushes with client reads; collect everything.
-    var received = std.ArrayList(u8){};
+    var received: std.ArrayList(u8) = .empty;
     defer received.deinit(allocator);
     var rbuf: [16384]u8 = undefined;
     iter = 0;
@@ -1324,7 +1324,7 @@ test "S23: TLS connection wraps the outbox ring after a pinned retry" {
 
     // Drain only the pinned slice, then stop: the ring head has crept
     // past 0 with no retry pinned.
-    var received = std.ArrayList(u8){};
+    var received: std.ArrayList(u8) = .empty;
     defer received.deinit(allocator);
     var rbuf: [16384]u8 = undefined;
     iter = 0;

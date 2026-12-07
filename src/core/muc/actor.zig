@@ -74,7 +74,7 @@ pub fn handleRoomActorMessage(self: *Server, blob: *delivery_queue_mod.Blob, cha
         .invalidate_subscription => |ev| {
             // Cross-worker cache invalidation — local invalidate only;
             // do NOT re-broadcast (would cascade).
-            self.sub_cache.invalidate(sub_cache_mod.hashBareJid(ev.bare_jid));
+            self.sub_cache.invalidate(ev.bare_jid);
         },
         .shadow_join => |ev| {
             muc_handler.handleShadowJoin(self, ev);

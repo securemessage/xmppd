@@ -18,7 +18,6 @@ const handler_mod = @import("../handler.zig");
 
 const log = std.log.scoped(.auth_handler);
 const authFailure = handler_mod.authFailure;
-const hashUsername = handler_mod.hashUsername;
 
 /// Reply bodies must outlive the handler call: the runner encodes the frame
 /// after handleMessage returns, so reply slices point into these
@@ -47,7 +46,7 @@ const FAKE_ITERATIONS: u32 = sasl.scram.default_iteration_count;
 
 /// The persisted fake-derivation key inside {db}/auth: loaded at init or
 /// created once, so a fake salt is as stable across restarts as a real
-/// one (review 770 item 2).
+/// one.
 pub const SECRET_FILE = "scram_secret";
 /// Staging names for atomic publication: SECRET_FILE ++ ".tmp." plus a
 /// per-attempt random suffix, in the same directory so the hard link stays
@@ -282,7 +281,7 @@ fn replayInsert(comptime Store: type, self: *handler_mod.AuthHandler(Store), non
 /// First free-or-expired slot inside the probe window wins. A window of
 /// all-live entries is error.CacheFull: evicting a live tag would reopen it
 /// to replay, so the verify is refused with temporary-auth-failure instead.
-fn replayConsume(comptime Store: type, self: *handler_mod.AuthHandler(Store), nonce: []const u8, now: i64) error{CacheFull,Replayed}!void {
+fn replayConsume(comptime Store: type, self: *handler_mod.AuthHandler(Store), nonce: []const u8, now: i64) error{ CacheFull, Replayed }!void {
     const capacity = self.replay_entries.len;
     if (capacity == 0) return error.CacheFull;
     const ht = replayHomeAndTag(Store, self, nonce);
@@ -321,9 +320,9 @@ fn accountName(req_name: []const u8, uname_buf: []u8) ?[]const u8 {
 
 /// Fetch real credentials for an account name through the daemon cache and
 /// store; null on a lookup miss, error.StoreFailed on a backend error.
-fn lookupCredentials(comptime Store: type, self: *handler_mod.AuthHandler(Store), account_username: []const u8, name_hash: u64) error{StoreFailed}!?sasl.scram.StoredCredentials {
+fn lookupCredentials(comptime Store: type, self: *handler_mod.AuthHandler(Store), account_username: []const u8) error{StoreFailed}!?sasl.scram.StoredCredentials {
     const now = std.time.timestamp();
-    if (self.cacheLookup(name_hash, now)) |c| return c;
+    if (self.cacheLookup(account_username, now)) |c| return c;
 
     // The store read can wait on LMDB or crypto-backed storage work. It is
     // deliberately outside the cache mutex; the generation guards the fill
@@ -332,7 +331,7 @@ fn lookupCredentials(comptime Store: type, self: *handler_mod.AuthHandler(Store)
     const generation = self.cred_generation.load(.acquire);
     const maybe = if (self.store.lookup(self.allocator, account_username)) |m| m else |_| return error.StoreFailed;
     const c = maybe orelse return null;
-    self.cacheStoreIfGenerationCurrent(name_hash, now, c, generation);
+    self.cacheStoreIfGenerationCurrent(account_username, now, c, generation);
     return c;
 }
 
@@ -357,7 +356,7 @@ pub fn handleScramParams(comptime Store: type, self: *handler_mod.AuthHandler(St
         return paramsReply(req.conn_id, &fake);
     };
 
-    const creds = lookupCredentials(Store, self, account_username, hashUsername(account_username)) catch |err| switch (err) {
+    const creds = lookupCredentials(Store, self, account_username) catch |err| switch (err) {
         error.StoreFailed => return authFailure(req.conn_id, .temporary_auth_failure),
     } orelse fakeCredentials(&self.scram_secret, account_username);
     return paramsReply(req.conn_id, &creds);
@@ -404,7 +403,7 @@ pub fn handleScramVerify(comptime Store: type, self: *handler_mod.AuthHandler(St
         return authFailure(req.conn_id, reason);
     }
 
-    const creds = lookupCredentials(Store, self, account_username, hashUsername(account_username)) catch |err| switch (err) {
+    const creds = lookupCredentials(Store, self, account_username) catch |err| switch (err) {
         error.StoreFailed => {
             self.policy.recordOutcome(account_username, req.client_ip, .failure);
             return authFailure(req.conn_id, .temporary_auth_failure);
@@ -1395,4 +1394,42 @@ test "SCRAM v2: params stale after a password change answer scram_stale; next at
     defer client2.deinit();
     const ex = try testkit.scramV2Exchange(&handler, &client2, 2, "10.0.0.1", "pw2", testSnonce(&nb2), &sf2);
     try std.testing.expect(ex.verify_msg.? == .auth_success);
+}
+
+test "a credential cache hit needs the account name, not only its hash" {
+    // Goal: two account names that share a cache hash never read each
+    // other's credentials. Method: no FNV-1a collision is constructed; the
+    // test plants alice's live entry in mallory's slot under mallory's hash,
+    // which is the state a collision produces, then asks for mallory.
+    const allocator = std.testing.allocator;
+
+    var db = try MemoryBackend.open("", .{});
+    defer db.close();
+    var store = TestUserStore.init(&db);
+    try store.addUser(allocator, "alice", "alice-pass");
+    var handler = try TestHandler.init(allocator, &store, testkit.test_handler_opts);
+    defer handler.deinit();
+
+    const now = std.time.timestamp();
+    const alice_creds = (try store.lookup(allocator, "alice")).?;
+    handler.cacheStore("alice", now, alice_creds);
+    try std.testing.expect(handler.cacheLookup("alice", now) != null);
+
+    const slot_mask = handler.cred_cache.len - 1;
+    const mallory_hash = handler_mod.hashUsername("mallory");
+    var planted = handler.cred_cache[handler_mod.hashUsername("alice") & slot_mask];
+    planted.username_hash = mallory_hash;
+    handler.cred_cache[mallory_hash & slot_mask] = planted;
+
+    try std.testing.expect(handler.cacheLookup("mallory", now) == null);
+
+    // Through the message path: mallory has no account, so the params are
+    // the deterministic fake, never alice's salt.
+    const params = handleSync(&handler, .{ .scram_params_request = .{
+        .conn_id = 9,
+        .username = "mallory",
+        .client_ip = "10.0.0.9",
+    } }) orelse return error.NoResponse;
+    try std.testing.expect(params == .scram_params);
+    try std.testing.expect(!std.mem.eql(u8, params.scram_params.salt, &alice_creds.salt));
 }

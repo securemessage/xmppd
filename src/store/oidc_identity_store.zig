@@ -104,7 +104,7 @@ fn decodeRevValue(data: []const u8) StoreError!RevRow {
     return .{
         .iss = data[2 .. 2 + iss_len],
         .sub = data[2 + iss_len .. sub_end],
-        .source = @enumFromInt(data[sub_end]),
+        .source = std.enums.fromInt(Source, data[sub_end]) orelse return error.CorruptRow,
         .bound_at = std.mem.readInt(i64, data[sub_end + 1 ..][0..8], .big),
     };
 }
@@ -970,7 +970,7 @@ test "Resolver: concurrent first logins for one localpart bind exactly one" {
 /// ever write oidc_identities rows through the store.
 const WriteSpy = struct {
     inner: backend_mod.MemoryBackend,
-    writes: std.ArrayListUnmanaged([]const u8) = .empty,
+    writes: std.ArrayList([]const u8) = .empty,
 
     const Self = @This();
 

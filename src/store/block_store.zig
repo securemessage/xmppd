@@ -67,7 +67,7 @@ pub fn BlockStore(comptime Backend: type) type {
             var iter = try self.backend.iterator(NAMESPACE, prefix);
             defer iter.deinit();
 
-            var list: std.ArrayListUnmanaged([]const u8) = .{};
+            var list: std.ArrayList([]const u8) = .empty;
             errdefer {
                 for (list.items) |item| allocator.free(item);
                 list.deinit(allocator);
@@ -88,14 +88,20 @@ pub fn BlockStore(comptime Backend: type) type {
             allocator.free(items);
         }
 
-        /// Remove all block list entries for a user (used during account deletion cascade).
+        /// Remove all block list entries for a user: the "unblock all"
+        /// command and the account deletion cascade. Every entry is
+        /// attempted; the first failure is returned afterwards.
         pub fn removeAll(self: *Self, allocator: std.mem.Allocator, user: []const u8) !void {
             const items = try self.getBlockList(allocator, user);
             defer freeBlockList(allocator, items);
 
+            var first_err: ?anyerror = null;
             for (items) |blocked_jid| {
-                self.unblock(user, blocked_jid) catch {};
+                self.unblock(user, blocked_jid) catch |err| {
+                    if (first_err == null) first_err = err;
+                };
             }
+            if (first_err) |err| return err;
         }
     };
 }

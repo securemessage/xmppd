@@ -1,8 +1,8 @@
 //! # Archive Store (XEP-0313 MAM)
 //!
 //! Stores and retrieves message archives for XEP-0313 (MAM).
-//! Provides paginated read with RSM (Result Set Management) cursors,
-//! filtering by conversation partner, and timestamp-based retention.
+//! Provides paginated read with RSM (Result Set Management) cursors and
+//! filtering by conversation partner. No retention job exists yet.
 //!
 //! ## Key Schema (per design doc §7)
 //!
@@ -11,7 +11,7 @@
 //!
 //! Timestamps are big-endian u64 for lexicographic = chronological ordering.
 //! The v2 by_contact key appends the stanza id so two messages from one
-//! contact in the same second no longer overwrite each other (S32). Within
+//! contact in the same second get distinct index rows (S32). Within
 //! a second the index orders by stanza id, the same order the `messages`
 //! namespace uses. v1 rows (`bare_jid\x00with_jid\x00timestamp_be(8)`) still
 //! answer `with` queries: the timestamp sits at the same offset and the
@@ -163,7 +163,9 @@ pub fn ArchiveStore(comptime Backend: type) type {
             return self.db.get(self.allocator, NS_MESSAGES, key);
         }
 
-        /// Delete messages older than the given timestamp (retention).
+        /// Delete an owner's messages older than the given timestamp. Removes
+        /// `messages` rows only: the matching `by_contact` index rows stay.
+        /// No daemon calls this; retention and account purge are not wired.
         pub fn deleteOlderThan(
             self: *Self,
             owner: []const u8,
@@ -176,7 +178,7 @@ pub fn ArchiveStore(comptime Backend: type) type {
             var iter = try self.db.iterator(NS_MESSAGES, prefix);
             defer iter.deinit();
 
-            var keys_to_delete = std.ArrayListUnmanaged([]u8){};
+            var keys_to_delete: std.ArrayList([]u8) = .empty;
             defer {
                 for (keys_to_delete.items) |k| self.allocator.free(k);
                 keys_to_delete.deinit(self.allocator);
@@ -224,7 +226,7 @@ pub fn ArchiveStore(comptime Backend: type) type {
             defer self.allocator.free(prefix);
 
             const Hit = struct { ts: u64, stanza_id: []u8 };
-            var hits = std.ArrayListUnmanaged(Hit){};
+            var hits: std.ArrayList(Hit) = .empty;
             defer {
                 for (hits.items) |hit| self.allocator.free(hit.stanza_id);
                 hits.deinit(self.allocator);
@@ -281,7 +283,7 @@ pub fn ArchiveStore(comptime Backend: type) type {
             }
 
             // Fetch the actual stanzas
-            var messages = std.ArrayListUnmanaged(ArchivedMessage){};
+            var messages: std.ArrayList(ArchivedMessage) = .empty;
             for (hits.items) |hit| {
                 const primary_key = try self.buildPrimaryKey(owner, hit.ts, hit.stanza_id);
                 defer self.allocator.free(primary_key);
@@ -298,7 +300,7 @@ pub fn ArchiveStore(comptime Backend: type) type {
         }
 
         fn collectResults(self: *Self, iter: *Backend.Iterator, owner: []const u8, opts: QueryOptions) !QueryResult {
-            var messages = std.ArrayListUnmanaged(ArchivedMessage){};
+            var messages: std.ArrayList(ArchivedMessage) = .empty;
             var skipping = opts.after_id != null;
             var count: u32 = 0;
             var complete = true;

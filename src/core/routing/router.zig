@@ -1540,8 +1540,8 @@ test "S14: a cross-worker stanza larger than the old slot cap is delivered" {
     var changes = ChangeList.init(&change_buf);
     dispatchStanza(&server, &alice, &changes);
 
-    // The stanza that used to overflow the 4080-byte slot now crosses
-    // workers in one descriptor; worker 1 receives the full payload.
+    // A stanza above 4080 bytes crosses workers in one descriptor; worker
+    // 1 receives the full payload.
     const Seen = struct {
         count: usize = 0,
         len: usize = 0,
