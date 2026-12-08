@@ -1766,8 +1766,8 @@ fn handleInboundReadable(daemon: *S2sDaemon, batch: *ChangeList, slot: usize) vo
     while (true) {
         // T250: plaintext bytes on the wire while a <proceed/> is parked
         // behind a partial flush are a protocol error, parsed or not.
-        if (session.tls_upgrade_pending and session.read_start < session.read_end) {
-            log.warn("inbound S2S id={d}: {d} plaintext bytes while TLS upgrade pending: stream policy-violation", .{ slot, session.read_end - session.read_start });
+        if (session.tls_upgrade_pending and session.readableSlice().len > 0) {
+            log.warn("inbound S2S id={d}: {d} plaintext bytes while TLS upgrade pending: stream policy-violation", .{ slot, session.readableSlice().len });
             sendStreamError(session, .policy_violation);
             _ = session.flushWrite() catch {};
             daemon.closeInbound(batch, slot);
@@ -1816,8 +1816,8 @@ fn handleInboundReadable(daemon: *S2sDaemon, batch: *ChangeList, slot: usize) vo
         // STARTTLS read-ahead hygiene (T250): plaintext bytes beyond <proceed/>
         // mean the peer spoke before receiving it; they are a protocol error,
         // never silently discarded at handshake completion.
-        if ((session.isTlsHandshaking() or session.tls_upgrade_pending) and session.read_start < session.read_end) {
-            log.warn("inbound S2S id={d}: {d} plaintext bytes after <proceed/>: stream policy-violation", .{ slot, session.read_end - session.read_start });
+        if ((session.isTlsHandshaking() or session.tls_upgrade_pending) and session.readableSlice().len > 0) {
+            log.warn("inbound S2S id={d}: {d} plaintext bytes after <proceed/>: stream policy-violation", .{ slot, session.readableSlice().len });
             sendStreamError(session, .policy_violation);
             _ = session.flushWrite() catch {};
             daemon.closeInbound(batch, slot);
@@ -1847,6 +1847,11 @@ fn handleInboundReadable(daemon: *S2sDaemon, batch: *ChangeList, slot: usize) vo
         recv_attempts += 1;
         const n = session.recv() catch |err| {
             if (err == error.WouldBlock) break;
+            if (err == error.ReadWantWrite) {
+                session.read_retry = .write;
+                _ = armInboundReadRetry(daemon, batch, slot, session);
+                return;
+            }
             daemon.closeInbound(batch, slot);
             return;
         };
@@ -1893,8 +1898,7 @@ fn continueTlsHandshake(daemon: *S2sDaemon, batch: *ChangeList, slot: usize, ses
         // Invariant: no plaintext can outlive <proceed/> (T250 rejects any
         // leftover with policy-violation); the zeroing stays as a start
         // state guard.
-        session.read_start = 0;
-        session.read_end = 0;
+        session.resetReadBuffer();
 
         // OpenSSL may have buffered application data internally during
         // the handshake (client pipelines Finished + new stream open).
@@ -3080,6 +3084,18 @@ fn armInboundWriteRetry(daemon: *S2sDaemon, batch: *ChangeList, slot: usize, ses
     return true;
 }
 
+/// A TLS read that wanted output progress wakes on the same writable edge as
+/// an outbox retry. The edge is one-shot because an idle writable socket is
+/// otherwise a permanent readiness source.
+fn armInboundReadRetry(daemon: *S2sDaemon, batch: *ChangeList, slot: usize, session: *S2sSession) bool {
+    batch.addWriteOnce(session.fd, INBOUND_UDATA_BASE + slot) catch {
+        log.warn("inbound S2S id={d}: read retry arm failed; closing session", .{slot});
+        daemon.closeInbound(batch, slot);
+        return false;
+    };
+    return true;
+}
+
 /// Finish one inbound flush pass: run the deferred STARTTLS upgrade only
 /// after plaintext drained, and re-arm the direction an incomplete outbox
 /// needs. T250 keeps a partially sent <proceed/> out of the TLS record layer.
@@ -3121,6 +3137,17 @@ fn resumeReadBlockedInboundWrite(daemon: *S2sDaemon, batch: *ChangeList, slot: u
 
 fn handleInboundWritable(daemon: *S2sDaemon, batch: *ChangeList, slot: usize) void {
     const session = daemon.getInbound(slot) orelse return;
+
+    // A TLS read blocked behind output progress owns the first writable pass.
+    // The redrive is one level deep: if it still needs write progress, read
+    // dispatch has already re-armed the edge and this pass must not fall
+    // through into unrelated outbox work.
+    if (session.read_retry == .write) {
+        session.read_retry = .none;
+        handleInboundReadable(daemon, batch, slot);
+        if (daemon.getInbound(slot) == null) return;
+        if (session.read_retry == .write) return;
+    }
 
     // If TLS handshake wants to write, drive the handshake
     if (session.isTlsHandshaking()) {
@@ -6165,6 +6192,45 @@ test "S2sDaemon: an inbound read-blocked TLS write waits for readable progress" 
     handleInboundReadable(&daemon, &cl, 1);
     try std.testing.expect(daemon.getInbound(1) == in1.session);
     try std.testing.expectEqual(attempts_before_read + 1, in1.session.write_flush_attempts);
+}
+
+test "S2sDaemon: a TLS read wanting writable progress arms the writable retry" {
+    const alloc = std.testing.allocator;
+    var daemon = try S2sDaemon.init(alloc, "us.example");
+    defer daemon.deinit();
+
+    const in1 = try makeTestInboundTcp(alloc, &daemon, 1);
+    defer posix.close(in1.peer_fd);
+
+    // A connect-state SSL_read first owes a ClientHello. Keep the kernel send
+    // queue full so that read cannot make the output progress it needs.
+    const sndbuf: c_int = 256;
+    try posix.setsockopt(in1.session.fd, posix.SOL.SOCKET, posix.SO.SNDBUF, std.mem.asBytes(&sndbuf));
+    var filler: [4096]u8 = undefined;
+    @memset(&filler, 'x');
+    while (true) {
+        _ = posix.write(in1.session.fd, &filler) catch |err| switch (err) {
+            error.WouldBlock => break,
+            else => return error.FillFailed,
+        };
+    }
+
+    var client_ctx = try SslContext.initClient();
+    defer client_ctx.deinit();
+    client_ctx.disableKtls();
+    in1.session.tls_conn = .{ .conn = try SslConn.initClient(client_ctx, in1.session.fd, null) };
+    in1.session.tls_state = .established;
+
+    var scratch: [8]posix.Kevent = undefined;
+    var cl = ChangeList.init(&scratch);
+    handleInboundReadable(&daemon, &cl, 1);
+
+    try std.testing.expect(daemon.getInbound(1) == in1.session);
+    try std.testing.expectEqual(session_mod.ReadRetryState.write, in1.session.read_retry);
+    try std.testing.expectEqual(@as(usize, 1), cl.count());
+    const ev = cl.slice()[0];
+    try std.testing.expect(ev.filter == std.c.EVFILT.WRITE);
+    try std.testing.expect(ev.flags & std.c.EV.ONESHOT != 0);
 }
 
 test "S2sDaemon: a post-SASL empty receive returns to kqueue readiness" {
@@ -11482,7 +11548,7 @@ test "S2sDaemon: bytes pipelined behind the post-TLS stream open wait for the DA
     var early_buf: [4096]u8 = undefined;
     const early = early_buf[0..drainTlsPeer(&peer, &early_buf)];
     try std.testing.expect(std.mem.indexOf(u8, early, "type='invalid'") == null);
-    try std.testing.expect(in1.session.read_end > in1.session.read_start);
+    try std.testing.expect(in1.session.readableSlice().len > 0);
 
     // Land the chain as absent; the completion sends the features and
     // then parses the buffered verify exactly once.
