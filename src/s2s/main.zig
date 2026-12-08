@@ -6204,7 +6204,7 @@ test "S2sDaemon: a TLS read wanting writable progress arms the writable retry" {
 
     // A connect-state SSL_read first owes a ClientHello. Keep the kernel send
     // queue full so that read cannot make the output progress it needs.
-    const sndbuf: c_int = 256;
+    const sndbuf: c_int = 8192;
     try posix.setsockopt(in1.session.fd, posix.SOL.SOCKET, posix.SO.SNDBUF, std.mem.asBytes(&sndbuf));
     var filler: [4096]u8 = undefined;
     @memset(&filler, 'x');
@@ -6231,6 +6231,27 @@ test "S2sDaemon: a TLS read wanting writable progress arms the writable retry" {
     const ev = cl.slice()[0];
     try std.testing.expect(ev.filter == std.c.EVFILT.WRITE);
     try std.testing.expect(ev.flags & std.c.EV.ONESHOT != 0);
+
+    // Once output space exists, the writable pass re-drives the read first.
+    // The connect-state SSL_read can then send its ClientHello and returns to
+    // ordinary read starvation rather than re-arming writable readiness.
+    var drain_buf: [8192]u8 = undefined;
+    var drained: usize = 0;
+    while (true) {
+        const n = posix.read(in1.peer_fd, &drain_buf) catch |err| switch (err) {
+            error.WouldBlock => break,
+            else => return error.DrainFailed,
+        };
+        if (n == 0) break;
+        drained += n;
+    }
+    try std.testing.expect(drained > 0);
+    std.Thread.sleep(10 * std.time.ns_per_ms);
+    cl.reset();
+    handleInboundWritable(&daemon, &cl, 1);
+    try std.testing.expect(daemon.getInbound(1) == in1.session);
+    try std.testing.expectEqual(session_mod.ReadRetryState.none, in1.session.read_retry);
+    try std.testing.expectEqual(@as(usize, 0), cl.count());
 }
 
 test "S2sDaemon: a post-SASL empty receive returns to kqueue readiness" {
