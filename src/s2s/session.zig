@@ -1042,11 +1042,17 @@ test "S2sSession: a TLS read that needs writable progress is not hidden as Would
     try posix.setsockopt(fds[0], posix.SOL.SOCKET, posix.SO.SNDBUF, std.mem.asBytes(&sndbuf));
     var filler: [4096]u8 = undefined;
     @memset(&filler, 'x');
-    while (true) {
+    var blocked_rounds: u8 = 0;
+    while (blocked_rounds < 4) {
         _ = posix.write(fds[0], &filler) catch |err| switch (err) {
-            error.WouldBlock => break,
+            error.WouldBlock => {
+                blocked_rounds += 1;
+                std.Thread.sleep(2 * std.time.ns_per_ms);
+                continue;
+            },
             else => return error.FillFailed,
         };
+        blocked_rounds = 0;
     }
 
     var client_ctx = try SslContext.initClient();
