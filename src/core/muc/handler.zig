@@ -802,6 +802,12 @@ pub fn handleMucAdminIq(
         if (room.occupants[target_idx]) |*occ| {
             occ.role = .participant;
         }
+    } else {
+        // Any other role, and every affiliation change (a ban included), is
+        // not implemented: answer the request instead of reporting a result
+        // for a change that did not happen.
+        sendIqErrorFromRoom(server, session, room_jid, iq_id, "feature-not-implemented", changes);
+        return;
     }
 
     // Send IQ result
@@ -3061,6 +3067,12 @@ pub fn processRemoteAdminAction(
         if (room.occupants[target_idx]) |*occ| {
             occ.role = .participant;
         }
+    } else {
+        // Any other role, and every affiliation change (a ban included), is
+        // not implemented: answer the request instead of reporting a result
+        // for a change that did not happen.
+        sendIqErrorToRemote(server, ev.room_jid, ev.iq_id, ev.reply_to_worker, ev.reply_to_token, "feature-not-implemented");
+        return;
     }
 
     // Send IQ result back to requester
@@ -3114,11 +3126,9 @@ pub fn processRemoteMamQuery(
     const start_ts = if (ev.start.len > 0) parseTs(ev.start) else null;
     const end_ts = if (ev.end_field.len > 0) parseTs(ev.end_field) else null;
 
-    // RSM params travel with the query (T112); same defaults as the local path.
-    const max: u32 = if (ev.max.len > 0)
-        std.fmt.parseInt(u32, ev.max, 10) catch 50
-    else
-        50;
+    // RSM params travel with the query (T112); same defaults and clamp as the
+    // local path.
+    const max: u32 = mam_handler.parseMax(ev.max);
 
     const query = mam_handler.MamQuery{
         .iq_id = ev.iq_id,
