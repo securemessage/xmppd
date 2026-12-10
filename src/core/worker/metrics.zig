@@ -44,6 +44,10 @@ pub const Externals = struct {
     offline_not_stored: u64 = 0,
     offline_hold_bounces: u64 = 0,
     offline_drain_drops: u64 = 0,
+    /// Presence fan-out skipped because a roster scan failed.
+    presence_scan_drops: u64 = 0,
+    /// PEP notifications skipped for a subscriber on a remote domain.
+    pep_remote_skips: u64 = 0,
     /// C11 SM unacked drain outcomes (T430).
     sm_unacked_stored: u64 = 0,
     sm_unacked_bounced: u64 = 0,
@@ -172,9 +176,10 @@ pub noinline fn dump(worker_id: u16, ext: Externals) void {
         read(&c.drop_changelist_full), read(&c.drop_no_route),         ext.ring_drops_full,      ext.ring_drops_payload,
         ext.room_mailbox_drops,
     });
-    log.info("worker {d} drops (module-global): jid_overflow={d} xworker={d} s2s_bounces={d} offline_not_stored={d} offline_hold_bounces={d} offline_drain={d}", .{
+    log.info("worker {d} drops (module-global): jid_overflow={d} xworker={d} s2s_bounces={d} offline_not_stored={d} offline_hold_bounces={d} offline_drain={d} presence_scan={d} pep_remote={d}", .{
         worker_id,              ext.jid_overflow_drops,   ext.cross_worker_drops,  ext.s2s_bounces,
-        ext.offline_not_stored, ext.offline_hold_bounces, ext.offline_drain_drops,
+        ext.offline_not_stored, ext.offline_hold_bounces, ext.offline_drain_drops, ext.presence_scan_drops,
+        ext.pep_remote_skips,
     });
     log.info("worker {d} scram: exchange_pool_full={d} stale_evictions={d}", .{
         worker_id, read(&c.scram_exchange_full), read(&c.scram_stale),

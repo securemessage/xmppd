@@ -49,6 +49,19 @@ noinline fn noteDrop(comptime fmt: []const u8, args: anytype) void {
     log.warn(fmt, args);
 }
 
+/// Presence fan-out that a roster scan failure skipped entirely (broadcast,
+/// unavailable broadcast, probe set or pending-subscription drain). Counted
+/// so the SIGUSR1 dump shows it; a store error must never drop a broadcast
+/// without a trace.
+pub var presence_scan_drops = std.atomic.Value(u64).init(0);
+
+/// Record one skipped presence fan-out on the cold path.
+noinline fn noteScanDrop(comptime fmt: []const u8, args: anytype) void {
+    @branchHint(.cold);
+    _ = presence_scan_drops.fetchAdd(1, .monotonic);
+    log.warn(fmt, args);
+}
+
 /// Record one over-long-JID skip on the cold path (S4).
 noinline fn noteJidOverflow(comptime fmt: []const u8, args: anytype) void {
     @branchHint(.cold);
@@ -358,7 +371,10 @@ pub fn broadcastPresence(server: *Server, session: *Session, inner_xml: []const 
     var sub_jid_ptrs: [256][]const u8 = undefined;
     const now = std.time.timestamp();
     const sub_count = server.sub_cache.lookupSubscribers(bare_jid, now, sub_jid_buf, &sub_jid_ptrs) orelse blk: {
-        const count = roster.getPresenceSubscribersFixed(bare_jid, sub_jid_buf, &sub_jid_ptrs) catch return;
+        const count = roster.getPresenceSubscribersFixed(bare_jid, sub_jid_buf, &sub_jid_ptrs) catch |err| {
+            noteScanDrop("presence broadcast for '{s}' skipped: subscriber scan failed ({s})", .{ bare_jid, @errorName(err) });
+            return;
+        };
         server.sub_cache.storeSubscribers(bare_jid, now, sub_jid_ptrs[0..count]);
         break :blk count;
     };
@@ -413,7 +429,10 @@ pub fn broadcastUnavailable(server: *Server, session: *Session, changes: *Change
     var sub_jid_ptrs2: [256][]const u8 = undefined;
     const now = std.time.timestamp();
     const sub_count2 = server.sub_cache.lookupSubscribers(bare_jid, now, sub_jid_buf2, &sub_jid_ptrs2) orelse blk: {
-        const count = roster.getPresenceSubscribersFixed(bare_jid, sub_jid_buf2, &sub_jid_ptrs2) catch return;
+        const count = roster.getPresenceSubscribersFixed(bare_jid, sub_jid_buf2, &sub_jid_ptrs2) catch |err| {
+            noteScanDrop("unavailable broadcast for '{s}' skipped: subscriber scan failed ({s})", .{ bare_jid, @errorName(err) });
+            return;
+        };
         server.sub_cache.storeSubscribers(bare_jid, now, sub_jid_ptrs2[0..count]);
         break :blk count;
     };
@@ -459,7 +478,10 @@ pub fn sendPresenceProbes(server: *Server, session: *Session, changes: *ChangeLi
     var probe_jid_ptrs: [256][]const u8 = undefined;
     const now = std.time.timestamp();
     const probe_count = server.sub_cache.lookupSubscriptions(bare_jid, now, probe_jid_buf, &probe_jid_ptrs) orelse blk: {
-        const count = roster.getPresenceSubscriptionsFixed(bare_jid, probe_jid_buf, &probe_jid_ptrs) catch return;
+        const count = roster.getPresenceSubscriptionsFixed(bare_jid, probe_jid_buf, &probe_jid_ptrs) catch |err| {
+            noteScanDrop("presence probes for '{s}' skipped: subscription scan failed ({s})", .{ bare_jid, @errorName(err) });
+            return;
+        };
         server.sub_cache.storeSubscriptions(bare_jid, now, probe_jid_ptrs[0..count]);
         break :blk count;
     };
@@ -1072,7 +1094,10 @@ pub fn deliverPendingSubscriptions(server: *Server, session: *Session, changes: 
         return;
     };
 
-    var iter = roster.backend.iterator(PENDING_SUB_NS, prefix) catch return;
+    var iter = roster.backend.iterator(PENDING_SUB_NS, prefix) catch |err| {
+        noteScanDrop("deliverPendingSubscriptions for '{s}' skipped: iterator failed ({s})", .{ bare_jid, @errorName(err) });
+        return;
+    };
     defer iter.deinit();
 
     var delivered: usize = 0;

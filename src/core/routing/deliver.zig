@@ -247,6 +247,7 @@ pub fn drainDeliveryQueue(self: *Server, changes: *ChangeList) void {
                 const aux = slot_blob.auxBytes();
                 if (aux.len != 0) {
                     routed = routed_payload_mod.decodeAux(aux) orelse {
+                        _ = delivery_queue_mod.cross_worker_drops.fetchAdd(1, .monotonic);
                         log.warn("cross-worker delivery has malformed routed-facts auxiliary data; dropping", .{});
                         return;
                     };
@@ -266,6 +267,7 @@ pub fn drainDeliveryQueue(self: *Server, changes: *ChangeList) void {
                 msg_id = r.stanza_id;
             } else {
                 parsed_parts = stanza_facts.extractStanzaParts(c.server.allocator, stanza_payload) catch |err| {
+                    _ = delivery_queue_mod.cross_worker_drops.fetchAdd(1, .monotonic);
                     log.warn("cross-worker stanza to session {d} dropped: stanza facts unavailable ({s})", .{ local_session_id, @errorName(err) });
                     return;
                 };
@@ -310,6 +312,7 @@ pub fn drainDeliveryQueue(self: *Server, changes: *ChangeList) void {
                     from_jid = r.from_jid;
                 } else {
                     from_attr = stanza_facts.extractAttrValue(c.server.allocator, stanza_payload, "from") catch |err| {
+                        _ = delivery_queue_mod.cross_worker_drops.fetchAdd(1, .monotonic);
                         log.warn("cross-worker message to session {d} dropped: sender unavailable for its offline hold ({s})", .{ local_session_id, @errorName(err) });
                         return;
                     };
