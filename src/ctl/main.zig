@@ -170,7 +170,9 @@ pub fn main() !void {
 
         // Resolve password: --password > --password-file > interactive prompt
         var pass_buf: [256]u8 = undefined;
+        defer std.crypto.secureZero(u8, &pass_buf);
         var file_buf: [256]u8 = undefined;
+        defer std.crypto.secureZero(u8, &file_buf);
         const password = blk: {
             if (cli_password) |p| {
                 break :blk p;
@@ -184,6 +186,10 @@ pub fn main() !void {
                     printErr("cannot read password file\n");
                     return error.InvalidArgs;
                 };
+                if (n == file_buf.len) {
+                    printErr("password file exceeds 256 bytes\n");
+                    return error.InvalidArgs;
+                }
                 const content = std.mem.trimRight(u8, file_buf[0..n], "\r\n");
                 if (content.len == 0) {
                     printErr("password file is empty\n");
@@ -198,6 +204,7 @@ pub fn main() !void {
                 }
                 // Confirm
                 var confirm_buf: [256]u8 = undefined;
+                defer std.crypto.secureZero(u8, &confirm_buf);
                 const confirm = readPassword("Confirm password: ", &confirm_buf) catch return error.InvalidArgs;
                 if (!std.mem.eql(u8, p, confirm)) {
                     printErr("passwords do not match\n");
@@ -223,7 +230,7 @@ pub fn main() !void {
         printOut("User ");
         printOut(jid);
         printOut(" created.\n");
-        signalAuthDaemon();
+        signalAuthDaemon(run_dir);
     } else if (std.mem.eql(u8, command, "deluser")) {
         if (pos.len < 2) {
             printErr("deluser requires a JID argument\n");
@@ -243,7 +250,7 @@ pub fn main() !void {
         printOut("User ");
         printOut(jid);
         printOut(" removed.\n");
-        signalAuthDaemon();
+        signalAuthDaemon(run_dir);
     } else if (std.mem.eql(u8, command, "passwd")) {
         if (pos.len < 2) {
             printErr("passwd requires a JID argument\n");
@@ -253,9 +260,17 @@ pub fn main() !void {
         const username = extractLocal(jid);
 
         var pass_buf: [256]u8 = undefined;
-        const password = try readPassword("New password: ", &pass_buf);
+        defer std.crypto.secureZero(u8, &pass_buf);
+        const password = readPassword("New password: ", &pass_buf) catch {
+            printErr("password must be 1..256 bytes\n");
+            return error.InvalidArgs;
+        };
         var confirm_buf: [256]u8 = undefined;
-        const confirm = try readPassword("Confirm password: ", &confirm_buf);
+        defer std.crypto.secureZero(u8, &confirm_buf);
+        const confirm = readPassword("Confirm password: ", &confirm_buf) catch {
+            printErr("password must be 1..256 bytes\n");
+            return error.InvalidArgs;
+        };
         if (!std.mem.eql(u8, password, confirm)) {
             printErr("passwords do not match\n");
             return error.InvalidArgs;
@@ -272,7 +287,7 @@ pub fn main() !void {
         printOut("Password changed for ");
         printOut(jid);
         printOut(".\n");
-        signalAuthDaemon();
+        signalAuthDaemon(run_dir);
     } else if (std.mem.eql(u8, command, "listusers")) {
         const users = try store.listUsers(allocator);
         defer {
@@ -303,7 +318,7 @@ pub fn main() !void {
         printOut("Account ");
         printOut(jid);
         printOut(" locked.\n");
-        signalAuthDaemon();
+        signalAuthDaemon(run_dir);
     } else if (std.mem.eql(u8, command, "unlock")) {
         if (pos.len < 2) {
             printErr("unlock requires a JID argument\n");
@@ -319,7 +334,7 @@ pub fn main() !void {
         printOut("Account ");
         printOut(jid);
         printOut(" unlocked.\n");
-        signalAuthDaemon();
+        signalAuthDaemon(run_dir);
     } else if (std.mem.eql(u8, command, "invite")) {
         if (pos.len < 2) {
             printErr("invite requires a subcommand: create, list, revoke\n");
@@ -1025,12 +1040,16 @@ fn readPassword(prompt: []const u8, out: *[256]u8) ![]const u8 {
 
     // Read one byte at a time until newline (handles piped input correctly)
     var len: usize = 0;
-    while (len < out.len) {
+    while (true) {
         var byte: [1]u8 = undefined;
         const n = posix.read(stdin_fd, &byte) catch return error.ReadFailed;
         if (n == 0) break; // EOF
         if (byte[0] == '\n') break;
         if (byte[0] == '\r') continue;
+        // A password longer than the buffer is refused, never truncated: the
+        // account would otherwise be created with a prefix the operator does
+        // not know is only part of the password.
+        if (len == out.len) return error.PasswordTooLong;
         out[len] = byte[0];
         len += 1;
     }
@@ -1040,16 +1059,20 @@ fn readPassword(prompt: []const u8, out: *[256]u8) ![]const u8 {
     return out[0..len];
 }
 
-/// Try to send SIGHUP to xmppd-auth if a PID file exists.
-fn signalAuthDaemon() void {
-    const pid_path = "/var/run/xmppd/auth.pid";
+/// Signal xmppd-auth that the accounts may have changed, so it drops its
+/// credential cache. The pid file line is "PID START_SECONDS COMMBASE"
+/// (src/master/procinfo.zig), so only the first field is the pid.
+fn signalAuthDaemon(run_dir: []const u8) void {
+    var path_buf: [std.fs.max_path_bytes]u8 = undefined;
+    const pid_path = std.fmt.bufPrint(&path_buf, "{s}/auth.pid", .{run_dir}) catch return;
     const file = std.fs.cwd().openFile(pid_path, .{}) catch return;
     defer file.close();
 
-    var buf: [32]u8 = undefined;
+    var buf: [80]u8 = undefined;
     const n = file.read(&buf) catch return;
     const trimmed = std.mem.trim(u8, buf[0..n], " \t\r\n");
-    const pid = std.fmt.parseInt(posix.pid_t, trimmed, 10) catch return;
+    const pid_field = std.mem.sliceTo(trimmed, ' ');
+    const pid = std.fmt.parseInt(posix.pid_t, pid_field, 10) catch return;
     _ = std.c.kill(pid, posix.SIG.HUP);
 }
 
