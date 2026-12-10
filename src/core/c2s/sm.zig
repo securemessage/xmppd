@@ -315,6 +315,8 @@ pub fn handleSmResume(self: *Server, session: *Session, elem: xml.Element, chang
     session.stream.state = .active;
     session.roster_interested = detached.roster_interested;
     session.carbons_enabled = detached.carbons_enabled;
+    session.csi_active = detached.csi_active;
+    session.sm_r_outstanding = detached.sm_r_outstanding;
     session.offline_pending = detached.offline_pending;
     session.offline_last_sent_sequence = detached.offline_last_sent_sequence;
     @memcpy(
