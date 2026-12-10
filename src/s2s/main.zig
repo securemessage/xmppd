@@ -84,10 +84,13 @@ fn ignoreSigpipe() void {
 }
 
 /// Set SO_NOSIGPIPE on `fd`, so a write to a reset peer returns an error
-/// even if the process disposition is ever restored.
+/// even if the process disposition is ever restored. The process-wide
+/// SIG_IGN is the backstop, so a failed option is logged, not fatal.
 fn setNoSigpipe(fd: posix.fd_t) void {
     const one: c_int = 1;
-    posix.setsockopt(fd, posix.SOL.SOCKET, so_nosigpipe, std.mem.asBytes(&one)) catch {};
+    posix.setsockopt(fd, posix.SOL.SOCKET, so_nosigpipe, std.mem.asBytes(&one)) catch |err| {
+        log.warn("SO_NOSIGPIPE on fd {d} failed: {s}", .{ fd, @errorName(err) });
+    };
 }
 
 /// Sentinel udata values for kqueue events.
@@ -147,6 +150,14 @@ pub var outbound_stanza_failures = std.atomic.Value(u64).init(0);
 /// udata bases: the low range is the lifecycle range (retry backoff
 /// deadlines, ADR-13) and the .timer arm dispatches on the boundary.
 const CONNECT_DEADLINE_IDENT_BASE: usize = 0x100000;
+
+/// Ident of the one-shot timer that resumes a paused listener. It sits far
+/// above the connect-deadline space, whose counter would need 2^64 attempts
+/// to reach it, and handleTimerEvent checks it first.
+const LISTENER_RESUME_IDENT: usize = std.math.maxInt(usize);
+
+/// How long a paused listener waits before it tries accepting again.
+const LISTENER_RESUME_MS: u32 = 1_000;
 
 /// Backoff schedule for a temporary outbound failure (ADR-13): the
 /// domain's queue survives the attempt and a lifecycle deadline retries
@@ -253,6 +264,11 @@ pub const S2sDaemon = struct {
     /// True while the listener's read interest is paused after an accept
     /// failed on descriptor exhaustion; `closeInbound` re-arms it.
     listener_paused: bool = false,
+
+    /// Set when a write arm for a queued IPC stanza was lost to a full
+    /// changelist; the next iteration re-arms every lane that still holds
+    /// unsent bytes.
+    ipc_write_arm_retry: bool = false,
 
     /// Served MUC host for the to= check on inbound stanzas (S2):
     /// the master forwards [muc] host as --muc-host; conference traffic is
@@ -839,6 +855,10 @@ pub const S2sDaemon = struct {
     /// above are per-target connect deadlines; lower idents are lifecycle
     /// timers (retry backoff, ADR-13) and must not reach the connect path.
     fn handleTimerEvent(self: *S2sDaemon, batch: *ChangeList, ident: usize) void {
+        if (ident == LISTENER_RESUME_IDENT) {
+            self.resumeListener(batch);
+            return;
+        }
         if (ident >= CONNECT_DEADLINE_IDENT_BASE) {
             self.handleConnectDeadline(batch, ident);
             return;
@@ -973,6 +993,9 @@ pub const S2sDaemon = struct {
         self.outbound[slot] = null;
         self.outbound_gens[slot] +%= 1;
         if (self.outbound_gens[slot] == 0) self.outbound_gens[slot] = 1;
+        // A released outbound slot frees a descriptor: a listener paused on
+        // exhaustion can take connections again.
+        self.resumeListener(batch);
     }
 
     /// Answer every stanza still owned by an outbound conn. The conn owns
@@ -1216,14 +1239,7 @@ pub const S2sDaemon = struct {
 
         // A closed session frees a descriptor, so a listener paused on
         // exhaustion can take connections again.
-        if (self.listener_paused and self.listener_fd >= 0) {
-            batch.enableRead(self.listener_fd) catch {
-                log.warn("cannot resume the S2S listener: changelist full", .{});
-                return;
-            };
-            self.listener_paused = false;
-            log.info("S2S listener resumed", .{});
-        }
+        self.resumeListener(batch);
     }
 
     /// Pause the listener's read interest. A level-triggered listener whose
@@ -1236,7 +1252,38 @@ pub const S2sDaemon = struct {
             return;
         };
         self.listener_paused = true;
+        // Exhaustion can be relieved by anything in this process, or by
+        // another process on the host, so a deadline re-arms the listener
+        // even when none of our own descriptors are released.
+        batch.addTimer(LISTENER_RESUME_IDENT, LISTENER_RESUME_MS, true, 0) catch {
+            log.warn("cannot arm the listener resume deadline", .{});
+        };
         log.warn("S2S listener paused: accept failed (descriptor exhaustion)", .{});
+    }
+
+    /// Re-arm write interest on every IPC lane that still holds unsent
+    /// bytes. Runs on the iteration after a lost arm.
+    fn rearmIpcWrites(self: *S2sDaemon, batch: *ChangeList) void {
+        var idx: usize = 0;
+        while (idx < ipc_server_mod.MAX_IPC_CLIENTS) : (idx += 1) {
+            const client = self.ipc.getClient(idx) orelse continue;
+            if (!client.hasPendingSend()) continue;
+            batch.addWriteOnce(client.fd, IPC_CLIENT_UDATA_BASE + idx) catch {
+                // Still full: the next iteration tries again.
+                self.ipc_write_arm_retry = true;
+            };
+        }
+    }
+
+    /// Re-arm the listener after a pause. A no-op when it is not paused.
+    pub fn resumeListener(self: *S2sDaemon, batch: *ChangeList) void {
+        if (!self.listener_paused or self.listener_fd < 0) return;
+        batch.enableRead(self.listener_fd) catch {
+            log.warn("cannot resume the S2S listener: changelist full", .{});
+            return;
+        };
+        self.listener_paused = false;
+        log.info("S2S listener resumed", .{});
     }
 
     /// After the stream open response, send the features for the current
@@ -1493,7 +1540,12 @@ pub fn main() !void {
     const client_cert: ?[*:0]const u8 = if (cert_path) |p| p.ptr else null;
     const client_key: ?[*:0]const u8 = if (key_path) |p| p.ptr else null;
     if (daemon.tls_ctx == null) {
-        log.warn("no TLS context: inbound streams do not advertise STARTTLS and refuse the request", .{});
+        // RFC 7590 3.1: TLS is mandatory for XMPP federation. A daemon with
+        // no server context cannot advertise STARTTLS, and refusing the
+        // request would leave the peer free to run plaintext dialback, so
+        // the daemon does not start at all.
+        log.err("no TLS context: [tls] enabled with tls.cert and tls.key is required for federation; refusing to start", .{});
+        return error.InvalidArgs;
     }
     daemon.tls_client_ctx = SslContext.initClientWithCert(client_cert, client_key) catch |err| {
         log.err("failed to initialize client TLS context: {}", .{err});
@@ -1590,6 +1642,10 @@ pub fn main() !void {
 
     // Main event loop
     while (daemon.running) {
+        if (daemon.ipc_write_arm_retry) {
+            daemon.ipc_write_arm_retry = false;
+            daemon.rearmIpcWrites(&batch);
+        }
         const events = loop.submitAndPoll(batch.slice(), null) catch |err| {
             log.err("event loop poll failed: {}", .{err});
             break;
@@ -2526,13 +2582,13 @@ fn dispatchInboundStanza(daemon: *S2sDaemon, session: *S2sSession, reader: *XmlR
                 continue;
             };
             if (client.hasPendingSend()) {
-                // A lost write arm leaves the stanza in the backlog with no
-                // writable edge: close the lane and count the stanza lost.
                 batch.addWriteOnce(client.fd, IPC_CLIENT_UDATA_BASE + idx) catch {
-                    _ = inbound_stanza_drops.fetchAdd(1, .monotonic);
-                    log.err("inbound stanza to IPC client {d}: write arm failed; closing the lane", .{idx});
-                    closeIpcClientLane(daemon, batch, idx);
-                    return;
+                    // The changelist is full. The stanza stays in the lane's
+                    // backlog and the next iteration re-arms the writable
+                    // edge; closing the lane here would discard its whole
+                    // backlog for one lost arm.
+                    daemon.ipc_write_arm_retry = true;
+                    log.warn("inbound stanza to IPC client {d}: write arm deferred to the next iteration", .{idx});
                 };
             }
             queued = true;
@@ -2543,6 +2599,13 @@ fn dispatchInboundStanza(daemon: *S2sDaemon, session: *S2sSession, reader: *XmlR
     if (!queued) {
         // No core lane took the stanza: tell the peer instead of dropping it.
         _ = inbound_stanza_drops.fetchAdd(1, .monotonic);
+        // RFC 6120 8.3.1: an error stanza is never answered with an error,
+        // and a result IQ needs no answer. Those are counted and dropped.
+        const stanza_type = session.getStanzaType();
+        if (std.mem.eql(u8, stanza_type, "error") or std.mem.eql(u8, stanza_type, "result")) {
+            log.warn("inbound {s} type='{s}' from {s} to {s} dropped: no core lane accepted it", .{ session.getStanzaTag(), stanza_type, fwd_from, fwd_to });
+            return;
+        }
         log.warn("inbound stanza from {s} to {s} bounced: no core lane accepted it", .{ fwd_from, fwd_to });
         var bounce_buf: [1024]u8 = undefined;
         const bounce = session.buildStanzaBounce(&bounce_buf, "service-unavailable") catch {
@@ -4493,6 +4556,9 @@ fn closeIpcClientLane(daemon: *S2sDaemon, batch: *ChangeList, ipc_slot: usize) v
         daemon.ipc_slot_workers[ipc_slot] = null;
     }
     daemon.ipc.closeClient(ipc_slot);
+    // A closed lane frees a descriptor: a listener paused on exhaustion can
+    // take connections again.
+    daemon.resumeListener(batch);
 }
 
 /// Handle readable data on an IPC client connection.
@@ -11755,4 +11821,103 @@ test "s2s config: an unknown file key is a startup error with file:line" {
 test "s2s config: an unknown argument is a startup error, not a warning" {
     var diag: conf.Diag = .{};
     try std.testing.expectError(error.UnknownArgument, loadS2sConfig(std.testing.allocator, &.{"--bogus-arg"}, &diag));
+}
+
+test "S2sDaemon: a stanza no core lane takes bounces, an error stanza does not (RFC 6120 8.3.1)" {
+    const alloc = std.testing.allocator;
+    var daemon = try S2sDaemon.init(alloc, "a.example");
+    defer daemon.deinit();
+    const peer_fd = try attachInboundSocketpairForTest(&daemon, 0);
+    defer posix.close(peer_fd);
+
+    var scratch: [8]posix.Kevent = undefined;
+    var batch = ChangeList.init(&scratch);
+    const stream_open = "<stream:stream xmlns='jabber:server' xmlns:stream='http://etherx.jabber.org/streams' from='b.example' to='a.example' version='1.0'>";
+    try feedInboundForTest(&daemon, &batch, peer_fd, stream_open);
+    const session = daemon.getInbound(0).?;
+    session.stream.setAuthenticated();
+    try std.testing.expect(session.addAuthenticatedDomain("b.example"));
+
+    // No IPC client is attached, so the stanza cannot reach the core. The
+    // peer fd is blocking, so read once: the bounce is already flushed.
+    const drops_before = inbound_stanza_drops.load(.monotonic);
+    try feedInboundForTest(&daemon, &batch, peer_fd, "<message from='bob@b.example' to='alice@a.example' id='m1'><body>hi</body></message>");
+    try std.testing.expectEqual(drops_before + 1, inbound_stanza_drops.load(.monotonic));
+    // The bounce is queued and a writable edge flushes it in production;
+    // this rig has no event loop, so flush it here.
+    _ = session.flushWrite() catch {};
+    var rbuf: [4096]u8 = undefined;
+    const bounce = rbuf[0..(posix.read(peer_fd, &rbuf) catch 0)];
+    try std.testing.expect(std.mem.indexOf(u8, bounce, "service-unavailable") != null);
+    // RFC 6120 8.3.3.19: service-unavailable is a cancel-type error.
+    try std.testing.expect(std.mem.indexOf(u8, bounce, "type='cancel'") != null);
+    try std.testing.expect(std.mem.indexOf(u8, bounce, "id='m1'") != null);
+
+    // An error stanza is never answered with an error: counted and dropped,
+    // with nothing queued for the peer.
+    const error_drops_before = inbound_stanza_drops.load(.monotonic);
+    try feedInboundForTest(&daemon, &batch, peer_fd, "<message type='error' from='bob@b.example' to='alice@a.example' id='e1'><error type='cancel'><item-not-found xmlns='urn:ietf:params:xml:ns:xmpp-stanzas'/></error></message>");
+    try std.testing.expectEqual(error_drops_before + 1, inbound_stanza_drops.load(.monotonic));
+    try std.testing.expect(!session.hasPendingWrite());
+    try std.testing.expect(daemon.getInbound(0) != null);
+}
+
+test "S2sDaemon: a stream error ends the stream (RFC 6120 4.9.1)" {
+    const alloc = std.testing.allocator;
+    var daemon = try S2sDaemon.init(alloc, "a.example");
+    defer daemon.deinit();
+    const peer_fd = try attachInboundSocketpairForTest(&daemon, 0);
+    defer posix.close(peer_fd);
+
+    var scratch: [8]posix.Kevent = undefined;
+    var batch = ChangeList.init(&scratch);
+    const stream_open = "<stream:stream xmlns='jabber:server' xmlns:stream='http://etherx.jabber.org/streams' from='b.example' to='a.example' version='1.0'>";
+    try feedInboundForTest(&daemon, &batch, peer_fd, stream_open);
+    daemon.getInbound(0).?.stream.setAuthenticated();
+
+    // A second stream header on an established stream is a stream error, and
+    // the stream ends after it. The error is flushed before the close, so one
+    // read on the (blocking) peer fd carries it.
+    try feedInboundForTest(&daemon, &batch, peer_fd, stream_open);
+    try std.testing.expect(daemon.getInbound(0) == null);
+    var rbuf: [4096]u8 = undefined;
+    const resp = rbuf[0..(posix.read(peer_fd, &rbuf) catch 0)];
+    try std.testing.expect(std.mem.indexOf(u8, resp, "not-well-formed") != null);
+    try std.testing.expect(std.mem.indexOf(u8, resp, "</stream:stream>") != null);
+}
+
+test "S2sDaemon: a paused listener resumes from its deadline" {
+    const alloc = std.testing.allocator;
+    var daemon = try S2sDaemon.init(alloc, "a.example");
+    defer daemon.deinit();
+
+    // The pause and resume only stage changelist entries, so any descriptor
+    // stands in for the listener.
+    const fds = try posix.pipe();
+    defer posix.close(fds[0]);
+    defer posix.close(fds[1]);
+    daemon.listener_fd = fds[0];
+
+    var scratch: [8]posix.Kevent = undefined;
+    var batch = ChangeList.init(&scratch);
+    daemon.pauseListener(&batch);
+    try std.testing.expect(daemon.listener_paused);
+
+    // The pause arms a resume deadline: descriptor exhaustion can be
+    // relieved by another process, which no close of ours would signal.
+    var saw_deadline = false;
+    for (batch.slice()) |ev| {
+        if (ev.filter == std.c.EVFILT.TIMER and ev.ident == LISTENER_RESUME_IDENT) saw_deadline = true;
+    }
+    try std.testing.expect(saw_deadline);
+
+    batch.reset();
+    daemon.handleTimerEvent(&batch, LISTENER_RESUME_IDENT);
+    try std.testing.expect(!daemon.listener_paused);
+    try std.testing.expectEqual(@as(usize, 1), batch.count());
+    try std.testing.expectEqual(std.c.EVFILT.READ, batch.slice()[0].filter);
+    try std.testing.expectEqual(std.c.EV.ENABLE, batch.slice()[0].flags);
+
+    // The descriptor belongs to the test: deinit must not close it.
+    daemon.listener_fd = -1;
 }

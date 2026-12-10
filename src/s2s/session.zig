@@ -26,6 +26,14 @@ const SslContext = ssl.SslContext;
 const dialback_mod = @import("dialback.zig");
 const net = @import("net");
 
+/// The error type that goes with a stanza error condition (RFC 6120 8.3.3).
+/// Only the conditions this daemon bounces with are listed; anything else is
+/// a wait-type failure.
+fn bounceErrorType(condition: []const u8) []const u8 {
+    if (std.mem.eql(u8, condition, "service-unavailable")) return "cancel";
+    return "wait";
+}
+
 const log = std.log.scoped(.s2s_session);
 
 /// s2s is a single-loop daemon; the counter block is threadlocal so unit
@@ -652,8 +660,9 @@ pub const S2sSession = struct {
 
     /// Build the bounce for an inbound stanza this daemon cannot hand to a
     /// core lane: the original tag with the addresses reversed, `type='error'`
-    /// and a wait-type condition. The payload is not reflected, so the peer
-    /// learns the stanza was refused without receiving its body back.
+    /// and the condition's own error type (RFC 6120 8.3.3). The payload is
+    /// not reflected, so the peer learns the stanza was refused without
+    /// receiving its body back.
     pub fn buildStanzaBounce(self: *const S2sSession, buf: []u8, condition: []const u8) ![]const u8 {
         const tag = self.getStanzaTag();
         var fbs = std.io.fixedBufferStream(buf);
@@ -671,7 +680,9 @@ pub const S2sSession = struct {
             try xml.escapeWrite(w, id);
             try w.writeAll("'");
         }
-        try w.writeAll("><error type='wait'><");
+        try w.writeAll("><error type='");
+        try w.writeAll(bounceErrorType(condition));
+        try w.writeAll("'><");
         try w.writeAll(condition);
         try w.writeAll(" xmlns='urn:ietf:params:xml:ns:xmpp-stanzas'/></error></");
         try w.writeAll(tag);

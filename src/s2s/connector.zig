@@ -624,6 +624,7 @@ pub const OutboundConnection = struct {
             .from_jid = from_copy,
             .to_jid = to_copy,
             .end_pos = self.write_stream_pos,
+            .bytes = stanza_xml.len,
         });
     }
 
@@ -968,11 +969,13 @@ pub const OutboundConnection = struct {
         return self.pending_stanzas.items.len;
     }
 
-    /// Stanza bytes held in the pre-establishment queue. Counted on demand:
-    /// the queue is bounded at MAX_PENDING_STANZAS, so the scan is short.
+    /// Stanza bytes this connection still holds: queued stanzas plus the
+    /// ones already copied into the outbox whose completion has not retired.
+    /// Counted on demand; both queues are bounded at MAX_PENDING_STANZAS.
     pub fn pendingBytes(self: *const OutboundConnection) usize {
         var total: usize = 0;
         for (self.pending_stanzas.items) |stanza| total += stanza.xml.len;
+        for (self.write_stanzas.items) |completion| total += completion.bytes;
         return total;
     }
 
@@ -1004,6 +1007,9 @@ pub const WriteCompletion = struct {
     from_jid: []const u8,
     to_jid: []const u8,
     end_pos: u64,
+    /// Stanza bytes this completion still accounts for, so the byte bound
+    /// covers copied-but-unwritten stanzas as well as queued ones.
+    bytes: usize = 0,
 
     pub fn deinit(self: WriteCompletion, allocator: std.mem.Allocator) void {
         allocator.free(self.from_jid);

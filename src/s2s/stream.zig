@@ -450,3 +450,26 @@ test "S2sStream: close" {
     try std.testing.expectEqual(S2sStreamAction.close, action);
     try std.testing.expectEqual(S2sStreamState.closed, s.state);
 }
+
+test "S2sStream: without a TLS context STARTTLS is not advertised and the request is refused" {
+    var stream = S2sStream.init(.receiving, "a.example");
+    stream.tls_available = false;
+    _ = stream.handleStreamOpen("b.example", "a.example", "1.0");
+
+    const features = stream.getFeatures() orelse return error.NoFeatures;
+    try std.testing.expect(!features.starttls_required);
+
+    switch (stream.handleStarttls()) {
+        .send_error => |err| try std.testing.expectEqual(StreamError.policy_violation, err),
+        else => return error.ExpectedStreamError,
+    }
+}
+
+test "S2sStream: with a TLS context STARTTLS is advertised and proceeds" {
+    var stream = S2sStream.init(.receiving, "a.example");
+    _ = stream.handleStreamOpen("b.example", "a.example", "1.0");
+
+    const features = stream.getFeatures() orelse return error.NoFeatures;
+    try std.testing.expect(features.starttls_required);
+    try std.testing.expect(stream.handleStarttls() == .send_tls_proceed);
+}
