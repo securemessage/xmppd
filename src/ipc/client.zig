@@ -56,6 +56,10 @@ pub const IpcClient = struct {
     /// Whether the connection is established.
     connected: bool = false,
 
+    /// Bytes of the frame the last `nextMessage` returned, wiped before the
+    /// next read parses over them.
+    last_frame: []u8 = &.{},
+
     /// Connect to an IPC server at the given Unix socket path.
     pub fn connect(self: *IpcClient, path: []const u8) !void {
         if (self.connected) return error.AlreadyConnected;
@@ -187,6 +191,10 @@ pub const IpcClient = struct {
             self.reader = protocol.FrameReader.init(try a.alloc(u8, RECV_BUF_SIZE));
         }
 
+        // recv() compacts the buffer, so the previous frame's bytes have to
+        // be wiped before it runs.
+        self.wipeLastFrame();
+
         const rr = self.reader.recv(self.fd) catch |err| {
             self.connected = false;
             return err;
@@ -195,15 +203,27 @@ pub const IpcClient = struct {
         return rr;
     }
 
+    /// Zero the bytes of the frame the last `nextMessage` returned: a SASL
+    /// PLAIN response or a password change carries the password in it.
+    pub fn wipeLastFrame(self: *IpcClient) void {
+        if (self.last_frame.len == 0) return;
+        std.crypto.secureZero(u8, self.last_frame);
+        self.last_frame = &.{};
+    }
+
     /// Try to extract one complete message from the receive buffer.
     /// Returns null if no complete frame is available yet.
     /// The returned Message borrows from the recv buffer — process it
     /// before calling nextMessage() or recv() again.
     pub fn nextMessage(self: *IpcClient) NextMessageError!?protocol.Message {
+        // The previous frame's bytes are still in place (no recv() since):
+        // wipe them before a new frame is parsed over the same region.
+        self.wipeLastFrame();
         const frame = try self.reader.next() orelse return null;
         const msg = try protocol.decode(frame.payload);
         // consume() only moves the cursor; the decoded slices stay valid
         // until the next recv() compacts the consumed prefix away.
+        self.last_frame = @constCast(frame.payload);
         self.reader.consume(frame.consumed);
         return msg;
     }

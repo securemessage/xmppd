@@ -48,6 +48,23 @@ fn setNoSigpipe(fd: posix.fd_t) !void {
     try posix.setsockopt(fd, posix.SOL.SOCKET, so_nosigpipe, std.mem.asBytes(&one));
 }
 
+/// True when `path` is a socket file that nothing listens on: a file left
+/// behind by a daemon that died without cleanup. A live listener accepts the
+/// probe, and a path that is not a socket is never reported as stale.
+fn pathIsStaleSocket(path: []const u8) bool {
+    const st = std.fs.cwd().statFile(path) catch return false;
+    if (st.kind != .unix_domain_socket) return false;
+
+    const fd = posix.socket(posix.AF.UNIX, posix.SOCK.STREAM | posix.SOCK.CLOEXEC, 0) catch return false;
+    defer posix.close(fd);
+    var addr: std.c.sockaddr.un = std.mem.zeroes(std.c.sockaddr.un);
+    addr.family = posix.AF.UNIX;
+    if (path.len >= addr.path.len) return false;
+    @memcpy(addr.path[0..path.len], path);
+    posix.connect(fd, @ptrCast(&addr), @sizeOf(std.c.sockaddr.un)) catch return true;
+    return false;
+}
+
 /// Whether an IPC peer may connect: root, the daemon's own uid, or any
 /// peer group (effective or supplementary) equal to the daemon's gid.
 /// Fails closed when LOCAL_PEERCRED is unavailable.
@@ -95,6 +112,11 @@ pub const IpcConn = struct {
     /// Set when the slot is activated (IpcServer.accept) or by tests.
     alloc: ?std.mem.Allocator = null,
     active: bool = false,
+    /// Bytes of the frame the last `nextMessage` returned. They stay in the
+    /// buffer until the next recv() compacts them, so a SASL PLAIN response,
+    /// a registration or a password change would keep its password readable
+    /// in daemon memory until a later frame happened to overwrite it.
+    last_frame: []u8 = &.{},
 
     /// Pull bytes into the frame buffer until EAGAIN, full, or EOF.
     /// .eof is the peer's orderly shutdown; .would_block moved nothing:
@@ -104,7 +126,17 @@ pub const IpcConn = struct {
         // uninitialized slot, and .full on it would wedge the lane
         // instead of dying loudly.
         if (self.reader.buf.len == 0) return error.BufferNotAllocated;
+        // recv() compacts the buffer, so the previous frame's bytes have to
+        // be wiped before it runs.
+        self.wipeLastFrame();
         return self.reader.recv(self.fd);
+    }
+
+    /// Zero the bytes of the frame the last `nextMessage` returned.
+    pub fn wipeLastFrame(self: *IpcConn) void {
+        if (self.last_frame.len == 0) return;
+        std.crypto.secureZero(u8, self.last_frame);
+        self.last_frame = &.{};
     }
 
     /// Extract the next complete message from the recv buffer.
@@ -112,10 +144,14 @@ pub const IpcConn = struct {
     /// The returned Message borrows from the recv buffer — process it
     /// before calling nextMessage() or recv() again.
     pub fn nextMessage(self: *IpcConn) (protocol.NextError || protocol.DecodeError)!?protocol.Message {
+        // The previous frame's bytes are still in place (no recv() since):
+        // wipe them before a new frame is parsed over the same region.
+        self.wipeLastFrame();
         const frame = try self.reader.next() orelse return null;
         const msg = try protocol.decode(frame.payload);
         // consume() only moves the cursor; the decoded slices stay valid
         // until the next recv() compacts the consumed prefix away.
+        self.last_frame = @constCast(frame.payload);
         self.reader.consume(frame.consumed);
         return msg;
     }
@@ -189,6 +225,9 @@ pub const IpcServer = struct {
     /// Path to the socket file (for cleanup).
     socket_path: [108]u8 = std.mem.zeroes([108]u8),
     path_len: usize = 0,
+    /// Inode of the socket file this server bound, or 0 when it could not be
+    /// read. deinit removes the path only while it still names this socket.
+    bound_inode: u64 = 0,
 
     pub fn init(allocator: std.mem.Allocator) IpcServer {
         return .{ .allocator = allocator };
@@ -199,15 +238,23 @@ pub const IpcServer = struct {
         const sock = try posix.socket(posix.AF.UNIX, posix.SOCK.STREAM | posix.SOCK.NONBLOCK, 0);
         errdefer posix.close(sock);
 
-        // Remove stale socket file
-        std.fs.cwd().deleteFile(path) catch {};
-
         var addr: std.c.sockaddr.un = std.mem.zeroes(std.c.sockaddr.un);
         addr.family = posix.AF.UNIX;
         if (path.len >= addr.path.len) return error.PathTooLong;
         @memcpy(addr.path[0..path.len], path);
 
-        try posix.bind(sock, @ptrCast(&addr), @sizeOf(std.c.sockaddr.un));
+        // Bind first: unlinking before the bind would take a live daemon's
+        // socket out from under it, and a non-socket file at the path must
+        // be refused rather than removed. Only a socket file nothing
+        // listens on is stale, and only that one is unlinked (once).
+        posix.bind(sock, @ptrCast(&addr), @sizeOf(std.c.sockaddr.un)) catch |err| switch (err) {
+            error.AddressInUse => {
+                if (!pathIsStaleSocket(path)) return err;
+                std.fs.cwd().deleteFile(path) catch return err;
+                try posix.bind(sock, @ptrCast(&addr), @sizeOf(std.c.sockaddr.un));
+            },
+            else => return err,
+        };
         try posix.listen(sock, 8);
 
         // The socket must not be world-writable (T258): group mode is the
@@ -222,6 +269,9 @@ pub const IpcServer = struct {
         self.listen_fd = sock;
         @memcpy(self.socket_path[0..path.len], path);
         self.path_len = path.len;
+        // Remember which inode this server created, so deinit never removes a
+        // socket another daemon bound after this one exited.
+        self.bound_inode = if (std.fs.cwd().statFile(path)) |st| st.inode else |_| 0;
 
         log.info("IPC server listening on {s}", .{path});
     }
@@ -319,10 +369,19 @@ pub const IpcServer = struct {
             posix.close(self.listen_fd);
             self.listen_fd = -1;
         }
-        // Remove socket file
+        // Remove the socket file, but only while it is still the one this
+        // server bound: a daemon that started after this one exited owns the
+        // path now, and unlinking it would take that daemon's socket away.
         if (self.path_len > 0) {
             const path = self.socket_path[0..self.path_len];
-            std.fs.cwd().deleteFile(path) catch {};
+            const st = std.fs.cwd().statFile(path) catch null;
+            if (st) |s| {
+                if (self.bound_inode == 0 or s.inode == self.bound_inode) {
+                    std.fs.cwd().deleteFile(path) catch {};
+                } else {
+                    log.warn("IPC socket {s} now belongs to another process; leaving it", .{path});
+                }
+            }
         }
     }
 };
