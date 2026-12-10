@@ -360,6 +360,9 @@ pub const Session = struct {
     iq_roster_item_jid: []const u8 = "",
     iq_roster_item_name: []const u8 = "",
     iq_roster_item_sub: []const u8 = "",
+    /// The `affiliation` attribute of a MUC admin <item> (XEP-0045 9.1). No
+    /// affiliation change is implemented, so its presence answers the IQ.
+    iq_muc_item_affiliation: []const u8 = "",
     /// Number of <item> elements seen inside a roster set IQ (for multi-item rejection).
     iq_roster_item_count: u8 = 0,
     /// Number of <group> elements seen inside the current roster <item>.

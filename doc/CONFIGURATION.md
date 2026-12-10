@@ -60,8 +60,8 @@ listed under the daemon that accepts them.
 | `lane_threads` | `0` | auth | Auth IPC/event lane threads; `0` follows `core.workers` |
 | `registration` | `false` | auth | In-band registration (XEP-0077) |
 | `require_invite` | `true` | auth | Require invitation code for registration |
-| `login_rate_ceiling` | `512` | auth | Sustained SCRAM login rate the replay cache is sized for (capacity = ceiling x nonce window) |
-| `scram_nonce_window_seconds` | `60` | auth | Seconds a core-minted server nonce stays consumable; also the replay-cache entry TTL |
+| `login_rate_ceiling` | `512` | auth | Sustained SCRAM login rate the replay cache is sized for (capacity = ceiling x nonce window; the product is refused above 2000000 entries) |
+| `scram_nonce_window_seconds` | `60` | auth | Seconds a core-minted server nonce stays consumable; also the replay-cache entry TTL (the product with login_rate_ceiling is refused above 2000000 entries) |
 | `scram_nonce_skew_seconds` | `15` | auth | Seconds of forward clock skew tolerated on server-nonce timestamps |
 
 ### [s2s]

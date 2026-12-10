@@ -709,6 +709,14 @@ pub fn handleMucAdminIq(
     var room_jid_buf: [router.BARE_JID_MAX]u8 = undefined;
     const room_jid = buildRoomJid(&room_jid_buf, room_local, muc_host) orelse return;
 
+    // Any affiliation change, a ban included, is not implemented: answer the
+    // request here, before it is routed to the owning worker, rather than
+    // letting a role-only path reply to a change that did not happen.
+    if (session.iq_muc_item_affiliation.len > 0) {
+        sendIqErrorFromRoom(server, session, room_jid, iq_id, "feature-not-implemented", changes);
+        return;
+    }
+
     // Ownership routing
     const owner = room_registry.roomOwner(room_jid, muc_actor.getWorkerCount(server));
     if (owner != server.worker_id) {
@@ -4661,4 +4669,50 @@ test "R-385: a full buffer on a deliverable stanza still flags overflow teardown
 
     try std.testing.expect(session.sm_overflow);
     try std.testing.expectEqual(drops_before, delivery_queue.oversize_queue_drops.load(.monotonic));
+}
+
+test "MUC admin: an affiliation change answers feature-not-implemented" {
+    var server: Server = undefined;
+    try server.init("localhost", "127.0.0.1", 0, std.testing.allocator);
+    defer server.deinit();
+    var reg = RoomRegistry.init(std.testing.allocator);
+    defer reg.deinit();
+    server.room_registry = &reg;
+    server.muc_host = "conference.localhost";
+
+    const room = try reg.createRoom("room@conference.localhost", .{ .persistent = false });
+    _ = try room.addOccupant("mod", "mod@localhost/x", "mod@localhost", st(0, 1), 0, .moderator, .owner);
+
+    const allocator = std.testing.allocator;
+    const session = try allocator.create(Session);
+    defer allocator.destroy(session);
+    session.init(-1, 0, server.server_host, false, allocator);
+    defer session.deinit();
+    session.stream.setBoundJid(.{ .local = "mod", .domain = "localhost", .resource = "x" });
+
+    var scratch: [16]std.posix.Kevent = undefined;
+    var changes = ChangeList.init(&scratch);
+
+    // The canonical XEP-0045 9.1 ban: an <item> with an affiliation and no
+    // nick. It used to be answered bad-request (the attribute was never
+    // parsed); it must be answered feature-not-implemented, with no state
+    // change.
+    session.iq_roster_item_jid = "";
+    session.iq_roster_item_sub = "";
+    session.iq_muc_item_affiliation = "outcast";
+    handleMucAdminIq(&server, session, "room", "ban1", &changes);
+
+    try std.testing.expectEqual(@as(usize, 1), room.occupant_count);
+    try std.testing.expect(session.conn.hasPendingWrite());
+
+    // An item that carries both a role and an affiliation is refused too:
+    // the role must not be applied while the affiliation is dropped.
+    session.iq_roster_item_jid = "mod";
+    session.iq_roster_item_sub = "none";
+    session.iq_muc_item_affiliation = "outcast";
+    handleMucAdminIq(&server, session, "room", "ban2", &changes);
+    // The moderator was not kicked: the affiliation change refuses the whole
+    // item, including the role it carried.
+    try std.testing.expectEqual(@as(usize, 1), room.occupant_count);
+    try std.testing.expect(room.findByNick("mod") != null);
 }

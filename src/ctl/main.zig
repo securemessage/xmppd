@@ -35,6 +35,7 @@ const ipc_protocol = @import("ipc_protocol");
 const precis = @import("precis_username");
 const conf = @import("conf");
 const schema = @import("schema");
+const procinfo = @import("procinfo");
 
 threadlocal var ctl_precis_scratch: precis.Scratch = undefined;
 const backend_mod = @import("backend");
@@ -182,14 +183,22 @@ pub fn main() !void {
                     return error.InvalidArgs;
                 };
                 defer f.close();
+                // The prompt accepts up to 256 bytes, so a file of exactly
+                // that size (255 characters and a newline) must be accepted
+                // too: size the file first instead of inferring from a full
+                // buffer.
+                const size = f.stat() catch {
+                    printErr("cannot stat password file\n");
+                    return error.InvalidArgs;
+                };
+                if (size.size > file_buf.len) {
+                    printErr("password file exceeds 256 bytes\n");
+                    return error.InvalidArgs;
+                }
                 const n = f.read(&file_buf) catch {
                     printErr("cannot read password file\n");
                     return error.InvalidArgs;
                 };
-                if (n == file_buf.len) {
-                    printErr("password file exceeds 256 bytes\n");
-                    return error.InvalidArgs;
-                }
                 const content = std.mem.trimRight(u8, file_buf[0..n], "\r\n");
                 if (content.len == 0) {
                     printErr("password file is empty\n");
@@ -1061,7 +1070,9 @@ fn readPassword(prompt: []const u8, out: *[256]u8) ![]const u8 {
 
 /// Signal xmppd-auth that the accounts may have changed, so it drops its
 /// credential cache. The pid file line is "PID START_SECONDS COMMBASE"
-/// (src/master/procinfo.zig), so only the first field is the pid.
+/// (src/master/procinfo.zig); pid numbers recycle, so the recorded start
+/// time and command name must match the live process before anything is
+/// signalled (T259). SIGHUP's default action terminates the process.
 fn signalAuthDaemon(run_dir: []const u8) void {
     var path_buf: [std.fs.max_path_bytes]u8 = undefined;
     const pid_path = std.fmt.bufPrint(&path_buf, "{s}/auth.pid", .{run_dir}) catch {
@@ -1074,9 +1085,23 @@ fn signalAuthDaemon(run_dir: []const u8) void {
     var buf: [80]u8 = undefined;
     const n = file.read(&buf) catch return;
     const trimmed = std.mem.trim(u8, buf[0..n], " \t\r\n");
-    const pid_field = std.mem.sliceTo(trimmed, ' ');
+    var fields = std.mem.tokenizeScalar(u8, trimmed, ' ');
+    const pid_field = fields.next() orelse return;
+    const start_field = fields.next() orelse return;
+    const base = fields.next() orelse return;
     const pid = std.fmt.parseInt(posix.pid_t, pid_field, 10) catch return;
-    _ = std.c.kill(pid, posix.SIG.HUP);
+    const start_sec = std.fmt.parseInt(i64, start_field, 10) catch {
+        printErr("auth.pid has no usable start time; not signalling\n");
+        return;
+    };
+
+    if (!procinfo.procMatchesIdentity(pid, base, start_sec)) {
+        printErr("auth.pid does not name a live xmppd-auth; its credential cache may stay stale for 30 s\n");
+        return;
+    }
+    if (std.c.kill(pid, posix.SIG.HUP) != 0) {
+        printErr("cannot signal xmppd-auth; its credential cache may stay stale for 30 s\n");
+    }
 }
 
 fn printOut(msg: []const u8) void {

@@ -2216,6 +2216,14 @@ pub fn build(b: *std.Build) void {
     ctl_user_store_mod.addImport("precis_username", precis_username_mod);
     ctl_user_store_mod.addImport("oidc_identity_store", ctl_ids_mod);
 
+    // The pid-file identity check xmppctl runs before it signals a daemon
+    // (src/master/procinfo.zig); the module has no imports of its own.
+    const procinfo_mod = b.createModule(.{
+        .root_source_file = b.path("src/master/procinfo.zig"),
+        .target = target,
+        .optimize = optimize,
+        .link_libc = true,
+    });
     const ctl_mod = b.createModule(.{
         .root_source_file = b.path("src/ctl/main.zig"),
         .target = target,
@@ -2252,6 +2260,7 @@ pub fn build(b: *std.Build) void {
     ctl_mod.addImport("root_allocator", root_allocator_mod);
     ctl_mod.addImport("conf", conf_mod);
     ctl_mod.addImport("schema", schema_mod);
+    ctl_mod.addImport("procinfo", procinfo_mod);
 
     const ctl_exe = b.addExecutable(.{
         .name = "xmppctl",
@@ -2281,6 +2290,7 @@ pub fn build(b: *std.Build) void {
     ctl_test_mod.addImport("root_allocator", root_allocator_mod);
     ctl_test_mod.addImport("conf", conf_mod);
     ctl_test_mod.addImport("schema", schema_mod);
+    ctl_test_mod.addImport("procinfo", procinfo_mod);
 
     const ctl_tests = b.addTest(.{
         .name = "xmppctl-tests",

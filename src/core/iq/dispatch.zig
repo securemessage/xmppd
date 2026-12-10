@@ -74,7 +74,7 @@ fn queueStanzaOrDrop(session: *Session, stanza: []const u8, comptime what: []con
     }
 }
 
-// Types from worker/worker.zig — imported via the parent module's compilation unit.
+// Types from worker/worker.zig, imported via the parent module's compilation unit.
 const server_mod = @import("../worker/worker.zig");
 const c2s_session = @import("../c2s/session.zig");
 const precis = @import("precis_username");
@@ -151,6 +151,7 @@ pub fn handleIq(session: *Session, elem: xml.Element, server_host: []const u8) v
     session.iq_roster_item_jid = "";
     session.iq_roster_item_name = "";
     session.iq_roster_item_sub = "";
+    session.iq_muc_item_affiliation = "";
     session.iq_type = type_str;
     session.iq_id = id_str;
 }
@@ -264,10 +265,12 @@ pub fn handleIqChild(session: *Session, elem: xml.Element) void {
             session.iq_roster_has_empty_group = true;
         }
     } else if (std.mem.eql(u8, elem.local_name, "item") and std.mem.eql(u8, ns, xml.ns.muc_admin)) {
-        // MUC admin item: reuse roster item fields (nick→jid, role→sub)
+        // MUC admin item: reuse roster item fields (nick→jid, role→sub) and
+        // keep the affiliation, which no code path implements (XEP-0045 9.1).
         for (elem.attributes) |attr| {
             if (std.mem.eql(u8, attr.local_name, "nick")) session.iq_roster_item_jid = attr.value;
             if (std.mem.eql(u8, attr.local_name, "role")) session.iq_roster_item_sub = attr.value;
+            if (std.mem.eql(u8, attr.local_name, "affiliation")) session.iq_muc_item_affiliation = attr.value;
         }
     } else if (std.mem.eql(u8, elem.local_name, "ping") and std.mem.eql(u8, ns, xml.ns.ping)) {
         session.iq_child_ns = ns;
@@ -428,6 +431,7 @@ pub fn dispatchIq(server: *Server, session: *Session, changes: *ChangeList) void
         session.iq_roster_item_jid = "";
         session.iq_roster_item_name = "";
         session.iq_roster_item_sub = "";
+        session.iq_muc_item_affiliation = "";
         session.iq_roster_item_count = 0;
         session.iq_roster_group_count = 0;
         session.iq_roster_has_empty_group = false;
