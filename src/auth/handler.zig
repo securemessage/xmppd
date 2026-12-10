@@ -847,3 +847,30 @@ test "AuthMetrics: crypto-pool completions move jobs, high-water and latency" {
     // histogram means the latency stamp was dropped, not measured.
     try std.testing.expect(counterValue(&c.pool_latency_us[0]) < 8);
 }
+
+test "credential cache: cacheClear drops every entry and moves the generation" {
+    const allocator = std.testing.allocator;
+    var db = try MemoryBackend.open("", .{});
+    defer db.close();
+    var store = TestUserStore.init(&db);
+    try store.addUser(allocator, "alice", "secret123");
+    var handler = try TestHandler.init(allocator, &store, .{});
+    defer handler.deinit();
+
+    const now: i64 = 1_700_000_000;
+    const creds = try sasl.StoredCredentials.derive("secret123", @splat(11), 4096);
+    handler.cacheStore("alice", now, creds);
+    try std.testing.expect(handler.cacheLookup("alice", now) != null);
+
+    // A fill that sampled the generation before the clear must not publish
+    // after it.
+    const generation_before = handler.cred_generation.load(.acquire);
+
+    // SIGHUP (an out-of-process writer changed accounts) must not leave the
+    // entry serving the old credentials.
+    handler.cacheClear();
+    try std.testing.expect(handler.cacheLookup("alice", now) == null);
+
+    handler.cacheStoreIfGenerationCurrent("alice", now, creds, generation_before);
+    try std.testing.expect(handler.cacheLookup("alice", now) == null);
+}
