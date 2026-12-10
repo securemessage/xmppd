@@ -91,6 +91,16 @@ pub const Tag = enum(u8) {
     s2s_worker_hello = 0x15,
 };
 
+/// True when a decoded message carries a credential in its payload, so the
+/// receive buffer must be wiped before the next read parses over it. The
+/// core-to-auth direction is the only one that does.
+pub fn carriesCredential(msg: Message) bool {
+    return switch (msg) {
+        .auth_request, .register_request, .password_change_request, .scram_verify => true,
+        else => false,
+    };
+}
+
 /// SASL mechanism identifier byte.
 pub const MechanismId = enum(u8) {
     plain = 0x01,
