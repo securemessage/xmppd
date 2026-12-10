@@ -30,7 +30,12 @@ const log = std.log.scoped(.s2s_session);
 
 /// s2s is a single-loop daemon; the counter block is threadlocal so unit
 /// tests on other threads cannot race the production loop's counters.
-threadlocal var inbound_outbox_counters: net.Counters = .{};
+pub threadlocal var inbound_outbox_counters: net.Counters = .{};
+
+/// The loop thread's outbox counter block, for the SIGUSR1 dump.
+pub fn inboundCounters() *const net.Counters {
+    return &inbound_outbox_counters;
+}
 
 /// Phase of the async inbound DANE chain (X2b): which record query the
 /// pending dane_key refers to.
@@ -107,7 +112,7 @@ pub const S2sSession = struct {
     remote_domain_buf: [256]u8 = undefined,
     remote_domain_len: usize = 0,
     /// Stream ID we assign to this session.
-    stream_id_buf: [32]u8 = undefined,
+    stream_id_buf: [64]u8 = undefined,
     stream_id_len: usize = 0,
     /// Pending db:verify tracking for dialback callback verification.
     db_verify_from_buf: [256]u8 = undefined,
@@ -291,7 +296,9 @@ pub const S2sSession = struct {
             .outbox = net.Outbox.init(ring, alloc, OUTBOX_MAX_BYTES, &inbound_outbox_counters),
         };
         // Generate a simple stream ID
-        const id_str = std.fmt.bufPrint(&session.stream_id_buf, "s2s-{d}-{d}", .{ id, std.time.milliTimestamp() }) catch "s2s-0";
+        // The stream id correlates a dialback exchange, so a truncated or
+        // shared id would break db:verify correlation: fail the session.
+        const id_str = try std.fmt.bufPrint(&session.stream_id_buf, "s2s-{d}-{d}", .{ id, std.time.milliTimestamp() });
         session.stream_id_len = id_str.len;
         return session;
     }
@@ -640,6 +647,35 @@ pub const S2sSession = struct {
         try writer.writeAll("<stream:error><");
         try writer.writeAll(error_name);
         try writer.writeAll(" xmlns='urn:ietf:params:xml:ns:xmpp-streams'/></stream:error></stream:stream>");
+        return fbs.getWritten();
+    }
+
+    /// Build the bounce for an inbound stanza this daemon cannot hand to a
+    /// core lane: the original tag with the addresses reversed, `type='error'`
+    /// and a wait-type condition. The payload is not reflected, so the peer
+    /// learns the stanza was refused without receiving its body back.
+    pub fn buildStanzaBounce(self: *const S2sSession, buf: []u8, condition: []const u8) ![]const u8 {
+        const tag = self.getStanzaTag();
+        var fbs = std.io.fixedBufferStream(buf);
+        const w = fbs.writer();
+        try w.writeAll("<");
+        try w.writeAll(tag);
+        try w.writeAll(" from='");
+        try xml.escapeWrite(w, self.getStanzaTo());
+        try w.writeAll("' to='");
+        try xml.escapeWrite(w, self.getStanzaFrom());
+        try w.writeAll("' type='error'");
+        const id = self.getStanzaId();
+        if (id.len > 0) {
+            try w.writeAll(" id='");
+            try xml.escapeWrite(w, id);
+            try w.writeAll("'");
+        }
+        try w.writeAll("><error type='wait'><");
+        try w.writeAll(condition);
+        try w.writeAll(" xmlns='urn:ietf:params:xml:ns:xmpp-stanzas'/></error></");
+        try w.writeAll(tag);
+        try w.writeAll(">");
         return fbs.getWritten();
     }
 

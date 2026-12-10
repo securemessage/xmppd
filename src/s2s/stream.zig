@@ -158,6 +158,11 @@ pub const S2sStream = struct {
     /// Whether the peer is authenticated (EXTERNAL or dialback).
     authenticated: bool = false,
 
+    /// Whether this daemon can upgrade an inbound stream to TLS. A receiving
+    /// stream without a TLS context does not advertise STARTTLS and refuses
+    /// the request; an initiating stream always has a client context.
+    tls_available: bool = true,
+
     pub fn init(role: Role, local_domain: []const u8) S2sStream {
         return .{
             .role = role,
@@ -219,7 +224,10 @@ pub const S2sStream = struct {
     /// Get the feature set for the current state.
     pub fn getFeatures(self: *const S2sStream) ?S2sFeatureSet {
         return switch (self.state) {
-            .features_tls => .{ .starttls_required = true },
+            // No TLS context: the stream cannot be upgraded, so STARTTLS is
+            // not advertised at all (RFC 7590 3.1 makes TLS mandatory for
+            // federation; a server that cannot offer it must not claim it).
+            .features_tls => if (self.tls_available) .{ .starttls_required = true } else .{},
             .features_auth => .{
                 .sasl_external = self.dane_verified,
                 .dialback = !self.dane_verified,
@@ -231,6 +239,9 @@ pub const S2sStream = struct {
     /// Handle STARTTLS request from peer (receiving role).
     pub fn handleStarttls(self: *S2sStream) S2sStreamAction {
         if (self.state != .features_tls) return .{ .send_error = .not_well_formed };
+        // A request for an upgrade this daemon cannot perform ends the
+        // stream instead of a <proceed/> the peer would stall on.
+        if (!self.tls_available) return .{ .send_error = .policy_violation };
         self.state = .starttls_pending;
         return .send_tls_proceed;
     }

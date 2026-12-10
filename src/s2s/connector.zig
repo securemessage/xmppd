@@ -32,7 +32,12 @@ const net = @import("net");
 
 /// s2s is a single-loop daemon; the counter block is threadlocal so unit
 /// tests on other threads cannot race the production loop's counters.
-threadlocal var outbound_outbox_counters: net.Counters = .{};
+pub threadlocal var outbound_outbox_counters: net.Counters = .{};
+
+/// The loop thread's outbox counter block, for the SIGUSR1 dump.
+pub fn outboundCounters() *const net.Counters {
+    return &outbound_outbox_counters;
+}
 
 /// Outbound connection establishment state.
 pub const OutboundState = enum {
@@ -253,6 +258,10 @@ pub const OutboundConnection = struct {
     /// Bound on queued stanzas per domain (X1, ADR-13): overflow is
     /// bounced and counted by the daemon.
     pub const MAX_PENDING_STANZAS = 256;
+    /// Byte bound on the same queue. The count bound alone would let one
+    /// domain pin 256 maximum-size stanzas (16 MiB) while its connection is
+    /// down; with 128 domains that is gigabytes of queued stanza bytes.
+    pub const MAX_PENDING_BYTES: usize = 4 * 1024 * 1024;
     const PendingQueue = std.ArrayList(PendingStanza);
     const WriteCompletionQueue = std.ArrayList(WriteCompletion);
 
@@ -637,6 +646,7 @@ pub const OutboundConnection = struct {
         // Bytes already copied but not yet written still carry provenance
         // and memory, so they count against the same per-domain bound.
         if (self.pending_stanzas.items.len + self.write_stanzas.items.len >= MAX_PENDING_STANZAS) return error.QueueFull;
+        if (self.pendingBytes() + xml.len > MAX_PENDING_BYTES) return error.QueueFull;
         const from_copy = try allocator.dupe(u8, from);
         errdefer allocator.free(from_copy);
         const to_copy = try allocator.dupe(u8, to);
@@ -956,6 +966,14 @@ pub const OutboundConnection = struct {
     /// Get the number of pending stanzas.
     pub fn pendingCount(self: *const OutboundConnection) usize {
         return self.pending_stanzas.items.len;
+    }
+
+    /// Stanza bytes held in the pre-establishment queue. Counted on demand:
+    /// the queue is bounded at MAX_PENDING_STANZAS, so the scan is short.
+    pub fn pendingBytes(self: *const OutboundConnection) usize {
+        var total: usize = 0;
+        for (self.pending_stanzas.items) |stanza| total += stanza.xml.len;
+        return total;
     }
 
     /// Get the remote stream ID.
