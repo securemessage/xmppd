@@ -135,6 +135,9 @@ pub const Sections = struct {
         idp_max_outstanding: u16 = 256,
         idp_connect_timeout_ms: u32 = 3000,
         idp_timeout_ms: u32 = 10000,
+        /// Minimum time between JWKS refetches after a failed fetch; 0
+        /// disables the suppression.
+        jwks_min_refresh: conf.Duration = .{ .ms = 60_000 },
         localpart_claim: []const u8 = "preferred_username",
         localpart_claim_prefix: []const u8 = "",
         localpart_auto_suffix: bool = false,
@@ -230,6 +233,7 @@ pub const file_spec = [_]conf.FieldSpec{
     .{ .section = "oidc", .field = "idp_max_outstanding", .used_by = "oidc", .doc = "Max in-flight IdP requests (1..4096)" },
     .{ .section = "oidc", .field = "idp_connect_timeout_ms", .used_by = "oidc", .doc = "IdP connect timeout in ms (100..60000)" },
     .{ .section = "oidc", .field = "idp_timeout_ms", .used_by = "oidc", .doc = "IdP request timeout in ms (connect timeout..120000)" },
+    .{ .section = "oidc", .field = "jwks_min_refresh", .used_by = "oidc", .doc = "Minimum time between JWKS refetches after a failed fetch (`60`, `60s` and `1m` are equivalent); `0` disables the suppression" },
     .{ .section = "oidc", .field = "localpart_claim", .used_by = "oidc", .doc = "Claim supplying the first-login localpart suggestion: `preferred_username`, `email`, `sub`, or empty to disable auto-provisioning" },
     .{ .section = "oidc", .field = "localpart_claim_prefix", .used_by = "oidc", .doc = "Prefix stripped from the suggestion claim before PRECIS preparation (e.g., `user:` for handle-form subjects)" },
     .{ .section = "oidc", .field = "localpart_auto_suffix", .used_by = "oidc", .doc = "When the suggested localpart is taken, try `lp-2` .. `lp-99`; `false` refuses a taken suggestion instead" },

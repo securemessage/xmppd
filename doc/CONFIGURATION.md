@@ -118,6 +118,7 @@ Required when `[master] auth_path` points at xmppd-auth-oidc; ignored otherwise.
 | `idp_max_outstanding` | `256` | oidc | Max in-flight IdP requests (1..4096) |
 | `idp_connect_timeout_ms` | `3000` | oidc | IdP connect timeout in ms (100..60000) |
 | `idp_timeout_ms` | `10000` | oidc | IdP request timeout in ms (connect timeout..120000) |
+| `jwks_min_refresh` | `1m` | oidc | Minimum time between JWKS refetches after a failed fetch (`60`, `60s` and `1m` are equivalent); `0` disables the suppression |
 | `localpart_claim` | `preferred_username` | oidc | Claim supplying the first-login localpart suggestion: `preferred_username`, `email`, `sub`, or empty to disable auto-provisioning |
 | `localpart_claim_prefix` | (none) | oidc | Prefix stripped from the suggestion claim before PRECIS preparation (e.g., `user:` for handle-form subjects) |
 | `localpart_auto_suffix` | `false` | oidc | When the suggested localpart is taken, try `lp-2` .. `lp-99`; `false` refuses a taken suggestion instead |
@@ -300,6 +301,7 @@ File keys:
   [oidc] idp_max_outstanding          default: 256
   [oidc] idp_connect_timeout_ms       default: 3000
   [oidc] idp_timeout_ms               default: 10000
+  [oidc] jwks_min_refresh             default: 1m
   [oidc] localpart_claim              default: preferred_username
   [oidc] localpart_claim_prefix       default: 
   [oidc] localpart_auto_suffix        default: false

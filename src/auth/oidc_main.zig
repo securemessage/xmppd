@@ -195,6 +195,7 @@ pub fn main() !void {
         .localpart_claim = localpart_claim,
         .localpart_claim_prefix = localpart_claim_prefix,
         .localpart_auto_suffix = localpart_auto_suffix,
+        .jwks_min_refresh_ms = v.oidc.jwks_min_refresh.ms,
     });
     defer oidc_store.deinit();
     oidc_store.start() catch {
