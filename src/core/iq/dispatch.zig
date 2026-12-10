@@ -53,6 +53,18 @@ noinline fn noteCrossWorkerDrop(comptime fmt: []const u8, args: anytype) void {
     log.warn(fmt, args);
 }
 
+/// PEP notifications skipped because the subscriber lives on a remote
+/// domain: the notification is not routed over s2s yet, so the count is the
+/// only trace of the missed delivery. The SIGUSR1 dump exports it.
+pub var pep_remote_skips = std.atomic.Value(u64).init(0);
+
+/// Record one skipped remote PEP notification on the cold path.
+noinline fn notePepRemoteSkip(comptime fmt: []const u8, args: anytype) void {
+    @branchHint(.cold);
+    _ = pep_remote_skips.fetchAdd(1, .monotonic);
+    log.warn(fmt, args);
+}
+
 /// Queue a built stanza to a session. A refused send lands on the cold
 /// path: it is logged, and a full write buffer flags the session for
 /// overflow teardown (R1), the same classification dispatchStanza uses.
@@ -1364,11 +1376,8 @@ fn handleMamQuery(server: *Server, session: *Session, iq_id: []const u8, changes
     // Build bare JID for archive lookup
     const bare_jid = session.stream.boundBare();
 
-    // Parse max from text (default 50)
-    const max: u32 = if (session.mam_max.len > 0)
-        std.fmt.parseInt(u32, session.mam_max, 10) catch 50
-    else
-        50;
+    // Parse max from text (default 50, clamped to the page bound)
+    const max: u32 = mam_handler.parseMax(session.mam_max);
 
     // Parse timestamps from ISO 8601 if provided
     const start_ts = if (session.mam_start.len > 0) parseTimestamp(session.mam_start) else null;
@@ -1475,11 +1484,8 @@ fn handleMucMamQuery(server: *Server, session: *Session, room_local: []const u8,
         return;
     };
 
-    // Parse max from text (default 50)
-    const max: u32 = if (session.mam_max.len > 0)
-        std.fmt.parseInt(u32, session.mam_max, 10) catch 50
-    else
-        50;
+    // Parse max from text (default 50, clamped to the page bound)
+    const max: u32 = mam_handler.parseMax(session.mam_max);
 
     // Parse timestamps from ISO 8601 if provided
     const start_ts = if (session.mam_start.len > 0) parseTimestamp(session.mam_start) else null;
@@ -2188,8 +2194,12 @@ fn sendPepNotification(
         const sub_local = sub_bare_jid[0..at_pos];
         const sub_domain = sub_bare_jid[at_pos + 1 ..];
 
-        // Only deliver to local users for now (S2S PEP notifications are post-V1)
-        if (!std.mem.eql(u8, sub_domain, server.server_host)) continue;
+        // Remote subscribers are not notified: the notification is not routed
+        // over s2s yet, so the skip is counted rather than silent.
+        if (!std.mem.eql(u8, sub_domain, server.server_host)) {
+            notePepRemoteSkip("PEP notification from '{s}' skipped for remote subscriber '{s}'", .{ publisher_bare, sub_bare_jid });
+            continue;
+        }
 
         const SubCtx = struct {
             server: *Server,
