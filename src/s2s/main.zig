@@ -67,6 +67,29 @@ const tc = @cImport({
 
 const log = std.log.scoped(.@"xmppd-s2s");
 
+/// SO_NOSIGPIPE (FreeBSD): a reset peer must surface as EPIPE on the write
+/// path instead of raising SIGPIPE.
+const so_nosigpipe: c_int = 0x0800;
+
+/// Suppress SIGPIPE process-wide: a federation peer that resets a socket
+/// while the outbox holds bytes would otherwise terminate the daemon. The
+/// write path reports the error instead.
+fn ignoreSigpipe() void {
+    const ign: posix.Sigaction = .{
+        .handler = .{ .handler = posix.SIG.IGN },
+        .flags = 0,
+        .mask = posix.sigemptyset(),
+    };
+    posix.sigaction(posix.SIG.PIPE, &ign, null);
+}
+
+/// Set SO_NOSIGPIPE on `fd`, so a write to a reset peer returns an error
+/// even if the process disposition is ever restored.
+fn setNoSigpipe(fd: posix.fd_t) void {
+    const one: c_int = 1;
+    posix.setsockopt(fd, posix.SOL.SOCKET, so_nosigpipe, std.mem.asBytes(&one)) catch {};
+}
+
 /// Sentinel udata values for kqueue events.
 const LISTENER_UDATA: usize = std.math.maxInt(usize);
 const IPC_LISTEN_UDATA: usize = LISTENER_UDATA - 1;
@@ -109,6 +132,16 @@ pub var outbound_queue_overflows = std.atomic.Value(u64).init(0);
 /// stanza itself is still failed exactly once; this counter measures only
 /// the loss of the notification.
 pub var delivery_failure_notice_losses = std.atomic.Value(u64).init(0);
+
+/// Inbound stanzas destroyed before a core lane took them: no lane accepted
+/// the message, the recipient could not be prepared, or the lane's write arm
+/// was lost. Process-wide; the SIGUSR1 dump exports it.
+pub var inbound_stanza_drops = std.atomic.Value(u64).init(0);
+
+/// Outbound stanzas failed to the sender instead of being written: oversize
+/// for the IPC payload cap, or out of memory while queueing the write.
+/// Process-wide; the SIGUSR1 dump exports it.
+pub var outbound_stanza_failures = std.atomic.Value(u64).init(0);
 
 /// Base ident for EVFILT_TIMER connect deadlines, same pattern as the
 /// udata bases: the low range is the lifecycle range (retry backoff
@@ -209,9 +242,17 @@ pub const S2sDaemon = struct {
     /// a lost EV_ENABLE strands the session with reads off, so each
     /// failure closes rather than lies.
     inbound_kevent_closes: usize = 0,
+    /// Outbound attempts failed because a kevent change could not be
+    /// staged mid-handshake: the attempt is failed as temporary so the
+    /// queue retries instead of hanging with no interest.
+    outbound_kevent_closes: usize = 0,
 
     /// Inbound listener fd (-1 if not listening).
     listener_fd: posix.fd_t = -1,
+
+    /// True while the listener's read interest is paused after an accept
+    /// failed on descriptor exhaustion; `closeInbound` re-arms it.
+    listener_paused: bool = false,
 
     /// Served MUC host for the to= check on inbound stanzas (S2):
     /// the master forwards [muc] host as --muc-host; conference traffic is
@@ -278,6 +319,29 @@ pub const S2sDaemon = struct {
 
     noinline fn dumpResolverCounters(self: *const S2sDaemon) void {
         log.info("{f}", .{self.resolverCounterDump()});
+        // The counters the X1 slices add are only useful if an operator can
+        // read them; SIGUSR1 is the daemon's dump point.
+        log.info(
+            "s2s counters: inbound_dane_lookup_failures={d} inbound_stanza_drops={d} inbound_kevent_closes={d} outbound_queue_overflows={d} outbound_kevent_closes={d} delivery_failure_notice_losses={d}",
+            .{
+                inbound_dane_lookup_failures.load(.monotonic),
+                inbound_stanza_drops.load(.monotonic),
+                self.inbound_kevent_closes,
+                outbound_queue_overflows.load(.monotonic),
+                self.outbound_kevent_closes,
+                delivery_failure_notice_losses.load(.monotonic),
+            },
+        );
+        // Threadlocal blocks: this runs on the loop thread that owns them.
+        const in = session_mod.inboundCounters();
+        const out = connector_mod.outboundCounters();
+        log.info(
+            "s2s outbox counters: inbound failed_closed={d} interest_failed={d} loop_close_failed={d} requeue_failed={d} spill_release_failed={d}; outbound failed_closed={d} interest_failed={d} loop_close_failed={d} requeue_failed={d} spill_release_failed={d}",
+            .{
+                in.outbox_failed_closed,  in.interest_failed,  in.loop_close_failed,  in.requeue_failed,  in.spill_release_failed,
+                out.outbox_failed_closed, out.interest_failed, out.loop_close_failed, out.requeue_failed, out.spill_release_failed,
+            },
+        );
     }
 
     pub fn deinit(self: *S2sDaemon) void {
@@ -370,6 +434,9 @@ pub const S2sDaemon = struct {
         const client_fd = posix.accept(self.listener_fd, null, null, posix.SOCK.NONBLOCK) catch |err| {
             return switch (err) {
                 error.WouldBlock => null,
+                // A peer that reset before accept is not a resource problem:
+                // skip it and keep draining the backlog.
+                error.ConnectionAborted, error.ProtocolFailure => null,
                 else => error.SystemResources,
             };
         };
@@ -378,6 +445,7 @@ pub const S2sDaemon = struct {
         // TCP_NODELAY = 1 (netinet/tcp.h), IPPROTO_TCP = 6
         const nodelay_one: c_int = 1;
         posix.setsockopt(client_fd, 6, 1, std.mem.asBytes(&nodelay_one)) catch {};
+        setNoSigpipe(client_fd);
 
         // Find a free slot
         const slot = self.allocateInboundSlot() orelse {
@@ -395,6 +463,7 @@ pub const S2sDaemon = struct {
             self.allocator.destroy(session);
             return null;
         };
+        session.stream.tls_available = self.tls_ctx != null;
         self.inbound[slot] = session;
 
         // Create XML reader for this session
@@ -680,6 +749,7 @@ pub const S2sDaemon = struct {
             };
             const nodelay_one: c_int = 1;
             posix.setsockopt(sock, 6, 1, std.mem.asBytes(&nodelay_one)) catch {};
+            setNoSigpipe(sock);
             posix.connect(sock, &t.addr.any, t.addr.getOsSockLen()) catch |err| {
                 switch (err) {
                     error.WouldBlock => {},
@@ -819,6 +889,7 @@ pub const S2sDaemon = struct {
         while (i < items.len) : (i += 1) {
             const stanza = items[i];
             if (stanza.xml.len > protocol.MAX_PAYLOAD_SIZE) {
+                _ = outbound_stanza_failures.fetchAdd(1, .monotonic);
                 log.warn("outbound stanza too large for {s} ({d} bytes); delivery-failed", .{ conn.remote_domain, stanza.xml.len });
                 self.sendDeliveryFailed(batch, stanza.origin_worker, stanza.from_jid, stanza.to_jid, "stanza-too-large");
                 stanza.deinit(self.allocator);
@@ -830,6 +901,7 @@ pub const S2sDaemon = struct {
                     continue;
                 } else |err| {
                     if (err == error.OutOfMemory) {
+                        _ = outbound_stanza_failures.fetchAdd(1, .monotonic);
                         self.sendDeliveryFailed(batch, stanza.origin_worker, stanza.from_jid, stanza.to_jid, "internal-error");
                         stanza.deinit(self.allocator);
                         continue;
@@ -1141,6 +1213,30 @@ pub const S2sDaemon = struct {
             self.inbound[slot] = null;
         }
         self.inbound_gens[slot] +%= 1;
+
+        // A closed session frees a descriptor, so a listener paused on
+        // exhaustion can take connections again.
+        if (self.listener_paused and self.listener_fd >= 0) {
+            batch.enableRead(self.listener_fd) catch {
+                log.warn("cannot resume the S2S listener: changelist full", .{});
+                return;
+            };
+            self.listener_paused = false;
+            log.info("S2S listener resumed", .{});
+        }
+    }
+
+    /// Pause the listener's read interest. A level-triggered listener whose
+    /// backlog cannot be accepted would otherwise spin the loop at 100% CPU
+    /// until descriptors free up.
+    pub fn pauseListener(self: *S2sDaemon, batch: *ChangeList) void {
+        if (self.listener_paused or self.listener_fd < 0) return;
+        batch.disableRead(self.listener_fd) catch {
+            log.warn("cannot pause the S2S listener: changelist full", .{});
+            return;
+        };
+        self.listener_paused = true;
+        log.warn("S2S listener paused: accept failed (descriptor exhaustion)", .{});
     }
 
     /// After the stream open response, send the features for the current
@@ -1299,6 +1395,10 @@ pub fn main() !void {
     defer root.deinit();
     const allocator = root.allocator();
 
+    // A federation peer that resets a socket must never terminate the
+    // daemon: every write path reports the error instead.
+    ignoreSigpipe();
+
     // Configuration: lib/conf applies default < file < forwarded < CLI
     // with per-field provenance (ADR-9). --conf-fd and --config are
     // prescanned because the fd must be read and the file loaded before
@@ -1393,6 +1493,9 @@ pub fn main() !void {
     // Initialize client TLS context for outbound connections (with our cert for SASL EXTERNAL)
     const client_cert: ?[*:0]const u8 = if (cert_path) |p| p.ptr else null;
     const client_key: ?[*:0]const u8 = if (key_path) |p| p.ptr else null;
+    if (daemon.tls_ctx == null) {
+        log.warn("no TLS context: inbound streams do not advertise STARTTLS and refuse the request", .{});
+    }
     daemon.tls_client_ctx = SslContext.initClientWithCert(client_cert, client_key) catch |err| {
         log.err("failed to initialize client TLS context: {}", .{err});
         return err;
@@ -1512,11 +1615,19 @@ pub fn main() !void {
                     } else if (e.udata == LISTENER_UDATA) {
                         // Accept inbound S2S connections
                         while (true) {
-                            const slot = daemon.acceptInbound() catch break;
+                            const slot = daemon.acceptInbound() catch {
+                                daemon.pauseListener(&batch);
+                                break;
+                            };
                             if (slot == null) break;
 
                             const session = daemon.getInbound(slot.?) orelse continue;
-                            batch.addRead(session.fd, INBOUND_UDATA_BASE + slot.?) catch break;
+                            // A lost read arm would leave the session in the
+                            // table with no interest and no deadline: close it.
+                            batch.addRead(session.fd, INBOUND_UDATA_BASE + slot.?) catch {
+                                daemon.closeInbound(&batch, slot.?);
+                                break;
+                            };
                         }
                     } else if (e.udata == IPC_LISTEN_UDATA) {
                         handleIpcAccept(&daemon, &batch);
@@ -1719,16 +1830,31 @@ fn continueTlsHandshake(daemon: *S2sDaemon, batch: *ChangeList, slot: usize, ses
 
         // If the session is still alive, ensure kqueue re-arms
         if (daemon.getInbound(slot) != null) {
-            batch.addRead(session.fd, INBOUND_UDATA_BASE + slot) catch {};
+            // A lost read arm leaves a live session with no interest and no
+            // deadline: close it and count the loss (L5).
+            batch.addRead(session.fd, INBOUND_UDATA_BASE + slot) catch {
+                daemon.inbound_kevent_closes += 1;
+                log.warn("inbound S2S id={d}: kevent read arm failed after the handshake; closing session", .{slot});
+                daemon.closeInbound(batch, slot);
+                return;
+            };
         }
     } else {
         // Re-arm the appropriate kqueue filter
         if (session.tls_state) |state| {
             switch (state) {
-                .handshake_want_read => batch.addRead(session.fd, INBOUND_UDATA_BASE + slot) catch {},
+                .handshake_want_read => batch.addRead(session.fd, INBOUND_UDATA_BASE + slot) catch {
+                    daemon.inbound_kevent_closes += 1;
+                    log.warn("inbound S2S id={d}: kevent read arm failed mid-handshake; closing session", .{slot});
+                    daemon.closeInbound(batch, slot);
+                },
                 // One-shot: a writable idle TLS socket is ALWAYS writable;
                 // a persistent arm would spin kevent at 100% CPU (S10).
-                .handshake_want_write => batch.addWriteOnce(session.fd, INBOUND_UDATA_BASE + slot) catch {},
+                .handshake_want_write => batch.addWriteOnce(session.fd, INBOUND_UDATA_BASE + slot) catch {
+                    daemon.inbound_kevent_closes += 1;
+                    log.warn("inbound S2S id={d}: kevent write arm failed mid-handshake; closing session", .{slot});
+                    daemon.closeInbound(batch, slot);
+                },
                 .established => {},
             }
         }
@@ -1944,14 +2070,24 @@ fn processInboundEvent(daemon: *S2sDaemon, session: *S2sSession, reader: *XmlRea
                     verify_id,
                     text_content,
                 );
-                var resp_buf: [512]u8 = undefined;
+                var resp_buf: [1024]u8 = undefined;
                 const resp = dialback.buildDbVerifyResponse(
                     &resp_buf,
                     to,
                     from,
                     verify_id,
                     valid,
-                ) catch return;
+                ) catch {
+                    // XEP-0220 2.3: the authoritative server owes a verdict.
+                    // An unbuildable answer ends the stream rather than
+                    // leaving the submitter waiting on this exchange.
+                    log.err("inbound S2S id={d}: cannot build the db:verify response", .{session.id});
+                    session.db_verify_pending = false;
+                    sendStreamError(session, .internal_server_error);
+                    _ = session.flushWrite() catch {};
+                    daemon.closeInbound(batch, session.id);
+                    return;
+                };
                 session.queueWrite(resp) catch {
                     session.db_verify_pending = false;
                     failInboundQueueWrite(daemon, session, batch, "db:verify response");
@@ -2291,6 +2427,7 @@ fn dispatchInboundStanza(daemon: *S2sDaemon, session: *S2sSession, reader: *XmlR
     // outcomes as a preparation failure: to= drops only this stanza,
     // from= fails the stream invalid-from.
     if (session.stanza_to_overflowed) {
+        _ = inbound_stanza_drops.fetchAdd(1, .monotonic);
         log.warn("inbound S2S stanza dropped: to= exceeds {d} octets", .{session.stanza_to_buf.len});
         session.resetStanza();
         return;
@@ -2325,6 +2462,7 @@ fn dispatchInboundStanza(daemon: *S2sDaemon, session: *S2sSession, reader: *XmlR
     // because the peer authenticated for that domain.
     var prep_to_buf: [session.stanza_to_buf.len]u8 = undefined;
     const prepared_to = xmpp.prepareLocalDomainJid(to, daemon.local_domain, &prep_to_buf) catch |err| {
+        _ = inbound_stanza_drops.fetchAdd(1, .monotonic);
         log.warn("inbound S2S stanza dropped: cannot prepare to={s} ({s})", .{ to, @errorName(err) });
         session.resetStanza();
         return;
@@ -2378,6 +2516,7 @@ fn dispatchInboundStanza(daemon: *S2sDaemon, session: *S2sSession, reader: *XmlR
     } };
 
     // Find next connected client via round-robin
+    var queued = false;
     var attempts: usize = 0;
     while (attempts < ipc_server_mod.MAX_IPC_CLIENTS) : (attempts += 1) {
         const idx = daemon.next_ipc_rr % ipc_server_mod.MAX_IPC_CLIENTS;
@@ -2388,10 +2527,33 @@ fn dispatchInboundStanza(daemon: *S2sDaemon, session: *S2sSession, reader: *XmlR
                 continue;
             };
             if (client.hasPendingSend()) {
-                batch.addWriteOnce(client.fd, IPC_CLIENT_UDATA_BASE + idx) catch {};
+                // A lost write arm leaves the stanza in the backlog with no
+                // writable edge: close the lane and count the stanza lost.
+                batch.addWriteOnce(client.fd, IPC_CLIENT_UDATA_BASE + idx) catch {
+                    _ = inbound_stanza_drops.fetchAdd(1, .monotonic);
+                    log.err("inbound stanza to IPC client {d}: write arm failed; closing the lane", .{idx});
+                    closeIpcClientLane(daemon, batch, idx);
+                    return;
+                };
             }
+            queued = true;
             break;
         }
+    }
+
+    if (!queued) {
+        // No core lane took the stanza: tell the peer instead of dropping it.
+        _ = inbound_stanza_drops.fetchAdd(1, .monotonic);
+        log.warn("inbound stanza from {s} to {s} bounced: no core lane accepted it", .{ fwd_from, fwd_to });
+        var bounce_buf: [1024]u8 = undefined;
+        const bounce = session.buildStanzaBounce(&bounce_buf, "service-unavailable") catch {
+            log.err("inbound S2S id={d}: cannot build the stanza bounce", .{session.id});
+            return;
+        };
+        session.queueWrite(bounce) catch {
+            failInboundQueueWrite(daemon, session, batch, "stanza bounce");
+            return;
+        };
     }
 }
 
@@ -2775,6 +2937,12 @@ fn executeAction(daemon: *S2sDaemon, session: *S2sSession, action: S2sStreamActi
                 failInboundQueueWrite(daemon, session, batch, "stream error");
                 return;
             };
+            // RFC 6120 4.9.1: the stream ends after a stream error. Leaving
+            // the session open would let the peer send another stream header
+            // and drive the same cycle again.
+            _ = session.flushWrite() catch {};
+            if (batch) |b| daemon.closeInbound(b, session.id);
+            return;
         },
         .stream_established => {
             log.info("inbound S2S stream established: remote={s}", .{session.getRemoteDomain()});
@@ -3380,8 +3548,14 @@ fn processOutboundEvent(
                 if (conn.hasPendingVerify() and conn.canSendDbVerify()) {
                     if (!sendDbVerifyOnCallback(daemon, batch, conn)) {
                         daemon.closeOutbound(batch, slot);
+                        return;
                     }
-                    return;
+                    // The callback rides this stream, and a stream that also
+                    // carries queued stanzas still has to authenticate for
+                    // them: without the features step below the conn never
+                    // reaches .established and those stanzas stay queued
+                    // until the peer goes away (XEP-0220 2.2).
+                    if (conn.pendingCount() == 0) return;
                 }
 
                 const action = conn.handleRemoteFeatures(
@@ -3431,7 +3605,11 @@ fn processOutboundEvent(
                         }
                         const stream_id = conn.getRemoteStreamId();
                         if (stream_id.len == 0) {
+                            // Without the peer's stream id the key cannot be
+                            // bound to this stream: fail the attempt instead of
+                            // leaving the queue behind an auth that never ends.
                             log.err("outbound dialback for {s}: no remote stream ID", .{conn.remote_domain});
+                            failOutboundWritePath(daemon, batch, conn, "internal-error", "dialback stream id");
                             return;
                         }
                         const key_hex = dialback.computeKeyHex(
@@ -3746,7 +3924,9 @@ fn handleOutboundHandshakeCompletions(daemon: *S2sDaemon, batch: *ChangeList) vo
     const pool = daemon.handshake_pool orelse return;
     var buf: [128]u8 = undefined;
     while (true) {
-        _ = posix.read(pool.completionFd(0), &buf) catch break;
+        // A closed write end reads 0 forever: stop on EOF as well as on error.
+        const n = posix.read(pool.completionFd(0), &buf) catch break;
+        if (n == 0) break;
     }
 
     while (pool.popCompletion(0)) |comp_in| {
@@ -3837,10 +4017,21 @@ fn continueOutboundTls(daemon: *S2sDaemon, batch: *ChangeList, slot: usize, conn
         // Re-arm the appropriate kqueue filter for next handshake step
         if (conn.tls_state) |state| {
             switch (state) {
-                .handshake_want_read => batch.addRead(conn.fd, OUTBOUND_UDATA_BASE + slot) catch {},
+                // A lost arm strands the handshake with no interest and no
+                // deadline: fail the attempt instead (the queue survives and
+                // the next target or retry picks it up).
+                .handshake_want_read => batch.addRead(conn.fd, OUTBOUND_UDATA_BASE + slot) catch {
+                    daemon.outbound_kevent_closes += 1;
+                    log.warn("outbound {s}: kevent read arm failed mid-handshake; failing the attempt", .{conn.remote_domain});
+                    daemon.advanceOrFailOutbound(batch, conn, "remote-server-timeout", .temporary);
+                },
                 // One-shot: same persistent-write spin trap as the inbound
                 // hold (S10).
-                .handshake_want_write => batch.addWriteOnce(conn.fd, OUTBOUND_UDATA_BASE + slot) catch {},
+                .handshake_want_write => batch.addWriteOnce(conn.fd, OUTBOUND_UDATA_BASE + slot) catch {
+                    daemon.outbound_kevent_closes += 1;
+                    log.warn("outbound {s}: kevent write arm failed mid-handshake; failing the attempt", .{conn.remote_domain});
+                    daemon.advanceOrFailOutbound(batch, conn, "remote-server-timeout", .temporary);
+                },
                 .established => {},
             }
         }
@@ -10386,9 +10577,9 @@ test "S2sDaemon: stanza from unauthenticated domain on established session is re
     defer posix.close(in1.peer_fd);
     var scratch: [16]posix.Kevent = undefined;
     var cl = ChangeList.init(&scratch);
-    in1.session.stream.setAuthenticated();
 
-    // from= names a domain this session never authenticated for.
+    // The stream opens first; a restart on an established stream would be a
+    // stream error and close the session before the stanza below.
     const stream_open = "<stream:stream xmlns='jabber:server' xmlns:stream='http://etherx.jabber.org/streams' from='evil.example' to='us.example' version='1.0'>";
     _ = try posix.write(in1.peer_fd, stream_open);
     handleInboundReadable(&daemon, &cl, 1);
@@ -10405,12 +10596,12 @@ test "S2sDaemon: stanza from unauthenticated domain on established session is re
     // the session stays open.
     const in2 = try makeTestInbound(alloc, &daemon, 2);
     defer posix.close(in2.peer_fd);
-    in2.session.stream.setAuthenticated();
-    _ = in2.session.addAuthenticatedDomain("them.example");
     const stream_open2 = "<stream:stream xmlns='jabber:server' xmlns:stream='http://etherx.jabber.org/streams' from='them.example' to='us.example' version='1.0'>";
     cl.reset();
     _ = try posix.write(in2.peer_fd, stream_open2);
     handleInboundReadable(&daemon, &cl, 2);
+    // Authenticate after the open: a stream header on an established stream
+    // is a stream error and closes the session (RFC 6120 4.9.1).
     in2.session.stream.setAuthenticated();
     _ = in2.session.addAuthenticatedDomain("them.example");
     cl.reset();
