@@ -5251,10 +5251,9 @@ test "Server: S10 a reconnect owed by a full batch still gets its timer" {
 
     var tmp = std.testing.tmpDir(.{});
     defer tmp.cleanup();
-    var dir_path: [std.fs.max_path_bytes]u8 = undefined;
-    const dir = try tmp.dir.realpath(".", &dir_path);
+    // Cwd-relative so the path fits sun_path however deep the checkout is.
     var sock_buf: [server.s2s_ipc_path_buf.len]u8 = undefined;
-    const sock_path = try std.fmt.bufPrint(&sock_buf, "{s}/absent.sock", .{dir});
+    const sock_path = try std.fmt.bufPrint(&sock_buf, ".zig-cache/tmp/{s}/absent.sock", .{&tmp.sub_path});
     @memcpy(server.s2s_ipc_path_buf[0..sock_path.len], sock_path);
     server.s2s_ipc_path_len = sock_path.len;
 
@@ -5292,10 +5291,9 @@ test "Server: S10 a reconnect that cannot arm reads drops the link and owes a re
 
     var tmp = std.testing.tmpDir(.{});
     defer tmp.cleanup();
-    var dir_path: [std.fs.max_path_bytes]u8 = undefined;
-    const dir = try tmp.dir.realpath(".", &dir_path);
+    // Cwd-relative so the path fits sun_path however deep the checkout is.
     var sock_buf: [std.fs.max_path_bytes]u8 = undefined;
-    const sock_path = try std.fmt.bufPrint(&sock_buf, "{s}/s2s.sock", .{dir});
+    const sock_path = try std.fmt.bufPrint(&sock_buf, ".zig-cache/tmp/{s}/s2s.sock", .{&tmp.sub_path});
 
     var listener = try TestIpcListener.init(sock_path);
     defer listener.deinit();
@@ -5335,10 +5333,9 @@ test "Server: S10 an auth reconnect that cannot arm reads drops the link and owe
 
     var tmp = std.testing.tmpDir(.{});
     defer tmp.cleanup();
-    var dir_path: [std.fs.max_path_bytes]u8 = undefined;
-    const dir = try tmp.dir.realpath(".", &dir_path);
+    // Cwd-relative so the path fits sun_path however deep the checkout is.
     var sock_buf: [std.fs.max_path_bytes]u8 = undefined;
-    const sock_path = try std.fmt.bufPrint(&sock_buf, "{s}/auth.sock", .{dir});
+    const sock_path = try std.fmt.bufPrint(&sock_buf, ".zig-cache/tmp/{s}/auth.sock", .{&tmp.sub_path});
 
     var listener = try TestIpcListener.init(sock_path);
     defer listener.deinit();
@@ -5499,10 +5496,9 @@ test "Server: S2S worker hello is sent on connect and reconnect" {
 
     var tmp = std.testing.tmpDir(.{});
     defer tmp.cleanup();
-    var dir_path: [std.fs.max_path_bytes]u8 = undefined;
-    const dir = try tmp.dir.realpath(".", &dir_path);
+    // Cwd-relative so the path fits sun_path however deep the checkout is.
     var sock_buf: [std.fs.max_path_bytes]u8 = undefined;
-    const sock_path = try std.fmt.bufPrint(&sock_buf, "{s}/s2s.sock", .{dir});
+    const sock_path = try std.fmt.bufPrint(&sock_buf, ".zig-cache/tmp/{s}/s2s.sock", .{&tmp.sub_path});
 
     var listener = try TestIpcListener.init(sock_path);
     defer listener.deinit();
@@ -5532,10 +5528,9 @@ test "Server: S10 dropped S2S link arms a reconnect and recovers" {
     // workers ran this suite at once.
     var tmp = std.testing.tmpDir(.{});
     defer tmp.cleanup();
-    var dir_path: [std.fs.max_path_bytes]u8 = undefined;
-    const dir = try tmp.dir.realpath(".", &dir_path);
+    // Cwd-relative so the path fits sun_path however deep the checkout is.
     var sock_buf: [std.fs.max_path_bytes]u8 = undefined;
-    const sock_path = try std.fmt.bufPrint(&sock_buf, "{s}/s2s.sock", .{dir});
+    const sock_path = try std.fmt.bufPrint(&sock_buf, ".zig-cache/tmp/{s}/s2s.sock", .{&tmp.sub_path});
 
     var listener = try TestIpcListener.init(sock_path);
     defer listener.deinit();
@@ -5602,10 +5597,9 @@ test "Server: S10 S2S reconnect with no daemon re-arms and stays down" {
     // private temp dir and no socket file is created there.
     var tmp = std.testing.tmpDir(.{});
     defer tmp.cleanup();
-    var dir_path: [std.fs.max_path_bytes]u8 = undefined;
-    const dir = try tmp.dir.realpath(".", &dir_path);
+    // Cwd-relative so the path fits sun_path however deep the checkout is.
     var sock_buf: [server.s2s_ipc_path_buf.len]u8 = undefined;
-    const sock_path = try std.fmt.bufPrint(&sock_buf, "{s}/absent.sock", .{dir});
+    const sock_path = try std.fmt.bufPrint(&sock_buf, ".zig-cache/tmp/{s}/absent.sock", .{&tmp.sub_path});
     @memcpy(server.s2s_ipc_path_buf[0..sock_path.len], sock_path);
     server.s2s_ipc_path_len = sock_path.len;
 
@@ -5665,10 +5659,9 @@ test "Server: G6 auth reconnect with no daemon re-arms and stays down" {
     // not leave a half-open link that looks connected. No socket file exists.
     var tmp = std.testing.tmpDir(.{});
     defer tmp.cleanup();
-    var dir_path: [std.fs.max_path_bytes]u8 = undefined;
-    const dir = try tmp.dir.realpath(".", &dir_path);
+    // Cwd-relative so the path fits sun_path however deep the checkout is.
     var sock_buf: [server.auth_ipc_path_buf.len]u8 = undefined;
-    const sock_path = try std.fmt.bufPrint(&sock_buf, "{s}/absent.sock", .{dir});
+    const sock_path = try std.fmt.bufPrint(&sock_buf, ".zig-cache/tmp/{s}/absent.sock", .{&tmp.sub_path});
     @memcpy(server.auth_ipc_path_buf[0..sock_path.len], sock_path);
     server.auth_ipc_path_len = sock_path.len;
 
