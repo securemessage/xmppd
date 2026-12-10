@@ -72,7 +72,7 @@ src/core/muc/handler.zig	catch return	6
 src/core/muc/handler.zig	catch {}	6
 src/core/presence/broadcast.zig	catch return	1
 src/core/presence/handler.zig	catch false	1
-src/core/presence/handler.zig	catch return	13
+src/core/presence/handler.zig	catch return	9
 src/core/presence/handler.zig	catch {}	5
 src/core/routing/deliver.zig	catch return	1
 src/core/routing/deliver.zig	catch {}	24
@@ -94,7 +94,7 @@ src/ctl/migrate_precis.zig	catch return	6
 src/ctl/migrate_precis.zig	catch {}	2
 src/ctl/migrate_precis_backends_test.zig	catch {}	1
 src/ipc/client.zig	catch {}	2
-src/ipc/server.zig	catch {}	7
+src/ipc/server.zig	catch {}	6
 src/log.zig	catch return	7
 src/log.zig	catch {}	1
 src/master/main.zig	catch continue	1

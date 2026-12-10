@@ -10,11 +10,11 @@
 //! - Legacy session establishment
 //! - MAM queries (XEP-0313: urn:xmpp:mam:2)
 //!
-//! Extracted from server.zig to reduce monolith size and enable
-//! MAM query parsing without further bloating the main event loop.
+//! MAM query parsing lives here so it does not grow the main event loop.
 //!
-//! This file is imported directly by server.zig via @import("iq/dispatch.zig")
-//! and shares the same named module imports (xml, xmpp, roster_store, etc.).
+//! This file is imported directly by worker/worker.zig via
+//! @import("iq/dispatch.zig") and shares the same named module imports
+//! (xml, xmpp, roster_store, etc.).
 
 const std = @import("std");
 const xml = @import("xml");
@@ -74,7 +74,7 @@ fn queueStanzaOrDrop(session: *Session, stanza: []const u8, comptime what: []con
     }
 }
 
-// Types from server.zig — imported via the parent module's compilation unit.
+// Types from worker/worker.zig — imported via the parent module's compilation unit.
 const server_mod = @import("../worker/worker.zig");
 const c2s_session = @import("../c2s/session.zig");
 const precis = @import("precis_username");

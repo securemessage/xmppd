@@ -344,8 +344,8 @@ pub fn main() !void {
 
         if (std.mem.eql(u8, subcmd, "create")) {
             // --max-uses and --expires are schema options now; an explicit
-            // --expires keeps the old absolute-deadline semantics and no
-            // flag means no expiry.
+            // --expires is an absolute deadline from now, and no flag means
+            // no expiry.
             const max_uses = v.ctl.max_uses;
             const expires: u32 = if (loaded.provenanceOf("ctl", "expires_hours") == .cli) blk: {
                 const now: u32 = @intCast(@as(u64, @bitCast(std.time.timestamp())) & 0xFFFFFFFF);
@@ -1064,7 +1064,10 @@ fn readPassword(prompt: []const u8, out: *[256]u8) ![]const u8 {
 /// (src/master/procinfo.zig), so only the first field is the pid.
 fn signalAuthDaemon(run_dir: []const u8) void {
     var path_buf: [std.fs.max_path_bytes]u8 = undefined;
-    const pid_path = std.fmt.bufPrint(&path_buf, "{s}/auth.pid", .{run_dir}) catch return;
+    const pid_path = std.fmt.bufPrint(&path_buf, "{s}/auth.pid", .{run_dir}) catch {
+        printErr("cannot build the auth pid path\n");
+        return;
+    };
     const file = std.fs.cwd().openFile(pid_path, .{}) catch return;
     defer file.close();
 

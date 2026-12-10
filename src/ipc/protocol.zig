@@ -58,8 +58,7 @@ pub const MAX_FRAME_SIZE: usize = MAX_PAYLOAD_SIZE + HEADER_SIZE;
 
 /// Message tags for the IPC protocol.
 pub const Tag = enum(u8) {
-    // Auth IPC (0x01-0x04); 0x02/0x05 were the two-step SCRAM exchange
-    // and stay retired under protocol v2 (ADR-6).
+    // Auth IPC (0x01-0x04); 0x02 and 0x05 are unassigned.
     auth_request = 0x01,
     auth_success = 0x03,
     auth_failure = 0x04,

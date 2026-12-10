@@ -1,10 +1,9 @@
 //! # c2s session: client connection state machine
 //!
-//! The per-connection Session and the c2s read/write path moved out of
-//! server.zig (ADR-12): stream open, pre-bind policy, SASL, stanza
-//! accumulation and dispatch, backpressure, STARTTLS and stream errors.
-//! Functions take the worker as `self: *Server`; Session methods stay on the
-//! struct.
+//! The per-connection Session and the c2s read/write path: stream open,
+//! pre-bind policy, SASL, stanza accumulation and dispatch, backpressure,
+//! STARTTLS and stream errors. Functions take the worker as `self: *Server`;
+//! Session methods stay on the struct.
 
 const std = @import("std");
 const posix = std.posix;

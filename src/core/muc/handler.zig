@@ -7,7 +7,7 @@
 //!
 //! ## Entry Points
 //!
-//! Called from server.zig's dispatchStanza/handlePresence when the target
+//! Called from worker/worker.zig's dispatchStanza/handlePresence when the target
 //! domain matches the MUC service domain (conference.{host}).
 //!
 //! - `handleMucPresence` — join (available), part (unavailable)

@@ -52,8 +52,7 @@ pub const max_results: u32 = 500;
 /// Parse an RSM `<max/>` request, clamped to `max_results`. An absent or
 /// malformed value uses `default_max`.
 pub fn parseMax(text: []const u8) u32 {
-    if (text.len == 0) return default_max;
-    const parsed = std.fmt.parseInt(u32, text, 10) catch return default_max;
+    const parsed: u32 = std.fmt.parseInt(u32, text, 10) catch default_max;
     return @min(parsed, max_results);
 }
 

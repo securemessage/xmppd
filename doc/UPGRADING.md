@@ -22,14 +22,13 @@ No operator migration is required for these changes.
   or the 300 second detached-session expiry, eligible messages are offered
   to offline storage and other unacked stanzas are bounced or counted
   according to type instead of silently disappearing.
-- Core C2S STARTTLS handshakes run in the bounded pool governed by `[tls]
-  handshake_threads`, `handshake_concurrency`, `handshake_queue` and
-  `handshake_timeout_ms`. These keys are used only by `xmppd-core`. In
-  this release `xmppd-s2s` still drives inbound and outbound TLS
-  handshakes inline on its own loop. The defaults require no
-  configuration. Raising the queue or concurrency increases worst-case
-  handshake memory and CPU; lowering them increases admission refusals
-  during reconnect storms.
+- Core C2S STARTTLS handshakes and outbound s2s handshakes run in the
+  bounded pool governed by `[tls] handshake_threads`,
+  `handshake_concurrency`, `handshake_queue` and
+  `handshake_timeout_ms`. `xmppd-s2s` drives inbound handshakes inline on
+  its own loop. The defaults require no configuration. Raising the queue
+  or concurrency increases worst-case handshake memory and CPU; lowering
+  them increases admission refusals during reconnect storms.
 
 ## 0.9.0 -> 0.9.1: OIDC account binding
 

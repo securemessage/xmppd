@@ -1,9 +1,9 @@
 //! # routing/deliver: cross-worker delivery drain, holds and bounces
 //!
 //! The MPSC delivery-queue drain, the offline-tail hold and the bounce
-//! paths moved out of server.zig (ADR-12). Functions take the worker as
-//! `self: *Server`; tests exercise the drain and hold semantics through
-//! both the c2s dispatchStanza and the S2S dispatchS2sResponse entries.
+//! paths. Functions take the worker as `self: *Server`; tests exercise the
+//! drain and hold semantics through both the c2s dispatchStanza and the S2S
+//! dispatchS2sResponse entries.
 
 const std = @import("std");
 const builtin = @import("builtin");

@@ -461,15 +461,14 @@ pub const Server = struct {
     double_destroy_skips: u64 = 0,
 
     /// SM-ID → session slot index map for O(1) resume lookup (T127, S17).
-    /// AutoHashMapUnmanaged: the old fixed 64-entry open-addressing table
-    /// silently failed inserts when full and broke probe chains on remove
-    /// (no tombstones) — spurious item-not-found on resume.
+    /// AutoHashMapUnmanaged: inserts and removals keep their probe chains
+    /// valid, so a full map grows instead of dropping an SM-ID.
     sm_id_map: std.AutoHashMapUnmanaged([sm_state.SM_ID_HEX_LEN]u8, usize) = .empty,
 
     /// C11: detached-session expiry wheel. Worker-local; every link lives
     /// and dies on this loop thread. One one-shot EVFILT_TIMER at the
-    /// wheel's earliest deadline replaces the old 30 s sweep of the whole
-    /// session table: armed is true while the knote stands at
+    /// wheel's earliest deadline bounds expiry work to the due entries:
+    /// armed is true while the knote stands at
     /// armed_deadline, pending marks an owed re-arm (a mutation mid-batch
     /// or a stage lost to a full changelist), settled by armSmExpiry at the
     /// iteration tail.

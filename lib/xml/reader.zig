@@ -144,10 +144,11 @@ pub fn isResourceLimit(err: anyerror) bool {
 pub const max_item_bytes_pre_auth = 16 * 1024;
 
 /// Largest item an authenticated peer (c2s client or federated server) may
-/// send. Every consumer accumulates a stanza into a 16 KiB buffer before it is
+/// send. The c2s path accumulates a stanza into a 16 KiB buffer before it is
 /// relayed or stored, and the serialization banks are 20 KiB, so a larger item
 /// could never be delivered: accepting it would only spend memory on a stanza
-/// that is dropped later. Sized just above the accumulator so a stanza that
+/// that is dropped later. Inbound s2s forwards raw bytes and needs no
+/// accumulator. Sized just above the accumulator so a stanza that
 /// fits today keeps fitting, while the item's memory stays bounded at
 /// `memoryBudgetFor(20 KiB)` (H6).
 pub const max_item_bytes_authenticated = 20 * 1024;

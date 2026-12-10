@@ -3515,8 +3515,8 @@ test "Conn: init sets SO_NOSIGPIPE on the fd" {
     try c.init(&loop, pair[0], mkConnCtx(1), alloc, .{ .counters = &counters });
     defer c.deinit();
 
-    // SIGPIPE is suppressed per-socket so outbound s2s fds are covered
-    // the same as accepted ones (R9): the option reads back set.
+    // SIGPIPE is suppressed per-socket, so a conn adopted from connect() is
+    // covered the same as an accepted one: the option reads back set.
     var val: c_int = 0;
     try posix.getsockopt(pair[0], posix.SOL.SOCKET, so_nosigpipe, std.mem.asBytes(&val));
     try std.testing.expect(val != 0);

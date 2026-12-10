@@ -174,8 +174,8 @@ prepared form (`[auth] users_scan_limit` bounds the scan, default
 | `by_contact` | `bare_jid\x00with_jid\x00timestamp_be(8)\x00stanza_id` | `stanza_id` |
 
 - Timestamps are big-endian u64 so lexicographic order is chronological.
-- The v2 `by_contact` key appends the stanza id so two messages from one
-  contact in the same second no longer overwrite each other. v1 rows
+- The v2 `by_contact` key appends the stanza id, so two messages from one
+  contact in the same second get distinct index rows. v1 rows
   (`bare_jid\x00with_jid\x00timestamp_be(8)`) still answer `with`
   queries: the timestamp sits at the same offset and the stanza id lives
   in the value, so readers honor both formats. `xmppctl migrate-archive`
@@ -228,6 +228,6 @@ sequences come from `offline_seq` so queue order survives restarts.
   only valid inside the read transaction.
 - Named module imports (`@import("backend")`) are mandatory: one file
   cannot belong to two modules.
-- The `roster_rev` reverse index never landed: forward prefix scans on
+- There is no `roster_rev` reverse index: forward prefix scans on
   `rosters` cover presence queries.
 - Handler code is generic over the store type, not the backend type.

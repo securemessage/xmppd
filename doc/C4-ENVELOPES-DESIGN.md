@@ -1,5 +1,8 @@
 # C4: Envelope ring with refcounted blobs and room deques (ADR-3)
 
+Status: design record. The envelope ring shipped; doc/ARCHITECTURE.md carries
+the current behavior.
+
 Milestone-1 design note for plan item C4 (doc/T197_QUALITY_SWEEP.md ADR-3 and
 section 5.5; Continuum T-69508FD4; Phorge T393). Stacked on PR #91 (C3 tokens).
 

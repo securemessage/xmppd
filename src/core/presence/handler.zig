@@ -1,12 +1,12 @@
 //! # Presence Handler — C2S presence + subscription state machine
 //!
 //! Handles presence stanzas (available, unavailable, subscribe, subscribed,
-//! unsubscribe, unsubscribed) and presence broadcast/probing. Extracted from
-//! server.zig as part of T51 decomposition.
+//! unsubscribe, unsubscribed) and presence broadcast/probing.
 //!
 //! ## Entry Points
 //!
-//! Called from server.zig's handleElementStart when presence stanzas are received.
+//! Called from worker/worker.zig's handleElementStart when presence stanzas
+//! are received.
 //!
 //! - `handlePresence` — main dispatcher (routes to MUC, available, subscribe, etc.)
 //! - `broadcastPresence` — notify roster subscribers of available presence

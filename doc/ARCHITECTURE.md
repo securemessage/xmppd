@@ -102,17 +102,20 @@ Successful completions log cipher and kTLS TX/RX engagement once.
 
 ```
 src/core/
-  worker/{loop,metrics,worker}.zig   per-worker Server, loop, counters
-  c2s/{session,lifecycle,sm,sm_handoff,sm_state}.zig
-                                     connection FSM, XEP-0198
+  worker/{loop,metrics,worker,scram_exchange}.zig
+                                     per-worker Server, loop, counters,
+                                     parked SCRAM exchanges
+  c2s/{session,lifecycle,sm,sm_handoff,sm_state,sm_wheel,sm_drain_exec}.zig
+                                     connection FSM, XEP-0198, expiry wheel,
+                                     off-loop drain executor
   stanza/{writer,facts}.zig          StanzaWriter serializer, ingress
                                      prepared-JID facts (F6)
-  routing/{address,router,deliver}.zig
+  routing/{address,router,deliver,routed_payload}.zig
   xworker/{envelope,ring}.zig        cross-worker delivery (see below)
   presence/{broadcast,handler,subscription}.zig
   muc/{actor,fanout,handler,mailbox,registry}.zig
   iq/{dispatch,carbons}.zig          namespace-dispatched IQ handlers
-  session_map.zig  caps.zig  subscription_cache.zig
+  session_map.zig  caps.zig  subscription_cache.zig  token_kinds.zig
   connection.zig  listener.zig  archive_queue.zig
 ```
 
@@ -180,8 +183,8 @@ drop counters.
 
 Each worker owns a `RoomRegistry` sharded by `roomOwner(room_jid,
 worker_count)`; a room's state changes only on its owning worker, with
-mailbox delivery for the rest. Occupant fan-out yields every
-`fan_out_batch_size` rooms members per tick so large rooms cannot
+mailbox delivery for the rest. Occupant fan-out yields after every
+`fan_out_batch_size` occupants per tick so large rooms cannot
 starve the loop. Persistent rooms write through `RoomStore`; transient
 rooms live in memory only.
 
@@ -197,9 +200,12 @@ carbons).
 Core talks to auth on `[auth] socket` and to s2s on `[s2s] socket`, both
 Unix domain sockets with the shared framing: `u32le length | u8 tag |
 fields`, read and written through lib/net `FrameReader`/`FrameWriter`.
-Auth tags: AuthRequest 0x01, AuthChallenge 0x02, AuthSuccess 0x03,
-AuthFailure 0x04, SaslResponse 0x05, Register 0x06/0x07,
-PasswordChange 0x08/0x09, AccountDelete 0x0A/0x0B, MechanismList 0x0C.
+Auth tags: auth_request 0x01, auth_success 0x03, auth_failure 0x04,
+register 0x06/0x07, password change 0x08/0x09, account delete 0x0A/0x0B,
+mechanism_list 0x0C, auth_abort 0x0D, scram_params_request 0x0E,
+scram_params 0x0F, scram_verify 0x13, scram_stale 0x14. S2S tags:
+s2s_deliver 0x10, s2s_inbound 0x11, s2s_delivery_failed 0x12,
+s2s_worker_hello 0x15. Tags 0x02 and 0x05 are unassigned.
 
 ## Auth daemons
 
@@ -219,7 +225,8 @@ and message interception; the OIDC daemon parks IdP-bound requests in
 `src/auth/` splits into `mech/` (SASL mechanisms), `account.zig`,
 `policy.zig`, `rate_limiter.zig` (bounded hash tables, temporary and
 permanent lockout), `crypto_pool.zig` (PBKDF2 derivation off the loop,
-default 4 threads), `handler.zig` and `user_store.zig`.
+default 4 threads), `handler.zig` and `metrics.zig`; the account store is
+`src/store/user_store.zig`.
 `xmppd-auth-oidc` adds `oidc.zig`/`oidc_main.zig`: JWT validation against
 the IdP JWKS and `(iss, sub)` account binding in `oidc_identity_store`.
 PLAIN/OAUTHBEARER requests are admitted once, copied into a bounded
@@ -236,9 +243,13 @@ excess work with temporary-auth-failure.
 ## s2s and DANE-first TLS
 
 `src/s2s/` (`main`, `connector`, `session`, `stream`, `dialback`) runs
-the same lib/net loop for both directions. Name resolution goes through
-the shared async resolver `lib/dns/async.zig` with a bounded cache and
-serve-stale (ADR-13). Outbound trust is decided per target:
+the same lib/net loop for both directions. Outbound TLS handshakes run on
+the same bounded handshake pool as core c2s, governed by the same `[tls]
+handshake_*` keys; inbound handshakes are driven inline on the s2s loop. A
+pool admission refusal is a transient backoff, not a target failure. Name
+resolution goes through the shared async resolver `lib/dns/async.zig` with
+a bounded cache and serve-stale (ADR-13). Outbound trust is decided per
+target:
 
 - Usable TLSA records arm DANE before the TLS handshake through the
   shared `dane` package (a `build.zig.zon` dependency). When at least
@@ -344,3 +355,54 @@ fresh values and no supervised child re-reads the file.
 No silent drops on the data path: cross-worker overflows, offline
 failures, oversize payloads and IPC backpressure are counted on
 atomics exported by the per-worker SIGUSR1 dump.
+
+## Scale model
+
+Answers to the scale litmus test for the code as it stands.
+
+1. **Execution model.** Hybrid. The master supervises one `xmppd-core`
+   with one event loop per core (a thread per worker, each with its own
+   `SO_REUSEPORT_LB` listener), one `xmppd-auth` (or `xmppd-auth-oidc`)
+   with one loop per lane, and one `xmppd-s2s` with a single loop. The s2s
+   loop is the one single-loop component; X1 moves it onto lib/net
+   `Conn`/`Loop` ownership, not onto several loops.
+2. **Hot path.** Per worker: its own kqueue, connection table, session
+   slots, MUC registry, outbox rings and counter block. Shared: the
+   `SessionMap` (sharded; the lock is held only for the routing copy-out),
+   the cross-worker MPSC rings (one atomic reservation per envelope), the
+   store backends and the process allocator.
+3. **Shared resources.** MAM writes go through one archive writer thread
+   behind a bounded ring, SM drain work through `sm_drain_exec`, TLS
+   handshakes through the bounded handshake pool, auth PBKDF2 through the
+   crypto pool. Operational store writes (roster, vCard, PEP, block list,
+   room configuration) still run inline on the worker loop; the planned
+   operational writer thread is what removes that.
+4. **What blocks a loop.** Nothing in the socket path: reads drain to
+   EAGAIN, writes are attempted before write interest is armed, DNS is
+   asynchronous. What still runs on a loop: operational store commits
+   (item 3), the inbound s2s DANE chain verification, and the master's
+   `fork()` plus pid-file write on a respawn (measured p50 570 us).
+5. **Connection economics.** A c2s session owns a 16 KiB stanza buffer, a
+   16 KiB outbox ring with on-demand spill behind a 1 MiB fail-closed cap,
+   and one session slot; `[core] max_sessions` bounds the table and is
+   divided across workers. s2s bounds inbound sessions at 256 and
+   outbound domains at 128, with a 4 MiB pending-stanza byte bound per
+   domain.
+6. **Many requests per connection.** XMPP multiplexes stanzas on one
+   stream: the reader parses every complete item a read delivered and the
+   replies coalesce in the end-of-iteration outbox flush.
+7. **Beyond one host.** Nothing in the design assumes a single machine,
+   and nothing shards either: the stores are local files and the session
+   map is per process, so a second host is a second independent
+   deployment rather than a scale-out.
+8. **Expensive operations.** TLS handshakes, PBKDF2 and IdP HTTP are
+   priced and bounded (`[tls] handshake_*`, `[auth] crypto_threads`,
+   `[oidc] idp_*`), each refusing admission instead of growing a queue.
+9. **Overload.** Every queue is bounded: the outbox (1 MiB, fail-closed),
+   the cross-worker ring (4080-byte slots), the SM unacked queue (count
+   and bytes), the s2s pending queue (count and bytes), the archive ring
+   and the IPC backlog (4 MiB with intake backpressure). Past capacity
+   the peer gets an explicit error or the session fails; every drop is
+   counted and exported by the SIGUSR1 dump.
+10. **Measured.** `xmppc-load` is the load driver; the v0.9.1 baseline
+    numbers live in doc/T197_QUALITY_SWEEP.md and the CHANGELOG.

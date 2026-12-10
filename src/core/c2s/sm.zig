@@ -1,8 +1,8 @@
 //! # c2s stream management: XEP-0198 state machine
 //!
 //! SM enable/resume, cross-worker resume handoff, session kicks, the SM-ID
-//! map and redirect breadcrumbs moved out of server.zig (ADR-12). Functions
-//! take the worker as `self: *Server`.
+//! map and redirect breadcrumbs. Functions take the worker as
+//! `self: *Server`.
 
 const std = @import("std");
 const posix = std.posix;

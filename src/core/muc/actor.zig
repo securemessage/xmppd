@@ -1,8 +1,8 @@
 //! # muc/actor: room actor dispatch and mailbox drain
 //!
-//! The cross-worker room actor moved out of server.zig (ADR-12): inbound
-//! actor messages are demultiplexed into per-room mailboxes, the mailboxes
-//! drain round-robin, and enqueue/getWorkerCount are the producer side.
+//! The cross-worker room actor: inbound actor messages are demultiplexed
+//! into per-room mailboxes, the mailboxes drain round-robin, and
+//! enqueue/getWorkerCount are the producer side.
 
 const std = @import("std");
 const server_mod = @import("../worker/worker.zig");
@@ -107,7 +107,7 @@ pub fn handleRoomActorMessage(self: *Server, blob: *delivery_queue_mod.Blob, cha
 /// Drain per-room mailboxes via the registry's pending FIFO: only rooms
 /// that actually hold mail are visited; no per-tick scan of reg.rooms.
 /// One message per room per visit, re-linked at the tail when more
-/// remains, so the round-robin fairness is identical to the old scan.
+/// remains, so the round-robin fairness matches visiting every room.
 /// Bounded to MAX_DRAIN_PER_TICK total messages.
 /// Returns true if rooms still hold mail (caller should self-wake).
 pub fn drainRoomMailboxes(self: *Server, changes: *ChangeList) bool {

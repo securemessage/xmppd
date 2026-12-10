@@ -279,8 +279,8 @@ const oidc_extras =
     \\credential to the bound account.
     \\
     \\Claiming a localpart is a conditional write that must hold against every
-    \\process that can open `{db}/auth` (`xmppd-auth-oidc`, the core daemon,
-    \\`xmppctl`, and any second auth daemon). Only the LMDB and SQLite
+    \\process that can open `{db}/auth` (`xmppd-auth-oidc`, `xmppctl`, and any
+    \\second auth daemon). Only the LMDB and SQLite
     \\backends serialize that check across processes; RocksDB orders
     \\`putIfAbsent` with an in-process mutex, so `xmppd-auth-oidc` refuses to
     \\start when the operational storage backend is RocksDB. OIDC account

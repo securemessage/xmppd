@@ -52,17 +52,23 @@ fn setNoSigpipe(fd: posix.fd_t) !void {
 /// behind by a daemon that died without cleanup. A live listener accepts the
 /// probe, and a path that is not a socket is never reported as stale.
 fn pathIsStaleSocket(path: []const u8) bool {
-    const st = std.fs.cwd().statFile(path) catch return false;
-    if (st.kind != .unix_domain_socket) return false;
+    const st = std.fs.cwd().statFile(path) catch null;
+    const kind = if (st) |s| s.kind else return false;
+    if (kind != .unix_domain_socket) return false;
 
-    const fd = posix.socket(posix.AF.UNIX, posix.SOCK.STREAM | posix.SOCK.CLOEXEC, 0) catch return false;
-    defer posix.close(fd);
+    const fd = posix.socket(posix.AF.UNIX, posix.SOCK.STREAM | posix.SOCK.CLOEXEC, 0) catch null;
+    const probe = fd orelse return false;
+    defer posix.close(probe);
     var addr: std.c.sockaddr.un = std.mem.zeroes(std.c.sockaddr.un);
     addr.family = posix.AF.UNIX;
     if (path.len >= addr.path.len) return false;
     @memcpy(addr.path[0..path.len], path);
-    posix.connect(fd, @ptrCast(&addr), @sizeOf(std.c.sockaddr.un)) catch return true;
-    return false;
+    if (posix.connect(probe, @ptrCast(&addr), @sizeOf(std.c.sockaddr.un))) {
+        // Something accepted the probe: a live listener owns the path.
+        return false;
+    } else |_| {
+        return true;
+    }
 }
 
 /// Whether an IPC peer may connect: root, the daemon's own uid, or any
@@ -85,18 +91,15 @@ pub fn peerCredentialsAuthorized(fd: c_int, self_euid: std.c.uid_t, self_egid: s
 /// 64 worker cap + 16 headroom for xmppctl / s2s / monitoring.
 pub const MAX_IPC_CLIENTS = 80;
 
-/// Per-IPC-client receive buffer: one full wire frame (T257: the
-/// 8 KiB buf silently closed the core-s2s lane on 9-16 KiB stanzas).
-/// Heap-allocated per client at accept time (80 slots * 64 KiB).
+/// Per-IPC-client receive buffer: one full wire frame. Heap-allocated per
+/// client at accept time (80 slots * 64 KiB).
 const RECV_BUF_SIZE = protocol.MAX_FRAME_SIZE;
 
 /// Hard cap on a client's unsent response backlog. Login storms against
 /// xmppd-auth queue one SCRAM challenge plus one result per in-flight SASL
-/// exchange; the old fixed 16 KiB buffer overflowed after ~118 in-flight
-/// requests and the caller closed the core link, wedging auth until restart.
-/// The buffer now GROWS on demand (heap), and intake backpressure (EV_READ
-/// disable at the auth daemon's high-water mark) keeps reality far below
-/// this cap.
+/// exchange. The buffer grows on demand (heap), and intake backpressure
+/// (EV_READ disable at the auth daemon's high-water mark) keeps reality far
+/// below this cap.
 const CLIENT_SEND_CAP: usize = 4 << 20;
 
 /// A connected IPC client (one xmppd-core process).
@@ -250,7 +253,13 @@ pub const IpcServer = struct {
         posix.bind(sock, @ptrCast(&addr), @sizeOf(std.c.sockaddr.un)) catch |err| switch (err) {
             error.AddressInUse => {
                 if (!pathIsStaleSocket(path)) return err;
-                std.fs.cwd().deleteFile(path) catch return err;
+                std.fs.cwd().deleteFile(path) catch |del_err| {
+                    // Keep listen()'s error set to what the callers already
+                    // handle: the bind already failed, and the stale file
+                    // could not be removed.
+                    log.warn("cannot remove the stale socket {s}: {s}", .{ path, @errorName(del_err) });
+                    return error.AddressInUse;
+                };
                 try posix.bind(sock, @ptrCast(&addr), @sizeOf(std.c.sockaddr.un));
             },
             else => return err,

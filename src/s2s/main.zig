@@ -170,8 +170,8 @@ pub const S2sDaemon = struct {
     running: bool = true,
 
     /// IPC server for communication with xmppd-core.
-    /// Heap-allocated: the struct is ~2 MB since MAX_IPC_CLIENTS went
-    /// 16 -> 80, too big to embed in this (already large) struct (T161).
+    /// Heap-allocated: the struct is ~2 MB, too big to embed in this
+    /// (already large) struct.
     ipc: *IpcServer,
 
     /// TLS context for inbound connections (server-side).
@@ -1403,8 +1403,7 @@ pub fn main() !void {
     // with per-field provenance (ADR-9). --conf-fd and --config are
     // prescanned because the fd must be read and the file loaded before
     // the CLI applies. Unknown arguments, unknown file keys and bad
-    // values are startup errors with the Diag; --config is honored now
-    // (it used to be consumed and ignored).
+    // values are startup errors with the Diag; --config is honored.
     var args = try std.process.argsWithAllocator(allocator);
     defer args.deinit();
     _ = args.next(); // argv[0]
@@ -4207,7 +4206,7 @@ fn convertTlsaRecords(alloc: std.mem.Allocator, tlsa_records: []const dns.TlsaRe
 
 /// Kick the async DANE lookup for an inbound S2S session after the
 /// post-TLS stream open revealed the remote domain (X2b). The SRV + TLSA
-/// chain mirrors the old blocking lookup: _xmpps-server then _xmpp-server,
+/// chain is _xmpps-server then _xmpp-server,
 /// the top target by (priority, weight), then _port._tcp.target TLSA, with
 /// the bare-domain fallback on 5269. Returns true while the lookup is in
 /// flight: the caller defers the auth features until it lands, since the
