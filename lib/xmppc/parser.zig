@@ -287,7 +287,9 @@ pub const Parser = struct {
             // (scanner lookahead); appending them verbatim keeps the byte
             // chain whole. Between stanzas the reader swallows whitespace,
             // so beginStanza restores the opener's '<' itself.
-            if (self.in_stanza) self.st_raw.appendSlice(self.allocator, s) catch {};
+            // An allocation failure here would deliver a truncated stanza as
+            // if it were complete: fail the parse instead.
+            if (self.in_stanza) self.st_raw.appendSlice(self.allocator, s) catch return false;
         }
         switch (ev) {
             .xml_declaration => return true,
@@ -458,7 +460,7 @@ pub const Parser = struct {
             // their own xmlns, so position (inside <forwarded>) + name is
             // the accept rule.
             if (std.mem.eql(u8, name, "message") or std.mem.eql(u8, name, "presence") or std.mem.eql(u8, name, "iq")) {
-                self.beginStanza(name, el);
+                if (!self.beginStanza(name, el)) return false;
                 self.st_archive = .{
                     .id = self.tun_result_id,
                     .query = self.tun_result_query,
@@ -473,7 +475,7 @@ pub const Parser = struct {
 
         // --- Application stanza child: one level below the open stanza ---
         if (self.in_stanza and self.build_depth == self.st_child_depth) {
-            self.beginStanzaChild(el);
+            if (!self.beginStanzaChild(el)) return false;
             if (closed) self.endStanzaChild();
             return true;
         }
@@ -485,7 +487,7 @@ pub const Parser = struct {
         if (self.build_depth == 0 and std.mem.eql(u8, ns, xml.ns.client) and
             (std.mem.eql(u8, name, "message") or std.mem.eql(u8, name, "presence") or std.mem.eql(u8, name, "iq")))
         {
-            self.beginStanza(name, el);
+            if (!self.beginStanza(name, el)) return false;
             if (closed) {
                 self.finishStanza();
                 return true;
@@ -747,7 +749,9 @@ pub const Parser = struct {
     // Application stanza capture
     // ------------------------------------------------------------------
 
-    fn beginStanza(self: *Parser, name: []const u8, el: xml.Element) void {
+    /// False when the raw byte chain could not be extended: the caller
+    /// fails the parse rather than emitting a truncated stanza.
+    fn beginStanza(self: *Parser, name: []const u8, el: xml.Element) bool {
         self.in_stanza = true;
         self.st_kind = if (std.mem.eql(u8, name, "message"))
             .message
@@ -785,20 +789,23 @@ pub const Parser = struct {
         if (self.cur_span) |span| {
             var s = span;
             while (s.len > 0 and (s[0] == ' ' or s[0] == '\t' or s[0] == '\n' or s[0] == '\r')) s = s[1..];
-            if (s.len > 0 and s[0] != '<') self.st_raw.append(self.allocator, '<') catch {};
-            self.st_raw.appendSlice(self.allocator, s) catch {};
+            if (s.len > 0 and s[0] != '<') self.st_raw.append(self.allocator, '<') catch return false;
+            self.st_raw.appendSlice(self.allocator, s) catch return false;
         }
         // Children open one level below the element passed in (top-level
         // stanza: depth 1; forwarded inner stanza: wherever the tunnel
         // was entered).
         self.st_child_depth = self.build_depth + 1;
+        return true;
     }
 
-    fn beginStanzaChild(self: *Parser, el: xml.Element) void {
+    /// False when a child could not be captured: the stanza would otherwise
+    /// reach the application missing that child.
+    fn beginStanzaChild(self: *Parser, el: xml.Element) bool {
         // Attr copies stop the aliasing of Reader.attrs (reused for every
         // element); the strings they point at are reader-arena stable.
         const attrs_start = self.st_attrs.items.len;
-        self.st_attrs.appendSlice(self.allocator, el.attributes) catch return;
+        self.st_attrs.appendSlice(self.allocator, el.attributes) catch return false;
         // Archived stanzas spliced without their own xmlns inherit
         // <forwarded>'s default namespace; report the stanza namespace.
         const ns = if (self.st_archive != null and std.mem.eql(u8, el.namespace_uri, NS_FORWARD))
@@ -813,8 +820,9 @@ pub const Parser = struct {
             .attrs_len = self.st_attrs.items.len - attrs_start,
             .text_start = self.st_text.items.len,
             .text_len = 0,
-        }) catch return;
+        }) catch return false;
         self.st_child_open = !el.self_closing;
+        return true;
     }
 
     fn endStanzaChild(self: *Parser) void {

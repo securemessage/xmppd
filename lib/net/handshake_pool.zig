@@ -570,8 +570,10 @@ fn promoteQueued(lane: *Lane) void {
             }
         }
         const i = idx orelse {
+            // No free slot: the worker still owns a terminal result for this
+            // job, so post one instead of destroying it silently.
             releaseActivationCredit(lane);
-            destroyAcceptedJob(lane, job);
+            completeQueuedJob(lane, job, .local_failed);
             continue;
         };
         var a = &lane.active[i];
@@ -623,6 +625,13 @@ fn finishActive(lane: *Lane, idx: usize, outcome: ?CompletionStatus) void {
     if (outcome != null) {
         fd = lane.loop.detach(a.handle) catch -1;
         detached = fd >= 0;
+        if (!detached) {
+            // The handle never resolved to this job's fd (an attach that
+            // failed leaves the previous job's token in the slot), so the
+            // completion below carries fd = -1 and nobody would close the
+            // descriptor. Close it here; deinit only frees the SSL object.
+            posix.close(job.fd);
+        }
     } else {
         lane.loop.close(a.handle) catch {};
     }

@@ -85,8 +85,10 @@ pub const Event = union(enum) {
 /// Event payload lifetime: `element_start`, `element_end` and `text` payloads
 /// are borrowed from the stanza arena and stay valid until the next root or
 /// top-level `element_open` resets it. Consumers must copy anything retained
-/// across items. The stream root name and namespace context live in `ns_arena`
-/// and survive stanza resets until `reset()`.
+/// across items; that includes the `stream_open` element, whose name and
+/// attributes come from the same arena. Only the namespace context (the
+/// tracked root element name and the prefix bindings) lives in `ns_arena`
+/// and survives stanza resets until `reset()`.
 /// Maximum number of namespace prefix bindings (XMPP uses very few)
 pub const max_ns_bindings = 16;
 
