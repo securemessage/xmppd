@@ -392,6 +392,17 @@ pub fn AuthHandler(comptime Store: type) type {
             if (entry.holds(hash, username)) entry.occupied = false;
         }
 
+        /// Drop every cached credential and move the generation, so an
+        /// in-flight miss cannot publish stale data afterwards. Used when an
+        /// out-of-process writer (xmppctl on the direct store path) signals
+        /// that the accounts may have changed.
+        pub fn cacheClear(self: *Self) void {
+            self.cred_cache_mutex.lock();
+            defer self.cred_cache_mutex.unlock();
+            _ = self.cred_generation.fetchAdd(1, .acq_rel);
+            for (&self.cred_cache) |*entry| entry.occupied = false;
+        }
+
         pub fn deinit(self: *Self) void {
             std.crypto.secureZero(u8, &self.scram_secret);
             if (self.replay_entries.len > 0) self.allocator.free(self.replay_entries);
