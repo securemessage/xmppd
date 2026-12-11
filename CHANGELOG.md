@@ -348,8 +348,9 @@
   daemon. The accept loop skips aborted peers, closes a session whose read
   arm was lost and pauses the listener on descriptor exhaustion instead of
   spinning; a lost handshake arm closes the session or fails the attempt; a
-  stream error now ends the stream (RFC 6120 4.9.1); STARTTLS is not
-  advertised without a TLS context; inbound stanzas no core lane takes are
+  stream error now ends the stream (RFC 6120 4.9.1); the daemon refuses to
+  start without a TLS context, and the master names the keys to set when
+  federation is enabled without one; inbound stanzas no core lane takes are
   counted and bounced to the peer; the pending stanza queue has a byte
   bound; a stream that carries both a dialback callback and queued stanzas
   still authenticates for its own queue; and the X1 counters reach the

@@ -358,7 +358,9 @@ atomics exported by the per-worker SIGUSR1 dump.
 
 ## Scale model
 
-Answers to the scale litmus test for the code as it stands.
+Answers to the scale litmus test for the code as it stands. Two of them do
+not pass: item 1 (a single-loop s2s) and item 7 (no cross-host scale-out)
+are recorded as they are and need an owner decision, not a description.
 
 1. **Execution model.** Hybrid. The master supervises one `xmppd-core`
    with one event loop per core (a thread per worker, each with its own
@@ -380,8 +382,9 @@ Answers to the scale litmus test for the code as it stands.
 4. **What blocks a loop.** Nothing in the socket path: reads drain to
    EAGAIN, writes are attempted before write interest is armed, DNS is
    asynchronous. What still runs on a loop: operational store commits
-   (item 3), the inbound s2s DANE chain verification, and the master's
-   `fork()` plus pid-file write on a respawn (measured p50 570 us).
+   (item 3), the inbound s2s TLS handshakes and the inbound s2s DANE chain
+   verification, and the master's `fork()` plus pid-file write on a respawn
+   (measured p50 570 us).
 5. **Connection economics.** A c2s session owns a 16 KiB stanza buffer, a
    16 KiB outbox ring with on-demand spill behind a 1 MiB fail-closed cap,
    and one session slot; `[core] max_sessions` bounds the table and is
