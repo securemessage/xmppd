@@ -1083,12 +1083,8 @@ fn parsePidLine(line: []const u8) ?PidLine {
     const pid_field = fields.next() orelse return null;
     const start_field = fields.next() orelse return null;
     const base = fields.next() orelse return null;
-    const pid = std.fmt.parseInt(posix.pid_t, pid_field, 10) catch {
-        return null;
-    };
-    const start_sec = std.fmt.parseInt(i64, start_field, 10) catch {
-        return null;
-    };
+    const pid = std.fmt.parseInt(posix.pid_t, pid_field, 10) catch return null;
+    const start_sec = std.fmt.parseInt(i64, start_field, 10) catch return null;
     return .{ .pid = pid, .start_sec = start_sec, .base = base };
 }
 
@@ -1170,7 +1166,10 @@ fn tryIpcCommand(
     password_file: ?[]const u8,
 ) bool {
     // Connect to auth daemon (blocking)
-    const sock = posix.socket(posix.AF.UNIX, posix.SOCK.STREAM, 0) catch return false;
+    const sock = posix.socket(posix.AF.UNIX, posix.SOCK.STREAM, 0) catch |err| {
+        log.info("auth IPC socket unavailable ({s}); using the store directly", .{@errorName(err)});
+        return false;
+    };
     defer posix.close(sock);
 
     var addr: std.c.sockaddr.un = std.mem.zeroes(std.c.sockaddr.un);
@@ -1178,7 +1177,10 @@ fn tryIpcCommand(
     if (socket_path.len >= addr.path.len) return false;
     @memcpy(addr.path[0..socket_path.len], socket_path);
 
-    posix.connect(sock, @ptrCast(&addr), @sizeOf(std.c.sockaddr.un)) catch return false;
+    posix.connect(sock, @ptrCast(&addr), @sizeOf(std.c.sockaddr.un)) catch |err| {
+        log.info("auth daemon not reachable on {s} ({s}); using the store directly", .{ socket_path, @errorName(err) });
+        return false;
+    };
 
     if (cmd_args.len < 2) {
         printErr(command);
