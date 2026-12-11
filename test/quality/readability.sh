@@ -42,7 +42,7 @@ git worktree add --quiet --detach "$BASE_DIR" "$base"
 
 zig build quality-report-install
 status=0
-./zig-out/bin/quality-report src lib --base "$BASE_DIR" --fail-on "$LEVEL" \
+./zig-out/bin/quality-report src lib tools --base "$BASE_DIR" --fail-on "$LEVEL" \
     --markdown "$MARKDOWN" --run-url "${RUN_URL:-}" || status=$?
 
 git worktree remove --force "$BASE_DIR"
@@ -50,7 +50,7 @@ git worktree remove --force "$BASE_DIR"
 if [ "$LEVEL" = soft ] && [ -n "${PR_NUMBER:-}" ]; then
     triggered=no
     [ "$status" -ne 0 ] && triggered=yes
-    python3 test/quality/readability_comment.py "$PR_NUMBER" "$MARKDOWN" "$triggered" ||
+    php test/quality/readability_comment.php "$PR_NUMBER" "$MARKDOWN" "$triggered" ||
         echo "readability: the pull request comment step failed (reason above); the verdict stands"
 fi
 

@@ -7,7 +7,11 @@
 //! "do not edit" are generated and skipped. Nesting counts block braces only;
 //! struct, array and container literals are not blocks. Code in `foo_test.zig`
 //! counts toward the file size of `foo.zig` when that file exists, so moving
-//! tests and their helpers out of a file does not shrink it.
+//! tests and their helpers out of a file does not shrink it. A file whose
+//! header says `//! quality: exempt <reason>` is listed but not measured.
+//!
+//! A root or file that cannot be read is an error, never a silent gap: a
+//! comparison against a partly read base would report false findings.
 
 const std = @import("std");
 const Ast = std.zig.Ast;
@@ -49,6 +53,9 @@ pub const FnStat = struct {
     depth: u32,
     locals: u32,
     waivers: Waivers = .{},
+    /// Hash of the body's token text: identifies a function moved to another
+    /// file even when the destination already defines the same name.
+    body_hash: u64 = 0,
 };
 
 pub const FileStat = struct {
@@ -68,6 +75,9 @@ pub const FileStat = struct {
     parse_errors: u32 = 0,
     /// `//! quality: allow file-lines <reason>` in the module header.
     file_waiver: ?[]const u8 = null,
+    /// `//! quality: exempt <reason>` in the module header: listed, not
+    /// measured (one-off tooling such as a completed migration).
+    exempt: ?[]const u8 = null,
 };
 
 pub const Tree = struct {
@@ -152,7 +162,7 @@ pub fn analyzeTree(
         const full = if (prefix.len == 0) path else try std.fs.path.join(arena, &.{ prefix, path });
         const stat = analyzeFile(arena, full, path, &fns, limits) catch |err| {
             std.debug.print("quality-report: cannot read {s}: {s}\n", .{ full, @errorName(err) });
-            continue;
+            return err;
         };
         try files.append(arena, stat);
     }
@@ -166,11 +176,21 @@ fn collectPaths(
     prefix: []const u8,
     roots: []const []const u8,
 ) ![]const []const u8 {
-    var base_dir = if (prefix.len == 0) std.fs.cwd() else try std.fs.cwd().openDir(prefix, .{});
+    var base_dir = std.fs.cwd();
+    if (prefix.len != 0) {
+        base_dir = std.fs.cwd().openDir(prefix, .{}) catch |err| {
+            std.debug.print("quality-report: cannot open {s}: {s}\n", .{ prefix, @errorName(err) });
+            return err;
+        };
+    }
     defer if (prefix.len != 0) base_dir.close();
     var paths: std.ArrayList([]const u8) = .empty;
     for (roots) |root| {
-        const stat = try base_dir.statFile(root);
+        const stat = base_dir.statFile(root) catch |err| {
+            const where = if (prefix.len == 0) "." else prefix;
+            std.debug.print("quality-report: cannot read root {s} under {s}: {s}\n", .{ root, where, @errorName(err) });
+            return err;
+        };
         if (stat.kind != .directory) {
             try paths.append(arena, root);
             continue;
@@ -250,7 +270,8 @@ pub fn analyzeSource(
     try collectFns(arena, &ctx, fns);
     try countLines(arena, &stat, map, source, limits.columns);
     stat.attributed_lines = stat.code_lines;
-    stat.file_waiver = fileWaiver(source);
+    stat.file_waiver = headerMarker(source, waiver_marker ++ "file-lines ");
+    stat.exempt = headerMarker(source, exempt_marker);
     return stat;
 }
 
@@ -335,7 +356,18 @@ fn measureFn(ctx: *const FileCtx, node: Ast.Node.Index) ?FnStat {
         .depth = blockDepth(tree, body_first, last),
         .locals = countBetween(ctx.locals, body_first, last),
         .waivers = fnWaivers(ctx.map, ctx.source, first_line),
+        .body_hash = bodyHash(tree, body_first, last),
     };
+}
+
+fn bodyHash(tree: *const Ast, body_first: Ast.TokenIndex, last: Ast.TokenIndex) u64 {
+    var hasher = std.hash.Wyhash.init(0);
+    var tok = body_first;
+    while (tok <= last) : (tok += 1) {
+        hasher.update(tree.tokenSlice(tok));
+        hasher.update(" ");
+    }
+    return hasher.final();
 }
 
 fn returnsType(tree: *const Ast, proto: Ast.full.FnProto) bool {
@@ -420,6 +452,7 @@ fn opensBlock(prev: std.zig.Token.Tag) bool {
 }
 
 const waiver_marker = "quality: allow ";
+const exempt_marker = "quality: exempt ";
 
 /// Waivers in the comment lines directly above a function (a blank line or
 /// code ends the search). A waiver without a reason is ignored.
@@ -443,13 +476,12 @@ fn fnWaivers(map: LineMap, source: []const u8, fn_line: u32) Waivers {
     return waivers;
 }
 
-/// `//! quality: allow file-lines <reason>` among the leading header lines.
-fn fileWaiver(source: []const u8) ?[]const u8 {
+/// The reason after `marker` in a leading `//!` header line, or null.
+fn headerMarker(source: []const u8, comptime marker: []const u8) ?[]const u8 {
     var it = std.mem.splitScalar(u8, source, '\n');
     while (it.next()) |raw| {
         const line = std.mem.trim(u8, raw, " \t\r");
         if (!std.mem.startsWith(u8, line, "//!")) return null;
-        const marker = waiver_marker ++ "file-lines ";
         const at = std.mem.indexOf(u8, line, marker) orelse continue;
         const reason = std.mem.trim(u8, line[at + marker.len ..], " \t");
         if (reason.len > 0) return reason;
@@ -654,6 +686,32 @@ test "waivers: the comment block above a function, a reason required" {
     try testing.expect(fns.items[1].waivers.depth == null);
     try testing.expect(fns.items[1].waivers.locals == null);
     try testing.expect(fns.items[2].waivers.fn_lines == null);
+}
+
+test "an exempt marker in the header, and a body hash that ignores name and layout" {
+    var arena_state = std.heap.ArenaAllocator.init(testing.allocator);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+    const source =
+        \\//! One-off migration.
+        \\//! quality: exempt removed after the v0.9.1 migration window
+        \\fn first(x: u32) u32 {
+        \\    return x + 1;
+        \\}
+        \\fn second(x: u32) u32 {
+        \\    // A comment does not change the body.
+        \\    return x  +  1;
+        \\}
+        \\fn third(x: u32) u32 {
+        \\    return x + 2;
+        \\}
+        \\
+    ;
+    var fns: std.ArrayList(FnStat) = .empty;
+    const stat = try analyzeForTest(arena, source, &fns);
+    try testing.expectEqualStrings("removed after the v0.9.1 migration window", stat.exempt.?);
+    try testing.expectEqual(fns.items[0].body_hash, fns.items[1].body_hash);
+    try testing.expect(fns.items[0].body_hash != fns.items[2].body_hash);
 }
 
 test "a _test.zig sibling counts toward its subject's file size" {

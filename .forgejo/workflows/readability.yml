@@ -15,10 +15,12 @@
 # state, so a red job and the comment are the signals.
 name: readability
 
+# Pull requests are checked by the pull_request event; pushes are checked only
+# on master, so a pull request push does not run both jobs twice.
 on:
   push:
     branches:
-      - '**'
+      - master
   pull_request:
 
 jobs:
@@ -39,6 +41,13 @@ jobs:
       - uses: actions/checkout@v4
         with:
           fetch-depth: 0
+      # The comment poster is PHP; https needs the openssl extension.
+      - name: Provision php (if missing)
+        run: |
+          command -v php || doas pkg install -y php85
+          php -m | grep -qx openssl || doas pkg install -y php85-openssl
+          php -m | grep -qx openssl
+          php --version
       - name: Soft limits (loud, not blocking) and the pull request comment
         env:
           READABILITY_BASE: ${{ github.event.pull_request.base.sha || github.event.before }}

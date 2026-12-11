@@ -9,7 +9,9 @@
 //! as a pull request comment.
 //!
 //! Exit status: 0 when nothing selected by `--fail-on` triggered, 1 when it
-//! did, 2 for bad arguments.
+//! did or a file did not parse, 2 for bad arguments. A root or file that
+//! cannot be read is an error: the run stops instead of comparing against a
+//! partial tree.
 
 const std = @import("std");
 const Allocator = std.mem.Allocator;
@@ -71,11 +73,14 @@ pub fn main() !void {
     try stdout.interface.flush();
     if (opts.markdown) |path| try writeMarkdown(arena, path, ctx, opts.run_url);
 
+    // A file that does not parse was not measured, so a gating run cannot
+    // vouch for the tree: it fails at either level.
     const v = compare.verdict(findings);
+    const unparsed = render.unparsedCount(ctx) > 0;
     const failed = switch (opts.fail_on) {
         .none => false,
-        .hard => v.hard > 0,
-        .soft => v.hard + v.soft > 0,
+        .hard => v.hard > 0 or unparsed,
+        .soft => v.hard + v.soft > 0 or unparsed,
     };
     if (failed) std.process.exit(1);
 }

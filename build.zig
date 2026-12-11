@@ -1642,7 +1642,7 @@ pub fn build(b: *std.Build) void {
     const run_quality_report = b.addRunArtifact(quality_report);
     run_quality_report.setCwd(b.path("."));
     run_quality_report.has_side_effects = true;
-    run_quality_report.addArgs(&.{ "src", "lib" });
+    run_quality_report.addArgs(&.{ "src", "lib", "tools" });
     if (b.args) |args| run_quality_report.addArgs(args);
     const quality_report_step = b.step("quality-report", "Readability report and gate (doc/CODING_STYLE.md)");
     quality_report_step.dependOn(&run_quality_report.step);

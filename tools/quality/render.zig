@@ -25,8 +25,10 @@ const rule = "=" ** 78;
 pub fn text(w: *std.Io.Writer, arena: Allocator, ctx: Context) !void {
     const v = compare.verdict(ctx.findings);
     try banner(w, v);
+    try unparsedText(w, ctx);
     try triggeredText(w, arena, ctx);
     try waiversText(w, ctx.findings);
+    try exemptText(w, ctx.findings);
     try summaryText(w, arena, ctx);
     try debtText(w, arena, ctx);
 }
@@ -43,12 +45,52 @@ fn banner(w: *std.Io.Writer, v: compare.Verdict) !void {
     if (v.hard == 0 and v.soft == 0) try w.print("readability: no limit crossed by this change\n", .{});
 }
 
+/// Files that did not parse, in either tree. Nothing about them was
+/// measured, so the run cannot vouch for them.
+pub fn unparsedCount(ctx: Context) u32 {
+    var n: u32 = 0;
+    for (ctx.head.files) |f| n += @intFromBool(f.parse_errors > 0);
+    if (ctx.base) |b| {
+        for (b.files) |f| n += @intFromBool(f.parse_errors > 0);
+    }
+    return n;
+}
+
+fn unparsedText(w: *std.Io.Writer, ctx: Context) !void {
+    if (unparsedCount(ctx) == 0) return;
+    try w.print("{s}\nREADABILITY: FILES THAT DO NOT PARSE WERE NOT MEASURED\n", .{rule});
+    for (ctx.head.files) |f| {
+        if (f.parse_errors > 0) try w.print("  head: {s} ({d} parse errors)\n", .{ f.path, f.parse_errors });
+    }
+    if (ctx.base) |b| {
+        for (b.files) |f| {
+            if (f.parse_errors > 0) try w.print("  base: {s} ({d} parse errors)\n", .{ f.path, f.parse_errors });
+        }
+    }
+    try w.print("{s}\n", .{rule});
+}
+
+fn exemptText(w: *std.Io.Writer, findings: []const Finding) !void {
+    var any = false;
+    for (findings) |f| {
+        if (f.metric != .exempt) continue;
+        if (!any) try w.print("\nExempt files (`quality: exempt`, not measured):\n", .{});
+        any = true;
+        const note = if (f.status == .new) "  NEW" else "";
+        try w.print("  {s}: {s}{s}\n", .{ f.path, f.reason orelse "", note });
+    }
+}
+
 fn triggeredText(w: *std.Io.Writer, arena: Allocator, ctx: Context) !void {
     var any = false;
     for (ctx.findings) |f| {
         if (!f.triggers()) continue;
         if (!any) try w.print("\nTriggered by this change:\n", .{});
         any = true;
+        if (f.metric == .exempt) {
+            try w.print("  [soft] new file exempted: {s}: {s}\n", .{ f.path, f.reason orelse "" });
+            continue;
+        }
         try w.print("  [{s}] {s} {s}: {s}", .{ @tagName(f.level), @tagName(f.status), f.metric.label(), f.path });
         if (f.line > 0) try w.print(":{d} {s}", .{ f.line, f.name });
         try w.print(" is {d} (limit {d}", .{ f.value, f.limit });
@@ -71,6 +113,7 @@ fn widthDetail(w: *std.Io.Writer, arena: Allocator, ctx: Context, level: compare
 fn waiversText(w: *std.Io.Writer, findings: []const Finding) !void {
     var any = false;
     for (findings) |f| {
+        if (f.metric == .exempt) continue;
         const reason = f.reason orelse continue;
         if (!any) try w.print("\nWaivers (`quality: allow`):\n", .{});
         any = true;
@@ -97,8 +140,8 @@ fn summaryText(w: *std.Io.Writer, arena: Allocator, ctx: Context) !void {
         tests += f.test_lines;
         strings += f.long_string_lines;
     }
-    try w.print("\nTree: {d} files ({d} generated skipped), {d} code lines, {d} test lines\n", .{
-        files, generated, code, tests,
+    try w.print("\nTree: {d} files ({d} generated skipped, {d} not parsed), {d} code lines, {d} test lines\n", .{
+        files, generated, unparsedCount(ctx), code, tests,
     });
     try w.print("Long lines: {d} over {d} columns, {d} over {d}; {d} more hold a string literal (exempt)\n", .{
         compare.widthTotal(ctx.head.files, .soft), ctx.limits.columns.soft,
@@ -161,6 +204,14 @@ pub const comment_marker = "<!-- readability-report -->";
 pub fn markdown(w: *std.Io.Writer, arena: Allocator, ctx: Context, run_url: []const u8) !void {
     const v = compare.verdict(ctx.findings);
     try w.print("{s}\n", .{comment_marker});
+    if (unparsedCount(ctx) > 0) {
+        try w.print("## :no_entry: Readability: {d} file(s) do not parse and were not measured\n\n", .{
+            unparsedCount(ctx),
+        });
+        try w.print("See the job log for the paths.\n", .{});
+        if (run_url.len > 0) try w.print("\nFull report: {s}\n", .{run_url});
+        return;
+    }
     if (v.hard > 0) {
         try w.print("## :no_entry: Readability: {d} hard limit(s) crossed (blocks merge)\n\n", .{v.hard});
     } else if (v.soft > 0) {
@@ -174,6 +225,10 @@ pub fn markdown(w: *std.Io.Writer, arena: Allocator, ctx: Context, run_url: []co
     try w.print("|---|---|---|---|---|---|---|\n", .{});
     for (ctx.findings) |f| {
         if (!f.triggers()) continue;
+        if (f.metric == .exempt) {
+            try w.print("| soft | new | file exempted | `{s}` | {s} | | |\n", .{ f.path, f.reason orelse "" });
+            continue;
+        }
         try w.print("| {s} | {s} | {s} | `{s}", .{ @tagName(f.level), @tagName(f.status), f.metric.label(), f.path });
         if (f.line > 0) try w.print(":{d}` `{s}`", .{ f.line, f.name }) else try w.print("`", .{});
         try w.print(" | {d} | {d} | ", .{ f.value, f.limit });
@@ -190,6 +245,7 @@ pub fn markdown(w: *std.Io.Writer, arena: Allocator, ctx: Context, run_url: []co
 fn waiversMarkdown(w: *std.Io.Writer, findings: []const Finding) !void {
     var any = false;
     for (findings) |f| {
+        if (f.metric == .exempt) continue;
         const reason = f.reason orelse continue;
         if (!any) try w.print("\n**Waivers in force**\n\n", .{});
         any = true;
