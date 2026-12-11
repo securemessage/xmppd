@@ -26,6 +26,7 @@ on:
 jobs:
   readability-hard:
     runs-on: FreeBSD
+    timeout-minutes: 20
     steps:
       - uses: actions/checkout@v4
         with:
@@ -37,6 +38,7 @@ jobs:
 
   readability-soft:
     runs-on: FreeBSD
+    timeout-minutes: 20
     steps:
       - uses: actions/checkout@v4
         with:

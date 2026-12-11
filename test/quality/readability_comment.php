@@ -56,19 +56,19 @@ function api(string $method, string $url, string $token, ?array $body = null): m
     return $response === '' ? null : json_decode($response, true, 512, JSON_THROW_ON_ERROR);
 }
 
+/** The issue comments endpoint returns every comment and has no paging. */
 function findComment(string $issue, string $token): ?int
 {
-    for ($page = 1; ; $page++) {
-        $comments = api('GET', "$issue/comments?limit=50&page=$page", $token);
-        if (!is_array($comments) || $comments === []) {
-            return null;
-        }
-        foreach ($comments as $comment) {
-            if (str_starts_with((string) ($comment['body'] ?? ''), MARKER)) {
-                return (int) $comment['id'];
-            }
+    $comments = api('GET', "$issue/comments", $token);
+    if (!is_array($comments)) {
+        fail("GET $issue/comments: expected a list of comments");
+    }
+    foreach ($comments as $comment) {
+        if (str_starts_with((string) ($comment['body'] ?? ''), MARKER)) {
+            return (int) $comment['id'];
         }
     }
+    return null;
 }
 
 if ($argc !== 4) {
