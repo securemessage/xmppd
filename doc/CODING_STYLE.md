@@ -143,9 +143,16 @@ branch (the merge base) and reacts only to what the change made worse:
 - **new**: a function, file or long-line total crosses a limit it was under;
 - **grown**: one already over that limit gets bigger.
 
-Findings that did not get worse are existing debt and never fail. A function
-moved to another file is matched by name, and long lines are compared as a
-tree-wide total, so moving code is not a trigger.
+Findings that did not get worse are existing debt and never fail. A moved
+function is matched by its body first (so a move into a file that already
+defines the same name is recognized), then by path and name, then by a name
+that is unique in the base tree. Long lines are compared as a tree-wide total.
+Moving code is therefore not a trigger. The gate covers `src/`, `lib/` and
+`tools/`.
+
+A file that does not parse fails both jobs, because nothing in it was
+measured. A root or file that cannot be read stops the run instead of
+comparing against a partial tree.
 
 | Job | Fails on | Branch protection | Signal |
 |---|---|---|---|
@@ -173,6 +180,14 @@ function (doc comments may sit between). For a file, put
 a reason is ignored. **No waiver accepts a hard breach**: the code has to be
 split. Every run lists every waiver in force, so reviewers see them accumulate.
 
+### Exempt files
+
+One-off tooling that is not maintained as daemon code can be left out of the
+measurement with `//! quality: exempt <reason>` in its module header (today:
+`src/ctl/migrate_precis.zig`). Every run lists the exempt files, and making a
+file exempt is itself a soft finding: the soft job goes red and the comment
+names the file, so an exemption is a reviewed decision, never a quiet one.
+
 ### Running it locally
 
 ```sh
@@ -189,7 +204,9 @@ S:H`, `--depth`, `--locals`, `--columns`, `--file-lines`, `--file-gate P=S:H`).
 
 ## Baseline
 
-Master `6e38b98`, measured by `zig build quality-report`:
+A snapshot of master `6e38b98`, measured by `zig build quality-report`. It
+records the starting point and is not updated after merges; run the report
+for current numbers.
 
 - 3,417 functions; length median 9, p90 36, p99 114 code lines. Over the soft
   and hard limits: length 90 and 45, nesting 53 and 4, locals 132 and 31.

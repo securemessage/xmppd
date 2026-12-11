@@ -10,6 +10,8 @@ Run these at the exact head you report, and quote their summary lines:
 
 - `zig build test --summary all` (Debug)
 - `zig build test -Doptimize=ReleaseSafe --summary all`
+- `zig build -Doptimize=ReleaseFast` (the build only; it has caught errors the
+  other two missed)
 - `sh test/quality/catch_ratchet.sh`
 - `sh test/consistency/check_xep_matrix.sh`
 - `zig build docs-config-check` (after any change to `src/config/schema.zig`,
@@ -39,9 +41,9 @@ The rules that matter most:
 - Do not game the metric. Moving tests or helpers into `*_test.zig` does not
   shrink a file (they count toward it), cramming statements onto one line or
   splitting along no real seam will be rejected in review.
-- Follow the `zig`, `zig-systems` and `event-driven-systems` skills for Zig
-  0.15 APIs, error handling, allocation and event loops, and `dane-first-tls`
-  for certificate validation.
+- If your environment provides them, follow the `zig`, `zig-systems` and
+  `event-driven-systems` skills for Zig 0.15 APIs, error handling, allocation
+  and event loops, and `dane-first-tls` for certificate validation.
 
 ## Pull requests
 
@@ -53,7 +55,8 @@ The rules that matter most:
 - Never swallow an error, and never reshape a `catch` so the catch ratchet does
   not count it. Handle the error, or log or count it with context.
 - Comments describe current behavior, not history. No em dashes.
-- Do not change existing comments or unrelated code.
+- Keep a change to its task: do not rewrite comments or code it does not need.
+  Comment and naming clean-ups are their own pull requests.
 
 ## kTLS on FreeBSD (mandatory rules)
 

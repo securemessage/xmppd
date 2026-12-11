@@ -730,6 +730,34 @@ own package (`git subtree split` of `lib/xmppc` and the libraries it imports,
 consumed by url and hash, xmppd included) follows the v0.9.1 tag, once
 `lib/net`, `lib/dns/async`, the stanza reader and S29 have landed.
 
+### 5.10 Phase 3: readability and rearrangement (WS9, issue #120)
+
+The readability standard is `doc/CODING_STYLE.md`: soft and hard limits on
+function length, nesting, locals, line width and file size, enforced in CI by
+`readability.yml` on what each change makes worse (`readability-hard` blocks,
+`readability-soft` warns with a red job and a pull request comment). The
+rearrangement below lands before the tag. Every step is move-only: no fixes,
+no behaviour change, Debug and ReleaseSafe green, probe-based review.
+
+| Step | Work | Continuum | Depends on |
+|------|------|-----------|------------|
+| 0 | Quality lane green again: stack frames over their caps on master | T-0E3F8970 | none; fix before step 2 so the split is reviewed against a green baseline |
+| 1 | Standard, report and gate (PR #121) | n/a | none |
+| 2 | Split `src/s2s/main.zig`: daemon state and lifecycle, a loop-pass function tests can drive, inbound, outbound, dialback and IPC lane handlers. Unit tests move with the code they test; only integration-scale fixtures go to `test/` or a `*_test.zig` file | T-BDFAD27D | 0, 1; #119 and #118 merged; X1 s2s7 paused |
+| 3 | Core dispatch: `iq/dispatch.zig`, `routing/router.zig`, `muc/handler.zig`, the worker auth and s2s response handlers, `c2s/session.zig`, `c2s/sm.zig` | T-09153F10 | 1 |
+| 4 | `lib/xmppc` file gate (section 5.9) | T-BC27B154, T-79BA9962 | WS8 |
+| 5 | Daemon `main()` functions as command tables and named setup phases | T-DA9FFF1C | 1 |
+| 6 | Cohesion review of `lib/dns/async.zig`, `lib/net/conn.zig`, `lib/net/loop.zig` | T-7DC65D4D | 1 |
+| 7 | Long lines wrapped, re-measured, rules promoted to the estate `zig-systems` skill | T-8E3AC248 | 2-6 |
+
+`readability-hard` becomes a required check once #119 and #118 have merged.
+Until step 2 lands, `src/s2s/main.zig` and `lib/dns/async.zig` are over the
+hard file limit, so any further X1 slice that adds lines to them fails the
+check; X1 s2s7 waits for the split. `src/ctl/migrate_precis.zig` is a one-off
+migration tool and is exempt (`quality: exempt`). #117 (em dashes) conflicts
+with #119 in four files; the cheap order is to merge #119 first, close #117
+and rerun the mechanical em-dash pass after step 2.
+
 ---
 
 ## 6. Measurement plan
@@ -794,6 +822,7 @@ drop when the server-side guard is removed.
 | R10 | Operator approval; then tag |
 | R11 | S29: the `dane` package is published (dane-zig phase P5) and xmppd depends on it by archive URL and hash; `net-im/xmppd` carries the matching `ZIG_TUPLE`. "Published" is the tag on git.morante.net, which is internal-only but serves anonymously to the port fetch; there is no public mirror |
 | R12 | S30/T413: the takeover fix (6085363) is pushed, `e2e-muc-nick-takeover.py` green in the w1/w4 lanes, and the corrupt production room state in `firstroom@conference.morante.dev` is cleared (service restart) |
+| R13 | Readability (section 5.10): steps 0 and 2 done; `readability-hard` required and green on master; the `quality` lane green |
 
 ---
 
