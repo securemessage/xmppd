@@ -357,6 +357,19 @@ pub fn main() !void {
     // enabled. auth and s2s gate the sequence on their IPC socket: core
     // must not spawn until each accepts connects. Only auth (both
     // backends) handles SIGHUP; core and s2s would die on a forwarded one.
+    //
+    // Federation needs TLS (RFC 7590 3.1): xmppd-s2s refuses to start
+    // without a server context, and a child that fails to start takes the
+    // whole daemon down. Check it here so the operator gets the keys to
+    // set instead of a readiness failure.
+    if (s2s_enabled and (!v.tls.enabled or v.tls.cert.len == 0 or v.tls.key.len == 0)) {
+        log.err("s2s federation is enabled but TLS is not usable ([tls] enabled = {any}, cert = '{s}', key = '{s}'); set [tls] cert and key, or disable federation with [s2s] enabled = false / --no-s2s", .{
+            v.tls.enabled,
+            v.tls.cert,
+            v.tls.key,
+        });
+        return error.InvalidArgs;
+    }
     var children_buf: [3]ChildCtl = undefined;
     var child_count: usize = 0;
     children_buf[child_count] = .{ .name = "auth", .pid_file = "auth.pid", .exe_base = "xmppd-auth", .ready_socket = auth_socket, .forward_hup = true, .sup = &auth_sup };
