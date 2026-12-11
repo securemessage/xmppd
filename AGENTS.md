@@ -1,3 +1,55 @@
+# xmppd agent notes
+
+xmppd is an XMPP server in Zig 0.15.2 for FreeBSD: a master supervisor with
+core, auth and s2s daemons, plus shared libraries under `lib/`. These notes are
+the rules agents get wrong most often. Read them before changing code.
+
+## Verify every change
+
+Run these at the exact head you report, and quote their summary lines:
+
+- `zig build test --summary all` (Debug)
+- `zig build test -Doptimize=ReleaseSafe --summary all`
+- `sh test/quality/catch_ratchet.sh`
+- `sh test/consistency/check_xep_matrix.sh`
+- `zig build docs-config-check` (after any change to `src/config/schema.zig`,
+  regenerate with `zig build docs-config`)
+- `zig fmt --check src lib test tools build.zig` (the generated
+  `lib/precis/precis_tables.zig` is known not to pass)
+- `zig build quality-report` (advisory; see below)
+
+Do not claim a result you did not run. If a command cannot run in your
+environment, say so and say which one.
+
+## Coding standard
+
+The full standard, its sources and the baseline are in `doc/CODING_STYLE.md`.
+The rules that matter most:
+
+- Functions at most 70 code lines, at most 4 block levels inside the body,
+  about 10 locals. A long flat dispatch `switch` is allowed with a one-line
+  reason.
+- Lines at most 100 columns; never split a log or error message.
+- No line cap on files: split by subsystem. Exception: `lib/xmppc` files at most
+  about 600 lines.
+- `zig build quality-report` measures all of this. It is advisory and never
+  fails; check that your change does not add findings.
+- Follow the `zig`, `zig-systems` and `event-driven-systems` skills for Zig
+  0.15 APIs, error handling, allocation and event loops, and `dane-first-tls`
+  for certificate validation.
+
+## Pull requests
+
+- Every behaviour change comes with a test that would fail without it. If that
+  is not possible, say why in the pull request and how the change was checked.
+- Refactors only move or restructure code. Bug fixes go in separate commits or
+  pull requests.
+- Tests never write to `/tmp`: use `std.testing.tmpDir` with cwd-relative paths.
+- Never swallow an error, and never reshape a `catch` so the catch ratchet does
+  not count it. Handle the error, or log or count it with context.
+- Comments describe current behavior, not history. No em dashes.
+- Do not change existing comments or unrelated code.
+
 ## kTLS on FreeBSD (mandatory rules)
 
 This repository uses FreeBSD kernel TLS. Before changing any TLS, OpenSSL or socket I/O code, read
@@ -16,3 +68,8 @@ real failure or a measurement on FreeBSD 15.1:
 - Never call `SSL_key_update()`; a KeyUpdate in either direction kills the connection.
 - Kernel TLS code is event-driven (kqueue). No `select`, `poll` or timers on the data path.
 - Prove any claim about kTLS behavior with a command and its output. If you cannot run one, say so.
+
+## Local environment
+
+Maintainers: environment-specific hosts, paths and commands live in
+`AGENTS.local.md` (not tracked). Read it if present.

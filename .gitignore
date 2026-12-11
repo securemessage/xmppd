@@ -12,3 +12,6 @@ ci/
 # Python bytecode
 __pycache__/
 *.pyc
+
+# Local agent overlay (estate hosts and paths; see AGENTS.md)
+AGENTS.local.md
