@@ -16,7 +16,8 @@ Run these at the exact head you report, and quote their summary lines:
   regenerate with `zig build docs-config`)
 - `zig fmt --check src lib test tools build.zig` (the generated
   `lib/precis/precis_tables.zig` is known not to pass)
-- `zig build quality-report` (advisory; see below)
+- `READABILITY_BASE=master sh test/quality/readability.sh hard` (the blocking
+  readability check; `soft` for the loud one)
 
 Do not claim a result you did not run. If a command cannot run in your
 environment, say so and say which one.
@@ -26,14 +27,18 @@ environment, say so and say which one.
 The full standard, its sources and the baseline are in `doc/CODING_STYLE.md`.
 The rules that matter most:
 
-- Functions at most 70 code lines, at most 4 block levels inside the body,
-  about 10 locals. A long flat dispatch `switch` is allowed with a one-line
-  reason.
-- Lines at most 100 columns; never split a log or error message.
-- No line cap on files: split by subsystem. Exception: `lib/xmppc` files at most
-  about 600 lines.
-- `zig build quality-report` measures all of this. It is advisory and never
-  fails; check that your change does not add findings.
+- Every limit has a soft and a hard value: functions 70/100 code lines, block
+  nesting 4/6, locals 10/20, line width 100/120 (log and error strings exempt),
+  files 2000/3000 code lines, `lib/xmppc` files 600/800.
+- CI fails `readability-hard` (blocks the merge) when your change crosses a
+  hard limit, and `readability-soft` (red, plus a pull request comment) when it
+  crosses any limit. Only what your change makes worse counts; existing debt
+  does not.
+- A soft breach may be accepted with `// quality: allow <metric> <reason>`
+  above the function. Nothing accepts a hard breach: split the code.
+- Do not game the metric. Moving tests or helpers into `*_test.zig` does not
+  shrink a file (they count toward it), cramming statements onto one line or
+  splitting along no real seam will be rejected in review.
 - Follow the `zig`, `zig-systems` and `event-driven-systems` skills for Zig
   0.15 APIs, error handling, allocation and event loops, and `dane-first-tls`
   for certificate validation.

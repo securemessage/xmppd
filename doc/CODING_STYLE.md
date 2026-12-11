@@ -6,9 +6,20 @@ out, and how refactors are done. Safety, error handling, allocation and event-lo
 rules live in their own documents and are summarized in "Rules that already
 apply" below.
 
-The standard is **advisory**. `zig build quality-report` measures the code
-against it and never fails the build; reviewers use the report and the rules
-below. Issue #120 records the decision and the cleanup order.
+Every limit has a **soft** and a **hard** value, and CI enforces both on what
+a change makes worse (see "Enforcement"): crossing a hard limit blocks the
+merge, crossing a soft limit turns a job red and posts a comment on the pull
+request. Existing debt never fails a build. Issue #120 records the decision and
+the cleanup order.
+
+| Measure | Soft | Hard |
+|---|---|---|
+| Function length (code lines) | 70 | 100 |
+| Block nesting inside a function | 4 | 6 |
+| Locals per function | 10 | 20 |
+| Line width (lines with a string literal are exempt) | 100 | 120 |
+| File size (code lines) | 2,000 | 3,000 |
+| File size under `lib/xmppc/` (code lines) | 600 | 800 |
 
 ## Sources
 
@@ -62,11 +73,10 @@ the xmppd specifics and the measurements.
   - one part cannot be tested without constructing the rest (for example, an
     event-loop body that lives inside `main()`);
   - the file's public surface is large compared with what it does.
-- A file over about 2,000 code lines gets a cohesion review the next time it is
-  changed substantially.
-- **Exception, `lib/xmppc`:** at most about 600 lines per file. This gate was
-  set by `doc/T197_QUALITY_SWEEP.md` section 5.9 for the public client library
-  and stays in force; the report checks it.
+- The file-size limits (2,000 soft, 3,000 hard) are prompts for that cohesion
+  review, not targets: split along a real seam, never at a line number.
+- **`lib/xmppc`:** 600 soft, 800 hard. The 600-line gate was set by
+  `doc/T197_QUALITY_SWEEP.md` section 5.9 for the public client library.
 - Order within a file: the module's `//!` header, the main type or entry point
   first, then helpers. Within a struct: fields, then types, then methods.
 - One primary type per file. A file that holds a single type is named after it.
@@ -75,10 +85,10 @@ the xmppd specifics and the measurements.
 
 ## Tests
 
-- Unit tests live in the file they test, after the code.
-- When a file's test blocks outgrow its code by more than about 1.5 times, move
-  the large integration-style tests and fixtures to a sibling `*_test.zig` file
-  or to `test/`, and keep the small unit tests inline.
+- Tests live in the file they test, after the code. Test blocks never count
+  toward a file's size, so moving them out gains nothing; code in a
+  `foo_test.zig` file (helpers, fixtures) counts toward `foo.zig`. A separate
+  harness belongs under `test/` as its own build target.
 - A behaviour change comes with a test that would fail without it. If that is
   not possible, the pull request says why and how the change was checked.
 - Event-loop behaviour is tested by driving the loop, not only by testing a
@@ -124,33 +134,67 @@ These are recorded elsewhere and are part of the same standard:
 - Hot paths (the XML scanner, the router, the outbox, the event loops) get a
   benchmark before and after, using the method in `zig-systems` section 6.
 
-## The report
+## Enforcement
 
-```sh
-zig build quality-report            # top 25 per list
-zig build quality-report -- --all   # every finding
+`.forgejo/workflows/readability.yml` runs `test/quality/readability.sh` in two
+jobs on every push and pull request. Each compares the change with the target
+branch (the merge base) and reacts only to what the change made worse:
+
+- **new**: a function, file or long-line total crosses a limit it was under;
+- **grown**: one already over that limit gets bigger.
+
+Findings that did not get worse are existing debt and never fail. A function
+moved to another file is matched by name, and long lines are compared as a
+tree-wide total, so moving code is not a trigger.
+
+| Job | Fails on | Branch protection | Signal |
+|---|---|---|---|
+| `readability-hard` | a hard limit crossed | required: blocks the merge | red check |
+| `readability-soft` | any limit crossed, soft or hard | not required | red check and one pull request comment, updated on every push |
+
+Forgejo renders neither warning annotations nor a "passed with warnings" state,
+so the red jobs and the comment are the signals. The comment is posted with the
+`READABILITY_BOT_TOKEN` Actions secret when it is set, otherwise with the job's
+automatic token. A clean run updates an existing comment to say the findings
+are resolved.
+
+### Waivers
+
+A soft breach can be accepted deliberately, in the diff, with a reason:
+
+```zig
+// quality: allow fn-lines one flat switch over every IQ namespace
+fn dispatchIq(...) void {
 ```
 
-`tools/quality_report.zig` parses each file with `std.zig.Ast` and prints:
+The metric is `fn-lines`, `depth` or `locals`, in a comment directly above the
+function (doc comments may sit between). For a file, put
+`//! quality: allow file-lines <reason>` in the module header. A waiver without
+a reason is ignored. **No waiver accepts a hard breach**: the code has to be
+split. Every run lists every waiver in force, so reviewers see them accumulate.
 
-- a summary of files, lines and function-length percentiles;
-- functions over the length, nesting and locals limits;
-- files by code and test lines;
-- files with lines over 100 columns, not counting string-literal lines;
-- the `lib/xmppc` file gate.
+### Running it locally
 
-Limits can be changed for a run (`--fn-lines`, `--columns`, `--depth`,
-`--locals`, `--top`, `--file-gate PREFIX=N`). Nesting is counted from block
-braces, so it is a close approximation, not an exact control-flow depth. Locals
-are counted as `var` and `const` declarations anywhere in the function body.
+```sh
+zig build quality-report                       # report only, top 25 per list
+zig build quality-report -- --all              # every finding
+READABILITY_BASE=master sh test/quality/readability.sh hard   # the CI check
+```
+
+`tools/quality_report.zig` parses each file with `std.zig.Ast`. Lengths count
+code lines only. Nesting is counted from block braces, so it is a close
+approximation of control-flow depth. Locals are `var` and `const` declarations
+anywhere in the function body. Limits can be changed for a run (`--fn-lines
+S:H`, `--depth`, `--locals`, `--columns`, `--file-lines`, `--file-gate P=S:H`).
 
 ## Baseline
 
 Master `6e38b98`, measured by `zig build quality-report`:
 
-- 3,417 functions; length median 9, p90 36, p99 114 code lines; 90 over 70
-  lines, 53 nested deeper than 4 blocks, 132 with more than 10 locals.
-- 1,526 lines over 100 columns that hold no string literal, plus 2,138 that do.
+- 3,417 functions; length median 9, p90 36, p99 114 code lines. Over the soft
+  and hard limits: length 90 and 45, nesting 53 and 4, locals 132 and 31.
+- 1,526 lines over 100 columns and 490 over 120 that hold no string literal,
+  plus 2,138 that do.
 - Largest functions: `src/ctl/main.zig` `main` (417), `dispatchIq` (378),
   `routing/router.zig` `dispatchStanza` (373), s2s `processOutboundEvent` (298),
   `src/core/main.zig` and `src/master/main.zig` `main` (272 each).
