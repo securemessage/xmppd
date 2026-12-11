@@ -707,18 +707,19 @@ test "IpcConn: queueSend and flush" {
     try std.testing.expectEqual(@as(u32, 10), msg.auth_success.conn_id);
 }
 
-/// Remove a path that may or may not exist, without a silent catch.
-fn removeIfPresent(path: []const u8) void {
-    std.fs.cwd().deleteFile(path) catch |err| switch (err) {
-        error.FileNotFound => {},
-        else => @panic(@errorName(err)),
-    };
+/// A cwd-relative socket path inside the test's own tmp dir: it fits
+/// sun_path however deep the checkout is, it never lands in /tmp, and
+/// concurrent suites cannot collide on it. The lock file the server
+/// creates beside it is removed by tmp.cleanup().
+fn testSocketPath(tmp: *const std.testing.TmpDir, buf: []u8, name: []const u8) ![]const u8 {
+    return std.fmt.bufPrint(buf, ".zig-cache/tmp/{s}/{s}", .{ &tmp.sub_path, name });
 }
 
 test "IpcServer: a second listen at a live path is refused, a stale socket is replaced" {
-    const path = "/tmp/xmppd-test-ipc-live.sock";
-    removeIfPresent(path);
-    defer removeIfPresent(path);
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    var path_buf: [160]u8 = undefined;
+    const path = try testSocketPath(&tmp, &path_buf, "live.sock");
 
     var first = IpcServer.init(std.testing.allocator);
     defer first.deinit();
@@ -733,9 +734,8 @@ test "IpcServer: a second listen at a live path is refused, a stale socket is re
 
     // A socket file nothing listens on (a crashed daemon) is stale and is
     // replaced, because its token is free.
-    const stale = "/tmp/xmppd-test-ipc-stale.sock";
-    removeIfPresent(stale);
-    defer removeIfPresent(stale);
+    var stale_buf: [160]u8 = undefined;
+    const stale = try testSocketPath(&tmp, &stale_buf, "stale.sock");
     {
         const sock = try posix.socket(posix.AF.UNIX, posix.SOCK.STREAM | posix.SOCK.NONBLOCK, 0);
         defer posix.close(sock);
@@ -752,9 +752,10 @@ test "IpcServer: a second listen at a live path is refused, a stale socket is re
 }
 
 test "IpcServer: a non-socket file at the path is refused, never removed" {
-    const path = "/tmp/xmppd-test-ipc-notasocket.sock";
-    removeIfPresent(path);
-    defer removeIfPresent(path);
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    var path_buf: [160]u8 = undefined;
+    const path = try testSocketPath(&tmp, &path_buf, "notasocket.sock");
     {
         const f = try std.fs.cwd().createFile(path, .{});
         defer f.close();
