@@ -1269,7 +1269,7 @@ pub const S2sDaemon = struct {
             const client = self.ipc.getClient(idx) orelse continue;
             if (!client.hasPendingSend()) continue;
             batch.addWriteOnce(client.fd, IPC_CLIENT_UDATA_BASE + idx) catch {
-                // Still full: the next iteration tries again.
+                // Still full: the next pass tries again.
                 self.ipc_write_arm_retry = true;
             };
         }
@@ -1279,7 +1279,12 @@ pub const S2sDaemon = struct {
     pub fn resumeListener(self: *S2sDaemon, batch: *ChangeList) void {
         if (!self.listener_paused or self.listener_fd < 0) return;
         batch.enableRead(self.listener_fd) catch {
-            log.warn("cannot resume the S2S listener: changelist full", .{});
+            // The changelist is full: the listener stays paused, so its
+            // deadline has to come back or nothing would ever retry.
+            log.warn("cannot resume the S2S listener: changelist full; re-arming the deadline", .{});
+            batch.addTimer(LISTENER_RESUME_IDENT, LISTENER_RESUME_MS, true, 0) catch {
+                log.warn("cannot re-arm the listener resume deadline", .{});
+            };
             return;
         };
         self.listener_paused = false;
@@ -1641,16 +1646,24 @@ pub fn main() !void {
     var batch = ChangeList.init(&scratch);
 
     // Main event loop
+    // While a write-arm retry is owed, the next poll must not block: the
+    // retry needs the loop to come back with the fresh changelist, and a
+    // blocking wait would park it until an unrelated event arrives.
+    var retry_poll = false;
     while (daemon.running) {
-        if (daemon.ipc_write_arm_retry) {
-            daemon.ipc_write_arm_retry = false;
-            daemon.rearmIpcWrites(&batch);
-        }
-        const events = loop.submitAndPoll(batch.slice(), null) catch |err| {
+        const events = loop.submitAndPoll(batch.slice(), if (retry_poll) @as(?u32, 0) else null) catch |err| {
             log.err("event loop poll failed: {}", .{err});
             break;
         };
         batch.reset();
+
+        if (daemon.ipc_write_arm_retry) {
+            daemon.ipc_write_arm_retry = false;
+            daemon.rearmIpcWrites(&batch);
+            retry_poll = daemon.ipc_write_arm_retry;
+        } else {
+            retry_poll = false;
+        }
 
         for (events) |ev| {
             switch (ev) {
@@ -2584,11 +2597,11 @@ fn dispatchInboundStanza(daemon: *S2sDaemon, session: *S2sSession, reader: *XmlR
             if (client.hasPendingSend()) {
                 batch.addWriteOnce(client.fd, IPC_CLIENT_UDATA_BASE + idx) catch {
                     // The changelist is full. The stanza stays in the lane's
-                    // backlog and the next iteration re-arms the writable
-                    // edge; closing the lane here would discard its whole
-                    // backlog for one lost arm.
+                    // backlog and the next pass retries against a fresh
+                    // changelist with a non-blocking poll; closing the lane
+                    // here would discard its whole backlog for one lost arm.
                     daemon.ipc_write_arm_retry = true;
-                    log.warn("inbound stanza to IPC client {d}: write arm deferred to the next iteration", .{idx});
+                    log.warn("inbound stanza to IPC client {d}: write arm deferred to the next pass", .{idx});
                 };
             }
             queued = true;
