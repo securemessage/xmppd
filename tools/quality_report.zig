@@ -49,22 +49,28 @@ pub fn main() !void {
         std.debug.print("quality-report: {s}\n{s}", .{ @errorName(err), usage });
         std.process.exit(2);
     };
+    const ctx = try measure(arena, opts);
+    try report(arena, opts, ctx);
+    if (failed(opts.fail_on, ctx)) std.process.exit(1);
+}
 
+fn measure(arena: Allocator, opts: Options) !render.Context {
     const head = try analyze.analyzeTree(arena, "", opts.roots, opts.limits);
     const base = if (opts.base) |dir|
         try analyze.analyzeTree(arena, dir, opts.roots, opts.limits)
     else
         null;
-    const findings = try compare.compare(arena, head, base, opts.limits, opts.gates);
-    const ctx: render.Context = .{
+    return .{
         .head = head,
         .base = base,
-        .findings = findings,
+        .findings = try compare.compare(arena, head, base, opts.limits, opts.gates),
         .limits = opts.limits,
         .top = opts.top,
         .all = opts.all,
     };
+}
 
+fn report(arena: Allocator, opts: Options, ctx: render.Context) !void {
     var buf: [8192]u8 = undefined;
     // Streaming, not positional: a positional writer on a redirected stdout
     // would write from offset 0 over output already in the file.
@@ -72,17 +78,18 @@ pub fn main() !void {
     try render.text(&stdout.interface, arena, ctx);
     try stdout.interface.flush();
     if (opts.markdown) |path| try writeMarkdown(arena, path, ctx, opts.run_url);
+}
 
-    // A file that does not parse was not measured, so a gating run cannot
-    // vouch for the tree: it fails at either level.
-    const v = compare.verdict(findings);
+/// A file that does not parse was not measured, so a gating run cannot vouch
+/// for the tree: it fails at either level.
+fn failed(fail_on: FailOn, ctx: render.Context) bool {
+    const v = compare.verdict(ctx.findings);
     const unparsed = render.unparsedCount(ctx) > 0;
-    const failed = switch (opts.fail_on) {
+    return switch (fail_on) {
         .none => false,
         .hard => v.hard > 0 or unparsed,
         .soft => v.hard + v.soft > 0 or unparsed,
     };
-    if (failed) std.process.exit(1);
 }
 
 fn writeMarkdown(
