@@ -69,6 +69,9 @@ pub const FlushWriteResult = enum {
     want_read,
     want_write,
     budget_left,
+    /// A TLS read that needs output progress owns the next writable pass:
+    /// the outbox was left untouched for it.
+    read_retry,
 };
 
 /// Event direction needed to make write progress.
@@ -106,7 +109,8 @@ pub const S2sSession = struct {
     inbox_buf: []u8,
     inbox: net.Inbox,
     /// A TLS read that needed writable progress first. Writable dispatch
-    /// re-drives the read once instead of confusing it with outbox work.
+    /// re-drives the read once instead of confusing it with outbox work,
+    /// and no outbox byte reaches the transport until that pass.
     read_retry: ReadRetryState = .none,
     /// Write byte storage. The ring is one heap slice allocated at init;
     /// lib/net Outbox pins TLS retries only in that stable memory and uses
@@ -502,6 +506,9 @@ pub const S2sSession = struct {
     /// Returns the readiness needed by an incomplete flush. A retry already
     /// blocked on input reports want_read without touching the transport;
     /// only readable dispatch resumes it through resumeReadBlockedWrite.
+    /// A read waiting on output progress reports read_retry for the same
+    /// reason: the writable pass re-drives that read before any outbox
+    /// byte may reach the transport.
     pub fn flushWrite(self: *S2sSession) !FlushWriteResult {
         if (self.closed) return error.ConnectionClosed;
         if (!self.hasPendingWrite()) {
@@ -513,7 +520,8 @@ pub const S2sSession = struct {
     }
 
     /// Retry a read-blocked write after readable dispatch. This is the only
-    /// path that lifts the inbound flush driver's read gate.
+    /// path that lifts the inbound flush driver's read gate; the read-side
+    /// gate in flushWriteNow still holds.
     pub fn resumeReadBlockedWrite(self: *S2sSession) !FlushWriteResult {
         if (self.closed) return error.ConnectionClosed;
         if (self.write_retry != .read) return self.flushWrite();
@@ -521,7 +529,12 @@ pub const S2sSession = struct {
         return self.flushWriteNow();
     }
 
+    /// The one path that puts outbox bytes on the transport, so both retry
+    /// gates hold for every producer: an asynchronous answer (a dialback
+    /// verdict) reaches the socket through here and never ahead of the
+    /// pending read's retry.
     fn flushWriteNow(self: *S2sSession) !FlushWriteResult {
+        if (self.read_retry == .write) return .read_retry;
         var transport: net.Transport = .{ .plain = self.fd };
         if (self.tls_conn) |*tls| transport = .{ .tls = tls };
         self.write_flush_attempts += 1;
@@ -538,6 +551,8 @@ pub const S2sSession = struct {
             .want_read => .read,
             .want_write => .write,
             .budget_left => .budget,
+            // The gate above returns before an attempt; nothing changed.
+            .read_retry => self.write_retry,
         };
         return outcome;
     }
@@ -1065,6 +1080,56 @@ test "S2sSession: a TLS read that needs writable progress is not hidden as Would
     session.tls_state = .established;
 
     try std.testing.expectError(error.ReadWantWrite, session.recv());
+}
+
+test "S2sSession: a pending TLS read retry keeps every producer off the transport" {
+    const fds = try makeTestTcpPair();
+    defer posix.close(fds[1]);
+
+    // Same connect-state rig: the read owes a ClientHello that cannot leave,
+    // so the session records a read that needs writable progress.
+    const sndbuf: c_int = 256;
+    try posix.setsockopt(fds[0], posix.SOL.SOCKET, posix.SO.SNDBUF, std.mem.asBytes(&sndbuf));
+    var filler: [4096]u8 = undefined;
+    @memset(&filler, 'x');
+    var blocked_rounds: u8 = 0;
+    while (blocked_rounds < 4) {
+        _ = posix.write(fds[0], &filler) catch |err| switch (err) {
+            error.WouldBlock => {
+                blocked_rounds += 1;
+                std.Thread.sleep(2 * std.time.ns_per_ms);
+                continue;
+            },
+            else => return error.FillFailed,
+        };
+        blocked_rounds = 0;
+    }
+
+    var client_ctx = try SslContext.initClient();
+    defer client_ctx.deinit();
+    client_ctx.disableKtls();
+
+    var session = try S2sSession.init(fds[0], 1, "a.example", std.testing.allocator);
+    defer session.deinit();
+    session.tls_conn = .{ .conn = try SslConn.initClient(client_ctx, fds[0], null) };
+    session.tls_state = .established;
+
+    try std.testing.expectError(error.ReadWantWrite, session.recv());
+    session.read_retry = .write;
+
+    // A producer flush and the readable-dispatch resume both report the read
+    // retry without putting a byte on the transport.
+    try session.queueWrite("behind-the-read-retry");
+    try std.testing.expectEqual(FlushWriteResult.read_retry, try session.flushWrite());
+    try std.testing.expectEqual(FlushWriteResult.read_retry, try session.resumeReadBlockedWrite());
+    try std.testing.expectEqual(@as(u64, 0), session.write_flush_attempts);
+    try std.testing.expect(session.hasPendingWrite());
+
+    // Writable dispatch clears the state before it re-drives the read, so
+    // the same flush reaches the transport afterwards.
+    session.read_retry = .none;
+    _ = try session.flushWrite();
+    try std.testing.expectEqual(@as(u64, 1), session.write_flush_attempts);
 }
 
 // --- S23: pinned TLS write retry under backpressure -----------------------

@@ -3073,9 +3073,12 @@ fn closeInboundWithStreamError(daemon: *S2sDaemon, batch: *ChangeList, slot: usi
 
 /// Arm the direction that can advance the inbound byte cursor. A TLS
 /// retry blocked on read progress is the exception: read dispatch resumes
-/// it explicitly, so writable interest would only spin.
+/// it explicitly, so writable interest would only spin. A read waiting on
+/// output progress is the other exception: its own one-shot edge is armed,
+/// and that pass flushes the outbox after re-driving the read.
 fn armInboundWriteRetry(daemon: *S2sDaemon, batch: *ChangeList, slot: usize, session: *S2sSession, op: []const u8) bool {
     if (session.write_retry == .read) return true;
+    if (session.read_retry == .write) return true;
     batch.addWriteOnce(session.fd, INBOUND_UDATA_BASE + slot) catch {
         log.warn("inbound S2S id={d}: {s} failed; closing session", .{ slot, op });
         daemon.closeInbound(batch, slot);
@@ -6238,6 +6241,14 @@ test "S2sDaemon: a TLS read wanting writable progress arms the writable retry" {
     try std.testing.expect(ev.filter == std.c.EVFILT.WRITE);
     try std.testing.expect(ev.flags & std.c.EV.ONESHOT != 0);
 
+    // A producer answering during this window must not reach the transport
+    // before the pending read is retried: the dialback answer stays queued
+    // for the writable pass that owns the read retry.
+    const attempts_before_producer = in1.session.write_flush_attempts;
+    answerDbResultInvalid(&daemon, &cl, in1.session, "them.example", "them.example");
+    try std.testing.expectEqual(attempts_before_producer, in1.session.write_flush_attempts);
+    try std.testing.expect(in1.session.hasPendingWrite());
+
     // Once output space exists, the writable pass re-drives the read first.
     // The connect-state SSL_read can then send its ClientHello and returns to
     // ordinary read starvation rather than re-arming writable readiness.
@@ -6257,7 +6268,13 @@ test "S2sDaemon: a TLS read wanting writable progress arms the writable retry" {
     handleInboundWritable(&daemon, &cl, 1);
     try std.testing.expect(daemon.getInbound(1) == in1.session);
     try std.testing.expectEqual(session_mod.ReadRetryState.none, in1.session.read_retry);
-    try std.testing.expectEqual(@as(usize, 0), cl.count());
+    // The answer's single flush attempt belongs to this pass, after the read
+    // re-drive. It stays queued: a connect-state connection cannot put
+    // application data on the wire before the handshake completes, so the
+    // re-drive arms one writable edge for the outbox instead.
+    try std.testing.expectEqual(attempts_before_producer + 1, in1.session.write_flush_attempts);
+    try std.testing.expect(in1.session.hasPendingWrite());
+    try std.testing.expectEqual(@as(usize, 1), cl.count());
 }
 
 test "S2sDaemon: a post-SASL empty receive returns to kqueue readiness" {

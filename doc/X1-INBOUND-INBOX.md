@@ -40,4 +40,6 @@ OpenSSL can report `SSL_ERROR_WANT_WRITE` from `SSL_read` when read progress fir
 
 `Transport.read` now preserves the distinction. `S2sSession.recv` returns `error.ReadWantWrite`, readable dispatch stores `read_retry = .write` and arms a one-shot writable edge, and writable dispatch clears the state before one bounded read re-drive. If the dependency remains, read dispatch has already re-armed the edge; if it clears, the same writable pass may continue handshake or outbox work.
 
+The pending read's priority holds at the common flush boundary, not only in writable dispatch. `S2sSession.flushWriteNow` is the one path that puts outbox bytes on the transport, and it reports `read_retry` without an attempt while `read_retry == .write`. An asynchronous producer (a dialback verdict answering on the original inbound session) therefore queues its answer and leaves it for the writable pass that re-drives the read; that pass owns the writable edge, so `armInboundWriteRetry` stages nothing extra.
+
 This does not change the write-side rule: a write blocked on read progress is resumed only after readable input drains. TLS writes continue to use the lib/net exact pinned retry contract, and no raw socket read or write bypasses TLS.
