@@ -743,7 +743,7 @@ no behaviour change, Debug and ReleaseSafe green, probe-based review.
 |------|------|-----------|------------|
 | 0 | Quality lane green again: stack frames over their caps on master | T-0E3F8970 | none; fix before step 2 so the split is reviewed against a green baseline |
 | 1 | Standard, report and gate (PR #121) | n/a | none |
-| 2 | Split `src/s2s/main.zig`: daemon state and lifecycle, a loop-pass function tests can drive, inbound, outbound, dialback and IPC lane handlers. Unit tests move with the code they test; only integration-scale fixtures go to `test/` or a `*_test.zig` file | T-BDFAD27D | 0, 1; #119 and #118 merged; X1 s2s7 paused |
+| 2 | Split `src/s2s/main.zig`: daemon state and lifecycle, a loop-pass function tests can drive, inbound, outbound, dialback and IPC lane handlers. Unit tests move with the code they test; only integration-scale fixtures go to `test/` or a `*_test.zig` file | T-A868EC47 | 0, 1; #119 and #118 merged; X1 s2s7 paused |
 | 3 | Core dispatch: `iq/dispatch.zig`, `routing/router.zig`, `muc/handler.zig`, the worker auth and s2s response handlers, `c2s/session.zig`, `c2s/sm.zig` | T-09153F10 | 1 |
 | 4 | `lib/xmppc` file gate (section 5.9) | T-BC27B154, T-79BA9962 | WS8 |
 | 5 | Daemon `main()` functions as command tables and named setup phases | T-DA9FFF1C | 1 |
