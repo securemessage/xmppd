@@ -1068,11 +1068,34 @@ fn readPassword(prompt: []const u8, out: *[256]u8) ![]const u8 {
     return out[0..len];
 }
 
+/// The daemons an auth pid file may name. The basename comes from the file
+/// itself, so it is checked against this list rather than trusted: a stale
+/// or forged file must not make xmppctl signal some other process.
+fn isAuthDaemonBase(base: []const u8) bool {
+    return std.mem.eql(u8, base, "xmppd-auth") or std.mem.eql(u8, base, "xmppd-auth-oidc");
+}
+
+/// One "PID START_SECONDS COMMBASE" pid-file line (src/master/procinfo.zig).
+const PidLine = struct { pid: posix.pid_t, start_sec: i64, base: []const u8 };
+
+fn parsePidLine(line: []const u8) ?PidLine {
+    var fields = std.mem.tokenizeScalar(u8, line, ' ');
+    const pid_field = fields.next() orelse return null;
+    const start_field = fields.next() orelse return null;
+    const base = fields.next() orelse return null;
+    const pid = std.fmt.parseInt(posix.pid_t, pid_field, 10) catch {
+        return null;
+    };
+    const start_sec = std.fmt.parseInt(i64, start_field, 10) catch {
+        return null;
+    };
+    return .{ .pid = pid, .start_sec = start_sec, .base = base };
+}
+
 /// Signal xmppd-auth that the accounts may have changed, so it drops its
-/// credential cache. The pid file line is "PID START_SECONDS COMMBASE"
-/// (src/master/procinfo.zig); pid numbers recycle, so the recorded start
-/// time and command name must match the live process before anything is
-/// signalled (T259). SIGHUP's default action terminates the process.
+/// credential cache. Pid numbers recycle, so the recorded start time and
+/// command name must match a live auth daemon before anything is signalled
+/// (T259); SIGHUP's default action terminates the process.
 fn signalAuthDaemon(run_dir: []const u8) void {
     var path_buf: [std.fs.max_path_bytes]u8 = undefined;
     const pid_path = std.fmt.bufPrint(&path_buf, "{s}/auth.pid", .{run_dir}) catch {
@@ -1084,24 +1107,44 @@ fn signalAuthDaemon(run_dir: []const u8) void {
 
     var buf: [80]u8 = undefined;
     const n = file.read(&buf) catch return;
-    const trimmed = std.mem.trim(u8, buf[0..n], " \t\r\n");
-    var fields = std.mem.tokenizeScalar(u8, trimmed, ' ');
-    const pid_field = fields.next() orelse return;
-    const start_field = fields.next() orelse return;
-    const base = fields.next() orelse return;
-    const pid = std.fmt.parseInt(posix.pid_t, pid_field, 10) catch return;
-    const start_sec = std.fmt.parseInt(i64, start_field, 10) catch {
-        printErr("auth.pid has no usable start time; not signalling\n");
+    const line = parsePidLine(std.mem.trim(u8, buf[0..n], " \t\r\n")) orelse {
+        printErr("auth.pid is not a PID START_SECONDS COMMBASE line; not signalling\n");
         return;
     };
-
-    if (!procinfo.procMatchesIdentity(pid, base, start_sec)) {
-        printErr("auth.pid does not name a live xmppd-auth; its credential cache may stay stale for 30 s\n");
+    if (!isAuthDaemonBase(line.base)) {
+        printErr("auth.pid does not name an auth daemon; not signalling\n");
         return;
     }
-    if (std.c.kill(pid, posix.SIG.HUP) != 0) {
-        printErr("cannot signal xmppd-auth; its credential cache may stay stale for 30 s\n");
+    if (!procinfo.procMatchesIdentity(line.pid, line.base, line.start_sec)) {
+        printErr("auth.pid does not name a live auth daemon; its credential cache may stay stale for 30 s\n");
+        return;
     }
+    if (std.c.kill(line.pid, posix.SIG.HUP) != 0) {
+        printErr("cannot signal the auth daemon; its credential cache may stay stale for 30 s\n");
+    }
+}
+
+test "xmppctl: the auth pid line is parsed and the identity is checked" {
+    const parsed = parsePidLine("1234 1700000000 xmppd-auth") orelse return error.NoParse;
+    try std.testing.expectEqual(@as(posix.pid_t, 1234), parsed.pid);
+    try std.testing.expectEqual(@as(i64, 1_700_000_000), parsed.start_sec);
+    try std.testing.expectEqualStrings("xmppd-auth", parsed.base);
+
+    try std.testing.expect(parsePidLine("1234 1700000000") == null);
+    try std.testing.expect(parsePidLine("not-a-pid 1700000000 xmppd-auth") == null);
+    try std.testing.expect(parsePidLine("1234 not-a-time xmppd-auth") == null);
+
+    try std.testing.expect(isAuthDaemonBase("xmppd-auth"));
+    try std.testing.expect(isAuthDaemonBase("xmppd-auth-oidc"));
+    try std.testing.expect(!isAuthDaemonBase("xmppd-core"));
+
+    // The test process is live: its own start time and comm match, and a
+    // wrong basename or start time does not.
+    const pid = std.c.getpid();
+    const start = procinfo.childStartSec(pid) orelse return error.NoKinfo;
+    try std.testing.expect(procinfo.procMatchesIdentity(pid, "xmppctl", start));
+    try std.testing.expect(!procinfo.procMatchesIdentity(pid, "xmppd-auth", start));
+    try std.testing.expect(!procinfo.procMatchesIdentity(pid, "xmppctl", start + 1));
 }
 
 fn printOut(msg: []const u8) void {
