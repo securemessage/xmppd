@@ -1625,6 +1625,37 @@ pub fn build(b: *std.Build) void {
     const docs_config_check_step = b.step("docs-config-check", "Fail when doc/CONFIGURATION.md is stale vs src/config/schema.zig");
     docs_config_check_step.dependOn(&run_docs_config_check.step);
 
+    // quality-report: advisory readability report against doc/CODING_STYLE.md
+    // (function length, nesting, locals, line width, file volume, the
+    // lib/xmppc file gate). It never fails on a finding. Extra arguments go
+    // to the tool: `zig build quality-report -- --all`.
+    const quality_report_mod = b.createModule(.{
+        .root_source_file = b.path("tools/quality_report.zig"),
+        .target = b.graph.host,
+        .optimize = .ReleaseSafe,
+    });
+    const quality_report = b.addExecutable(.{
+        .name = "quality-report",
+        .root_module = quality_report_mod,
+    });
+    const run_quality_report = b.addRunArtifact(quality_report);
+    run_quality_report.setCwd(b.path("."));
+    run_quality_report.has_side_effects = true;
+    run_quality_report.addArgs(&.{ "--file-gate", "lib/xmppc/=600", "src", "lib" });
+    if (b.args) |args| run_quality_report.addArgs(args);
+    const quality_report_step = b.step("quality-report", "Advisory readability report (doc/CODING_STYLE.md)");
+    quality_report_step.dependOn(&run_quality_report.step);
+
+    const quality_report_tests = b.addTest(.{
+        .name = "quality-report-tests",
+        .root_module = b.createModule(.{
+            .root_source_file = b.path("tools/quality_report.zig"),
+            .target = target,
+            .optimize = optimize,
+        }),
+    });
+    const run_quality_report_tests = b.addRunArtifact(quality_report_tests);
+
     // --- HTTP client module (for OIDC backend) ---
 
     const http_mod = b.createModule(.{
@@ -2457,6 +2488,7 @@ pub fn build(b: *std.Build) void {
     test_step.dependOn(&run_ipc_client_tests.step);
     test_step.dependOn(&run_ipc_server_tests.step);
     test_step.dependOn(&run_auth_handler_tests.step);
+    test_step.dependOn(&run_quality_report_tests.step);
     // xmppd-bench: M3 microbenchmarks (T-61BC40BB). Always ReleaseFast;
     // bench numbers from a Debug build are useless.
     // The dependency modules get their own ReleaseFast instances: sharing
