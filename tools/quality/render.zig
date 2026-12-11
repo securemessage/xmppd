@@ -24,7 +24,7 @@ const rule = "=" ** 78;
 /// findings, waivers in force, then the existing debt and the tree summary.
 pub fn text(w: *std.Io.Writer, arena: Allocator, ctx: Context) !void {
     const v = compare.verdict(ctx.findings);
-    try banner(w, v);
+    try banner(w, v, unparsedCount(ctx));
     try unparsedText(w, ctx);
     try triggeredText(w, arena, ctx);
     try waiversText(w, ctx.findings);
@@ -33,7 +33,7 @@ pub fn text(w: *std.Io.Writer, arena: Allocator, ctx: Context) !void {
     try debtText(w, arena, ctx);
 }
 
-fn banner(w: *std.Io.Writer, v: compare.Verdict) !void {
+fn banner(w: *std.Io.Writer, v: compare.Verdict, unparsed: u32) !void {
     if (v.hard > 0) {
         try w.print("{s}\nREADABILITY HARD LIMIT CROSSED: {d} finding(s). This blocks the merge.\n", .{ rule, v.hard });
         try w.print("Split the code; a waiver cannot accept a hard breach.\n{s}\n", .{rule});
@@ -42,7 +42,12 @@ fn banner(w: *std.Io.Writer, v: compare.Verdict) !void {
         try w.print("{s}\nREADABILITY SOFT LIMIT CROSSED: {d} finding(s).\n", .{ rule, v.soft });
         try w.print("Split the code, or add `// quality: allow <metric> <reason>` above the function.\n{s}\n", .{rule});
     }
-    if (v.hard == 0 and v.soft == 0) try w.print("readability: no limit crossed by this change\n", .{});
+    if (v.hard > 0 or v.soft > 0) return;
+    if (unparsed > 0) {
+        try w.print("readability: NOT MEASURED: {d} file(s) do not parse\n", .{unparsed});
+    } else {
+        try w.print("readability: no limit crossed by this change\n", .{});
+    }
 }
 
 /// Files that did not parse, in either tree. Nothing about them was

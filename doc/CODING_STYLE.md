@@ -184,9 +184,10 @@ split. Every run lists every waiver in force, so reviewers see them accumulate.
 
 One-off tooling that is not maintained as daemon code can be left out of the
 measurement with `//! quality: exempt <reason>` in its module header (today:
-`src/ctl/migrate_precis.zig`). Every run lists the exempt files, and making a
-file exempt is itself a soft finding: the soft job goes red and the comment
-names the file, so an exemption is a reviewed decision, never a quiet one.
+`src/ctl/migrate_precis.zig`). Its `_test.zig` sibling is exempt with it.
+Every run lists the exempt files, and making a file exempt is itself a soft
+finding: the soft job goes red and the comment names the file, so an
+exemption is a reviewed decision, never a quiet one.
 
 ### Running it locally
 

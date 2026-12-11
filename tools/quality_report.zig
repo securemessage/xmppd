@@ -49,7 +49,11 @@ pub fn main() !void {
         std.debug.print("quality-report: {s}\n{s}", .{ @errorName(err), usage });
         std.process.exit(2);
     };
-    const ctx = try measure(arena, opts);
+    // Every failure below a read was printed with its path where it happened.
+    const ctx = measure(arena, opts) catch |err| switch (err) {
+        error.OutOfMemory => return err,
+        else => std.process.exit(1),
+    };
     try report(arena, opts, ctx);
     if (failed(opts.fail_on, ctx)) std.process.exit(1);
 }

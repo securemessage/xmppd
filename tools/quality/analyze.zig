@@ -195,18 +195,30 @@ fn collectPaths(
             try paths.append(arena, root);
             continue;
         }
-        var dir = try base_dir.openDir(root, .{ .iterate = true });
-        defer dir.close();
-        var walker = try dir.walk(arena);
-        defer walker.deinit();
-        while (try walker.next()) |entry| {
-            if (entry.kind != .file or !std.mem.endsWith(u8, entry.path, ".zig")) continue;
-            if (isBuildOutput(entry.path)) continue;
-            try paths.append(arena, try std.fs.path.join(arena, &.{ root, entry.path }));
-        }
+        walkRoot(arena, base_dir, root, &paths) catch |err| {
+            std.debug.print("quality-report: cannot walk {s}: {s}\n", .{ root, @errorName(err) });
+            return err;
+        };
     }
     std.mem.sort([]const u8, paths.items, {}, lessPath);
     return paths.items;
+}
+
+fn walkRoot(
+    arena: Allocator,
+    base_dir: std.fs.Dir,
+    root: []const u8,
+    paths: *std.ArrayList([]const u8),
+) !void {
+    var dir = try base_dir.openDir(root, .{ .iterate = true });
+    defer dir.close();
+    var walker = try dir.walk(arena);
+    defer walker.deinit();
+    while (try walker.next()) |entry| {
+        if (entry.kind != .file or !std.mem.endsWith(u8, entry.path, ".zig")) continue;
+        if (isBuildOutput(entry.path)) continue;
+        try paths.append(arena, try std.fs.path.join(arena, &.{ root, entry.path }));
+    }
 }
 
 fn isBuildOutput(path: []const u8) bool {
@@ -518,7 +530,8 @@ fn countLines(
 }
 
 /// Add each `foo_test.zig` file's code lines to `foo.zig` in the same
-/// directory, when that file was measured.
+/// directory, when that file was measured. The sibling of an exempt file is
+/// exempt with it.
 fn attributeTests(files: []FileStat) void {
     for (files) |*f| {
         const stem = withoutSuffix(f.path, "_test.zig") orelse continue;
@@ -528,6 +541,7 @@ fn attributeTests(files: []FileStat) void {
             if (!std.mem.eql(u8, subject_stem, stem)) continue;
             subject.attributed_lines += f.code_lines;
             f.attributed_lines = 0;
+            if (subject.exempt) |reason| f.exempt = reason;
             break;
         }
     }
@@ -719,9 +733,13 @@ test "a _test.zig sibling counts toward its subject's file size" {
         .{ .path = "src/a.zig", .code_lines = 100, .attributed_lines = 100 },
         .{ .path = "src/a_test.zig", .code_lines = 40, .attributed_lines = 40 },
         .{ .path = "src/orphan_test.zig", .code_lines = 7, .attributed_lines = 7 },
+        .{ .path = "src/m.zig", .code_lines = 9, .attributed_lines = 9, .exempt = "one-off" },
+        .{ .path = "src/m_test.zig", .code_lines = 3, .attributed_lines = 3 },
     };
     attributeTests(&files);
     try testing.expectEqual(@as(u32, 140), files[0].attributed_lines);
     try testing.expectEqual(@as(u32, 0), files[1].attributed_lines);
     try testing.expectEqual(@as(u32, 7), files[2].attributed_lines);
+    try testing.expectEqualStrings("one-off", files[4].exempt.?);
+    try testing.expect(files[2].exempt == null);
 }
