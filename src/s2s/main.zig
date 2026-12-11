@@ -1442,6 +1442,13 @@ fn resolveHandshakeThreads(v: *const schema.Sections) usize {
     }
 }
 
+/// Poll timeout for one loop pass. While a write-arm retry is owed the loop
+/// must come back immediately: the re-arm runs after `batch.reset()` and a
+/// blocking wait would park it until an unrelated event arrives.
+fn pollTimeoutMs(retry_owed: bool) ?u32 {
+    return if (retry_owed) 0 else null;
+}
+
 pub fn main() !void {
     var root = root_allocator.Root.init();
     defer root.deinit();
@@ -1649,9 +1656,11 @@ pub fn main() !void {
     // While a write-arm retry is owed, the next poll must not block: the
     // retry needs the loop to come back with the fresh changelist, and a
     // blocking wait would park it until an unrelated event arrives.
-    var retry_poll = false;
     while (daemon.running) {
-        const events = loop.submitAndPoll(batch.slice(), if (retry_poll) @as(?u32, 0) else null) catch |err| {
+        // The flag is set during event processing, so the timeout is derived
+        // from it at submit time: a blocking wait here would park the re-arm
+        // until an unrelated event arrives.
+        const events = loop.submitAndPoll(batch.slice(), pollTimeoutMs(daemon.ipc_write_arm_retry)) catch |err| {
             log.err("event loop poll failed: {}", .{err});
             break;
         };
@@ -1660,9 +1669,6 @@ pub fn main() !void {
         if (daemon.ipc_write_arm_retry) {
             daemon.ipc_write_arm_retry = false;
             daemon.rearmIpcWrites(&batch);
-            retry_poll = daemon.ipc_write_arm_retry;
-        } else {
-            retry_poll = false;
         }
 
         for (events) |ev| {
@@ -11897,6 +11903,11 @@ test "S2sDaemon: a stream error ends the stream (RFC 6120 4.9.1)" {
     const resp = rbuf[0..(posix.read(peer_fd, &rbuf) catch 0)];
     try std.testing.expect(std.mem.indexOf(u8, resp, "not-well-formed") != null);
     try std.testing.expect(std.mem.indexOf(u8, resp, "</stream:stream>") != null);
+}
+
+test "S2sDaemon: a pending write-arm retry makes the next poll non-blocking" {
+    try std.testing.expectEqual(@as(?u32, 0), pollTimeoutMs(true));
+    try std.testing.expectEqual(@as(?u32, null), pollTimeoutMs(false));
 }
 
 test "S2sDaemon: a paused listener resumes from its deadline" {
