@@ -426,10 +426,10 @@ pub const IpcServer = struct {
 // ============================================================================
 
 test "IpcServer: listen, accept, send/receive" {
-    const path = "/tmp/xmppd-test-ipc.sock";
-
-    // Clean up in case of previous test failure
-    std.fs.cwd().deleteFile(path) catch {};
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    var path_buf: [160]u8 = undefined;
+    const path = try testSocketPath(&tmp, &path_buf, "ipc.sock");
 
     var server = IpcServer.init(std.testing.allocator);
     defer server.deinit();
@@ -601,9 +601,10 @@ test "IpcConn: frames larger than the old 4 KiB encode buffer are deliverable (T
 }
 
 test "IpcServer: socket file lands with mode 0660 (T258)" {
-    const path = "/tmp/xmppd-test-ipc-mode.sock";
-    std.fs.cwd().deleteFile(path) catch {};
-    defer std.fs.cwd().deleteFile(path) catch {};
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    var path_buf: [160]u8 = undefined;
+    const path = try testSocketPath(&tmp, &path_buf, "mode.sock");
 
     var server = IpcServer.init(std.testing.allocator);
     try server.listen(path);
@@ -654,8 +655,10 @@ test "IpcServer: peer gate reads cr_groups, not just the effective gid (T258)" {
 }
 
 test "IpcServer: deinit cleans up socket file" {
-    const path = "/tmp/xmppd-test-ipc-cleanup.sock";
-    std.fs.cwd().deleteFile(path) catch {};
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    var path_buf: [160]u8 = undefined;
+    const path = try testSocketPath(&tmp, &path_buf, "cleanup.sock");
 
     var server = IpcServer.init(std.testing.allocator);
     try server.listen(path);
