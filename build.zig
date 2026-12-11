@@ -1625,10 +1625,11 @@ pub fn build(b: *std.Build) void {
     const docs_config_check_step = b.step("docs-config-check", "Fail when doc/CONFIGURATION.md is stale vs src/config/schema.zig");
     docs_config_check_step.dependOn(&run_docs_config_check.step);
 
-    // quality-report: advisory readability report against doc/CODING_STYLE.md
-    // (function length, nesting, locals, line width, file volume, the
-    // lib/xmppc file gate). It never fails on a finding. Extra arguments go
-    // to the tool: `zig build quality-report -- --all`.
+    // quality-report: readability report and gate against doc/CODING_STYLE.md
+    // (function length, nesting, locals, line width, file size, the lib/xmppc
+    // file gate). Alone it only reports; test/quality/readability.sh adds
+    // `--base` and `--fail-on` for CI. Extra arguments go to the tool:
+    // `zig build quality-report -- --all`.
     const quality_report_mod = b.createModule(.{
         .root_source_file = b.path("tools/quality_report.zig"),
         .target = b.graph.host,
@@ -1641,10 +1642,15 @@ pub fn build(b: *std.Build) void {
     const run_quality_report = b.addRunArtifact(quality_report);
     run_quality_report.setCwd(b.path("."));
     run_quality_report.has_side_effects = true;
-    run_quality_report.addArgs(&.{ "--file-gate", "lib/xmppc/=600", "src", "lib" });
+    run_quality_report.addArgs(&.{ "src", "lib" });
     if (b.args) |args| run_quality_report.addArgs(args);
-    const quality_report_step = b.step("quality-report", "Advisory readability report (doc/CODING_STYLE.md)");
+    const quality_report_step = b.step("quality-report", "Readability report and gate (doc/CODING_STYLE.md)");
     quality_report_step.dependOn(&run_quality_report.step);
+    // CI runs the installed binary directly so its report is not interleaved
+    // with zig build's own failure output (test/quality/readability.sh).
+    const install_quality_report = b.addInstallArtifact(quality_report, .{});
+    const quality_report_install_step = b.step("quality-report-install", "Install zig-out/bin/quality-report");
+    quality_report_install_step.dependOn(&install_quality_report.step);
 
     const quality_report_tests = b.addTest(.{
         .name = "quality-report-tests",
@@ -1655,6 +1661,8 @@ pub fn build(b: *std.Build) void {
         }),
     });
     const run_quality_report_tests = b.addRunArtifact(quality_report_tests);
+    const test_quality_report_step = b.step("test-quality-report", "Run only the quality report tests");
+    test_quality_report_step.dependOn(&run_quality_report_tests.step);
 
     // --- HTTP client module (for OIDC backend) ---
 

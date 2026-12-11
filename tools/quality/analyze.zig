@@ -1,0 +1,669 @@
+//! Measurement half of the readability report: parses Zig sources with
+//! std.zig.Ast and records per-function and per-file facts.
+//!
+//! Lengths count lines that hold code: comments, doc comments, blank lines
+//! and test blocks do not count. A function that returns `type` is a type
+//! constructor, so its methods are measured instead. Files whose header says
+//! "do not edit" are generated and skipped. Nesting counts block braces only;
+//! struct, array and container literals are not blocks. Code in `foo_test.zig`
+//! counts toward the file size of `foo.zig` when that file exists, so moving
+//! tests and their helpers out of a file does not shrink it.
+
+const std = @import("std");
+const Ast = std.zig.Ast;
+const Allocator = std.mem.Allocator;
+
+/// A soft limit (loud, not blocking) and a hard limit (blocking).
+pub const Pair = struct {
+    soft: u32,
+    hard: u32,
+};
+
+pub const Limits = struct {
+    fn_lines: Pair = .{ .soft = 70, .hard = 100 },
+    depth: Pair = .{ .soft = 4, .hard = 6 },
+    locals: Pair = .{ .soft = 10, .hard = 20 },
+    columns: Pair = .{ .soft = 100, .hard = 120 },
+    file_lines: Pair = .{ .soft = 2000, .hard = 3000 },
+};
+
+/// File-size limits for every file under `prefix`, replacing `file_lines`.
+pub const FileGate = struct {
+    prefix: []const u8,
+    limit: Pair,
+};
+
+/// Reasons from `// quality: allow <metric> <reason>` comments above a
+/// function. A waiver only accepts a soft breach.
+pub const Waivers = struct {
+    fn_lines: ?[]const u8 = null,
+    depth: ?[]const u8 = null,
+    locals: ?[]const u8 = null,
+};
+
+pub const FnStat = struct {
+    path: []const u8,
+    name: []const u8,
+    line: u32,
+    lines: u32,
+    depth: u32,
+    locals: u32,
+    waivers: Waivers = .{},
+};
+
+pub const FileStat = struct {
+    path: []const u8,
+    total_lines: u32 = 0,
+    code_lines: u32 = 0,
+    test_lines: u32 = 0,
+    /// Code lines plus those of a `_test.zig` sibling attributed to it.
+    attributed_lines: u32 = 0,
+    /// Lines with no string literal that exceed the soft or hard width.
+    over_soft_width: []const u32 = &.{},
+    over_hard_width: []const u32 = &.{},
+    /// Long lines that hold a string literal: log and error text is never
+    /// split, so these are reported apart and never trigger.
+    long_string_lines: u32 = 0,
+    generated: bool = false,
+    parse_errors: u32 = 0,
+    /// `//! quality: allow file-lines <reason>` in the module header.
+    file_waiver: ?[]const u8 = null,
+};
+
+pub const Tree = struct {
+    files: []FileStat,
+    fns: []FnStat,
+};
+
+const TokenRange = struct {
+    first: Ast.TokenIndex,
+    last: Ast.TokenIndex,
+};
+
+/// Per-line facts for one source file, indexed by zero-based line number.
+const LineMap = struct {
+    starts: []const u32,
+    code: []bool,
+    in_test: []bool,
+    string: []bool,
+
+    fn init(arena: Allocator, source: []const u8) !LineMap {
+        var starts: std.ArrayList(u32) = .empty;
+        try starts.append(arena, 0);
+        for (source, 0..) |c, i| {
+            if (c == '\n' and i + 1 < source.len) try starts.append(arena, @intCast(i + 1));
+        }
+        const n = starts.items.len;
+        const map: LineMap = .{
+            .starts = starts.items,
+            .code = try arena.alloc(bool, n),
+            .in_test = try arena.alloc(bool, n),
+            .string = try arena.alloc(bool, n),
+        };
+        @memset(map.code, false);
+        @memset(map.in_test, false);
+        @memset(map.string, false);
+        return map;
+    }
+
+    /// Zero-based line holding byte `offset`.
+    fn lineOf(self: LineMap, offset: u32) u32 {
+        var lo: usize = 0;
+        var hi: usize = self.starts.len;
+        while (hi - lo > 1) {
+            const mid = lo + (hi - lo) / 2;
+            if (self.starts[mid] <= offset) lo = mid else hi = mid;
+        }
+        return @intCast(lo);
+    }
+
+    /// Text of line `i` without its newline.
+    fn text(self: LineMap, source: []const u8, i: usize) []const u8 {
+        const start = self.starts[i];
+        var end: usize = if (i + 1 < self.starts.len) self.starts[i + 1] - 1 else source.len;
+        if (end > start and source[end - 1] == '\n') end -= 1;
+        return source[start..end];
+    }
+};
+
+/// Everything the per-function measurement needs about one parsed file.
+const FileCtx = struct {
+    tree: *const Ast,
+    map: LineMap,
+    source: []const u8,
+    path: []const u8,
+    tests: []const TokenRange,
+    /// Main tokens of every local or nested var/const declaration, sorted.
+    locals: []const Ast.TokenIndex,
+};
+
+/// Measure every .zig file under `roots`. Paths are read below `prefix`
+/// ("" for the current directory) and recorded relative to it, so a base
+/// checkout and the head checkout produce comparable paths.
+pub fn analyzeTree(
+    arena: Allocator,
+    prefix: []const u8,
+    roots: []const []const u8,
+    limits: Limits,
+) !Tree {
+    var files: std.ArrayList(FileStat) = .empty;
+    var fns: std.ArrayList(FnStat) = .empty;
+    for (try collectPaths(arena, prefix, roots)) |path| {
+        const full = if (prefix.len == 0) path else try std.fs.path.join(arena, &.{ prefix, path });
+        const stat = analyzeFile(arena, full, path, &fns, limits) catch |err| {
+            std.debug.print("quality-report: cannot read {s}: {s}\n", .{ full, @errorName(err) });
+            continue;
+        };
+        try files.append(arena, stat);
+    }
+    attributeTests(files.items);
+    return .{ .files = files.items, .fns = fns.items };
+}
+
+/// Every .zig file under the roots, sorted, skipping build output.
+fn collectPaths(
+    arena: Allocator,
+    prefix: []const u8,
+    roots: []const []const u8,
+) ![]const []const u8 {
+    var base_dir = if (prefix.len == 0) std.fs.cwd() else try std.fs.cwd().openDir(prefix, .{});
+    defer if (prefix.len != 0) base_dir.close();
+    var paths: std.ArrayList([]const u8) = .empty;
+    for (roots) |root| {
+        const stat = try base_dir.statFile(root);
+        if (stat.kind != .directory) {
+            try paths.append(arena, root);
+            continue;
+        }
+        var dir = try base_dir.openDir(root, .{ .iterate = true });
+        defer dir.close();
+        var walker = try dir.walk(arena);
+        defer walker.deinit();
+        while (try walker.next()) |entry| {
+            if (entry.kind != .file or !std.mem.endsWith(u8, entry.path, ".zig")) continue;
+            if (isBuildOutput(entry.path)) continue;
+            try paths.append(arena, try std.fs.path.join(arena, &.{ root, entry.path }));
+        }
+    }
+    std.mem.sort([]const u8, paths.items, {}, lessPath);
+    return paths.items;
+}
+
+fn isBuildOutput(path: []const u8) bool {
+    var it = std.mem.splitScalar(u8, path, std.fs.path.sep);
+    while (it.next()) |part| {
+        if (std.mem.eql(u8, part, ".zig-cache") or std.mem.eql(u8, part, "zig-out")) return true;
+    }
+    return false;
+}
+
+fn lessPath(_: void, a: []const u8, b: []const u8) bool {
+    return std.mem.lessThan(u8, a, b);
+}
+
+fn analyzeFile(
+    arena: Allocator,
+    full_path: []const u8,
+    path: []const u8,
+    fns: *std.ArrayList(FnStat),
+    limits: Limits,
+) !FileStat {
+    const max_bytes = 64 * 1024 * 1024;
+    const source = try std.fs.cwd().readFileAllocOptions(
+        arena,
+        full_path,
+        max_bytes,
+        null,
+        std.mem.Alignment.of(u8),
+        0,
+    );
+    return analyzeSource(arena, path, source, fns, limits);
+}
+
+/// Measure one file: appends its functions to `fns`, returns the file totals.
+pub fn analyzeSource(
+    arena: Allocator,
+    path: []const u8,
+    source: [:0]const u8,
+    fns: *std.ArrayList(FnStat),
+    limits: Limits,
+) !FileStat {
+    var stat: FileStat = .{ .path = path };
+    if (isGenerated(source)) {
+        stat.generated = true;
+        return stat;
+    }
+    const tree = try Ast.parse(arena, source, .zig);
+    stat.parse_errors = @intCast(tree.errors.len);
+    if (stat.parse_errors > 0) return stat;
+
+    const map = try LineMap.init(arena, source);
+    markTokens(&tree, map);
+    const ctx: FileCtx = .{
+        .tree = &tree,
+        .map = map,
+        .source = source,
+        .path = path,
+        .tests = try collectTests(arena, &tree, map),
+        .locals = try collectLocals(arena, &tree),
+    };
+    try collectFns(arena, &ctx, fns);
+    try countLines(arena, &stat, map, source, limits.columns);
+    stat.attributed_lines = stat.code_lines;
+    stat.file_waiver = fileWaiver(source);
+    return stat;
+}
+
+/// A generated file says so in its header ("do not edit").
+fn isGenerated(source: []const u8) bool {
+    const head = source[0..@min(source.len, 600)];
+    return std.ascii.indexOfIgnoreCase(head, "do not edit") != null;
+}
+
+fn markTokens(tree: *const Ast, map: LineMap) void {
+    const tags = tree.tokens.items(.tag);
+    const starts = tree.tokens.items(.start);
+    for (tags, starts) |tag, start| {
+        switch (tag) {
+            .doc_comment, .container_doc_comment, .eof => continue,
+            else => {},
+        }
+        const line = map.lineOf(start);
+        map.code[line] = true;
+        switch (tag) {
+            .string_literal, .multiline_string_literal_line => map.string[line] = true,
+            else => {},
+        }
+    }
+}
+
+fn collectTests(arena: Allocator, tree: *const Ast, map: LineMap) ![]const TokenRange {
+    var ranges: std.ArrayList(TokenRange) = .empty;
+    for (0..tree.nodes.len) |i| {
+        const node: Ast.Node.Index = @enumFromInt(i);
+        if (tree.nodeTag(node) != .test_decl) continue;
+        const range: TokenRange = .{ .first = tree.firstToken(node), .last = tree.lastToken(node) };
+        try ranges.append(arena, range);
+        const first_line = map.lineOf(tree.tokenStart(range.first));
+        const last_line = map.lineOf(tree.tokenStart(range.last));
+        @memset(map.in_test[first_line .. last_line + 1], true);
+    }
+    return ranges.items;
+}
+
+fn collectLocals(arena: Allocator, tree: *const Ast) ![]const Ast.TokenIndex {
+    var tokens: std.ArrayList(Ast.TokenIndex) = .empty;
+    for (0..tree.nodes.len) |i| {
+        const node: Ast.Node.Index = @enumFromInt(i);
+        switch (tree.nodeTag(node)) {
+            .local_var_decl, .simple_var_decl, .aligned_var_decl => {
+                try tokens.append(arena, tree.nodeMainToken(node));
+            },
+            else => {},
+        }
+    }
+    std.mem.sort(Ast.TokenIndex, tokens.items, {}, std.sort.asc(Ast.TokenIndex));
+    return tokens.items;
+}
+
+fn collectFns(arena: Allocator, ctx: *const FileCtx, fns: *std.ArrayList(FnStat)) !void {
+    for (0..ctx.tree.nodes.len) |i| {
+        const node: Ast.Node.Index = @enumFromInt(i);
+        if (ctx.tree.nodeTag(node) != .fn_decl) continue;
+        if (measureFn(ctx, node)) |stat| try fns.append(arena, stat);
+    }
+}
+
+fn measureFn(ctx: *const FileCtx, node: Ast.Node.Index) ?FnStat {
+    const tree = ctx.tree;
+    var buf: [1]Ast.Node.Index = undefined;
+    const proto = tree.fullFnProto(&buf, node) orelse return null;
+    if (returnsType(tree, proto)) return null;
+    const first = tree.firstToken(node);
+    if (inRanges(ctx.tests, first)) return null;
+
+    const body = tree.nodeData(node).node_and_node[1];
+    const body_first = tree.firstToken(body);
+    const last = tree.lastToken(node);
+    const first_line = ctx.map.lineOf(tree.tokenStart(first));
+    const last_line = ctx.map.lineOf(tree.tokenStart(last));
+    return .{
+        .path = ctx.path,
+        .name = if (proto.name_token) |t| tree.tokenSlice(t) else "(anonymous)",
+        .line = first_line + 1,
+        .lines = countTrue(ctx.map.code[first_line .. last_line + 1]),
+        .depth = blockDepth(tree, body_first, last),
+        .locals = countBetween(ctx.locals, body_first, last),
+        .waivers = fnWaivers(ctx.map, ctx.source, first_line),
+    };
+}
+
+fn returnsType(tree: *const Ast, proto: Ast.full.FnProto) bool {
+    const ret = proto.ast.return_type.unwrap() orelse return false;
+    if (tree.nodeTag(ret) != .identifier) return false;
+    return std.mem.eql(u8, tree.tokenSlice(tree.nodeMainToken(ret)), "type");
+}
+
+fn inRanges(ranges: []const TokenRange, token: Ast.TokenIndex) bool {
+    for (ranges) |r| {
+        if (token >= r.first and token <= r.last) return true;
+    }
+    return false;
+}
+
+fn countTrue(flags: []const bool) u32 {
+    var n: u32 = 0;
+    for (flags) |f| n += @intFromBool(f);
+    return n;
+}
+
+/// Sorted `tokens` that lie in [first, last].
+fn countBetween(tokens: []const Ast.TokenIndex, first: Ast.TokenIndex, last: Ast.TokenIndex) u32 {
+    return @intCast(firstAtLeast(tokens, last + 1) - firstAtLeast(tokens, first));
+}
+
+fn firstAtLeast(tokens: []const Ast.TokenIndex, value: Ast.TokenIndex) usize {
+    var lo: usize = 0;
+    var hi: usize = tokens.len;
+    while (lo < hi) {
+        const mid = lo + (hi - lo) / 2;
+        if (tokens[mid] < value) lo = mid + 1 else hi = mid;
+    }
+    return lo;
+}
+
+/// Deepest block nesting inside a function body; the body itself is level 0.
+/// A brace after `.`, a name, `]` or a container keyword opens a literal or
+/// a type, not a block, so it does not add a level.
+fn blockDepth(tree: *const Ast, body_first: Ast.TokenIndex, last: Ast.TokenIndex) u32 {
+    const max_tracked = 128;
+    var is_block: [max_tracked]bool = undefined;
+    var open: u32 = 0;
+    var depth: u32 = 0;
+    var max: u32 = 0;
+    var tok = body_first + 1;
+    while (tok < last) : (tok += 1) {
+        switch (tree.tokenTag(tok)) {
+            .l_brace => {
+                const block = opensBlock(tree.tokenTag(tok - 1));
+                if (open < max_tracked) is_block[open] = block;
+                open += 1;
+                if (block) {
+                    depth += 1;
+                    max = @max(max, depth);
+                }
+            },
+            .r_brace => {
+                if (open == 0) continue;
+                open -= 1;
+                if (open < max_tracked and is_block[open]) depth -|= 1;
+            },
+            else => {},
+        }
+    }
+    return max;
+}
+
+fn opensBlock(prev: std.zig.Token.Tag) bool {
+    return switch (prev) {
+        .period,
+        .identifier,
+        .r_bracket,
+        .keyword_struct,
+        .keyword_union,
+        .keyword_enum,
+        .keyword_opaque,
+        .keyword_error,
+        => false,
+        else => true,
+    };
+}
+
+const waiver_marker = "quality: allow ";
+
+/// Waivers in the comment lines directly above a function (a blank line or
+/// code ends the search). A waiver without a reason is ignored.
+fn fnWaivers(map: LineMap, source: []const u8, fn_line: u32) Waivers {
+    var waivers: Waivers = .{};
+    var i = fn_line;
+    while (i > 0) {
+        i -= 1;
+        const line = std.mem.trim(u8, map.text(source, i), " \t");
+        if (!std.mem.startsWith(u8, line, "//")) break;
+        const at = std.mem.indexOf(u8, line, waiver_marker) orelse continue;
+        const rest = line[at + waiver_marker.len ..];
+        const space = std.mem.indexOfScalar(u8, rest, ' ') orelse continue;
+        const reason = std.mem.trim(u8, rest[space + 1 ..], " \t");
+        if (reason.len == 0) continue;
+        const metric = rest[0..space];
+        if (std.mem.eql(u8, metric, "fn-lines")) waivers.fn_lines = reason;
+        if (std.mem.eql(u8, metric, "depth")) waivers.depth = reason;
+        if (std.mem.eql(u8, metric, "locals")) waivers.locals = reason;
+    }
+    return waivers;
+}
+
+/// `//! quality: allow file-lines <reason>` among the leading header lines.
+fn fileWaiver(source: []const u8) ?[]const u8 {
+    var it = std.mem.splitScalar(u8, source, '\n');
+    while (it.next()) |raw| {
+        const line = std.mem.trim(u8, raw, " \t\r");
+        if (!std.mem.startsWith(u8, line, "//!")) return null;
+        const marker = waiver_marker ++ "file-lines ";
+        const at = std.mem.indexOf(u8, line, marker) orelse continue;
+        const reason = std.mem.trim(u8, line[at + marker.len ..], " \t");
+        if (reason.len > 0) return reason;
+    }
+    return null;
+}
+
+fn countLines(
+    arena: Allocator,
+    stat: *FileStat,
+    map: LineMap,
+    source: []const u8,
+    width: Pair,
+) !void {
+    var soft: std.ArrayList(u32) = .empty;
+    var hard: std.ArrayList(u32) = .empty;
+    stat.total_lines = @intCast(map.starts.len);
+    for (0..map.starts.len) |i| {
+        if (map.code[i]) {
+            if (map.in_test[i]) stat.test_lines += 1 else stat.code_lines += 1;
+        }
+        const line = map.text(source, i);
+        const columns = std.unicode.utf8CountCodepoints(line) catch line.len;
+        if (columns <= width.soft) continue;
+        if (map.string[i]) {
+            stat.long_string_lines += 1;
+            continue;
+        }
+        try soft.append(arena, @intCast(i + 1));
+        if (columns > width.hard) try hard.append(arena, @intCast(i + 1));
+    }
+    stat.over_soft_width = soft.items;
+    stat.over_hard_width = hard.items;
+}
+
+/// Add each `foo_test.zig` file's code lines to `foo.zig` in the same
+/// directory, when that file was measured.
+fn attributeTests(files: []FileStat) void {
+    for (files) |*f| {
+        const stem = withoutSuffix(f.path, "_test.zig") orelse continue;
+        for (files) |*subject| {
+            if (subject == f) continue;
+            const subject_stem = withoutSuffix(subject.path, ".zig") orelse continue;
+            if (!std.mem.eql(u8, subject_stem, stem)) continue;
+            subject.attributed_lines += f.code_lines;
+            f.attributed_lines = 0;
+            break;
+        }
+    }
+}
+
+fn withoutSuffix(path: []const u8, suffix: []const u8) ?[]const u8 {
+    if (!std.mem.endsWith(u8, path, suffix)) return null;
+    return path[0 .. path.len - suffix.len];
+}
+
+// ============================================================================
+// Tests
+// ============================================================================
+
+const testing = std.testing;
+
+fn analyzeForTest(arena: Allocator, source: [:0]const u8, fns: *std.ArrayList(FnStat)) !FileStat {
+    return analyzeSource(arena, "fixture.zig", source, fns, .{});
+}
+
+test "function length counts code lines only; tests and type constructors are skipped" {
+    var arena_state = std.heap.ArenaAllocator.init(testing.allocator);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+    const source =
+        \\const std = @import("std");
+        \\/// Doc comment, not counted.
+        \\pub fn add(a: u32, b: u32) u32 {
+        \\    // A comment, not counted.
+        \\
+        \\    const sum = a + b;
+        \\    return sum;
+        \\}
+        \\fn Box(comptime T: type) type {
+        \\    return struct {
+        \\        value: T,
+        \\        fn get(self: @This()) T {
+        \\            return self.value;
+        \\        }
+        \\    };
+        \\}
+        \\test "helpers inside tests are not measured" {
+        \\    const helper = struct {
+        \\        fn twice(x: u32) u32 {
+        \\            return x * 2;
+        \\        }
+        \\    };
+        \\    _ = helper.twice(1);
+        \\}
+        \\
+    ;
+    var fns: std.ArrayList(FnStat) = .empty;
+    const stat = try analyzeForTest(arena, source, &fns);
+
+    try testing.expectEqual(@as(usize, 2), fns.items.len);
+    const add = fns.items[0];
+    try testing.expectEqualStrings("add", add.name);
+    try testing.expectEqual(@as(u32, 3), add.line);
+    try testing.expectEqual(@as(u32, 4), add.lines);
+    try testing.expectEqual(@as(u32, 1), add.locals);
+    try testing.expectEqual(@as(u32, 0), add.depth);
+    const get = fns.items[1];
+    try testing.expectEqualStrings("get", get.name);
+    try testing.expectEqual(@as(u32, 3), get.lines);
+
+    try testing.expectEqual(@as(u32, 13), stat.code_lines);
+    try testing.expectEqual(@as(u32, 8), stat.test_lines);
+    try testing.expectEqual(@as(u32, 24), stat.total_lines);
+}
+
+test "block depth ignores struct and array literals" {
+    var arena_state = std.heap.ArenaAllocator.init(testing.allocator);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+    const source =
+        \\fn deep(x: u32) u32 {
+        \\    var p: Point = .{ .x = x };
+        \\    const table = [_]u8{ 1, 2 };
+        \\    if (x > 0) {
+        \\        if (x > 1) {
+        \\            if (x > 2) {
+        \\                p = Point{ .x = table[0] };
+        \\            }
+        \\        }
+        \\    }
+        \\    return p.x;
+        \\}
+        \\
+    ;
+    var fns: std.ArrayList(FnStat) = .empty;
+    _ = try analyzeForTest(arena, source, &fns);
+    try testing.expectEqual(@as(usize, 1), fns.items.len);
+    try testing.expectEqual(@as(u32, 3), fns.items[0].depth);
+    try testing.expectEqual(@as(u32, 2), fns.items[0].locals);
+    try testing.expectEqual(@as(u32, 12), fns.items[0].lines);
+}
+
+test "long lines: soft and hard width, string-literal lines apart" {
+    var arena_state = std.heap.ArenaAllocator.init(testing.allocator);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+    const source = "const a = " ++ ("x" ** 100) ++ ";\n" ++
+        "const b = " ++ ("y" ** 120) ++ ";\n" ++
+        "const c = \"" ++ ("z" ** 120) ++ "\";\n" ++
+        "const d = 1;\n";
+    var fns: std.ArrayList(FnStat) = .empty;
+    const stat = try analyzeForTest(arena, source, &fns);
+    try testing.expectEqualSlices(u32, &.{ 1, 2 }, stat.over_soft_width);
+    try testing.expectEqualSlices(u32, &.{2}, stat.over_hard_width);
+    try testing.expectEqual(@as(u32, 1), stat.long_string_lines);
+}
+
+test "a generated file is skipped" {
+    var arena_state = std.heap.ArenaAllocator.init(testing.allocator);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+    const source =
+        \\//! Lookup tables, GENERATED FILE - do not edit.
+        \\pub fn lookup(x: u32) u32 {
+        \\    return x;
+        \\}
+        \\
+    ;
+    var fns: std.ArrayList(FnStat) = .empty;
+    const stat = try analyzeForTest(arena, source, &fns);
+    try testing.expect(stat.generated);
+    try testing.expectEqual(@as(usize, 0), fns.items.len);
+}
+
+test "waivers: the comment block above a function, a reason required" {
+    var arena_state = std.heap.ArenaAllocator.init(testing.allocator);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+    const source =
+        \\//! Module header.
+        \\//! quality: allow file-lines one protocol state machine
+        \\
+        \\// quality: allow fn-lines flat dispatch over every IQ namespace
+        \\/// Dispatch one IQ.
+        \\fn dispatch() void {}
+        \\
+        \\// quality: allow depth
+        \\// quality: allow locals
+        \\fn noReason() void {}
+        \\
+        \\// quality: allow fn-lines too far above: a blank line ends the block
+        \\
+        \\fn detached() void {}
+        \\
+    ;
+    var fns: std.ArrayList(FnStat) = .empty;
+    const stat = try analyzeForTest(arena, source, &fns);
+    try testing.expectEqualStrings("one protocol state machine", stat.file_waiver.?);
+    try testing.expectEqual(@as(usize, 3), fns.items.len);
+    try testing.expectEqualStrings("flat dispatch over every IQ namespace", fns.items[0].waivers.fn_lines.?);
+    try testing.expect(fns.items[1].waivers.depth == null);
+    try testing.expect(fns.items[1].waivers.locals == null);
+    try testing.expect(fns.items[2].waivers.fn_lines == null);
+}
+
+test "a _test.zig sibling counts toward its subject's file size" {
+    var files = [_]FileStat{
+        .{ .path = "src/a.zig", .code_lines = 100, .attributed_lines = 100 },
+        .{ .path = "src/a_test.zig", .code_lines = 40, .attributed_lines = 40 },
+        .{ .path = "src/orphan_test.zig", .code_lines = 7, .attributed_lines = 7 },
+    };
+    attributeTests(&files);
+    try testing.expectEqual(@as(u32, 140), files[0].attributed_lines);
+    try testing.expectEqual(@as(u32, 0), files[1].attributed_lines);
+    try testing.expectEqual(@as(u32, 7), files[2].attributed_lines);
+}

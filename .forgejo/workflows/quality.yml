@@ -1,7 +1,7 @@
 # M4 quality lane (T-4D163119, plan rule 5/6 and section 8 rule 10).
 #
-# Three ratchets that may only move in the good direction, plus the advisory
-# readability report (doc/CODING_STYLE.md), which never fails on a finding:
+# Three ratchets that may only move in the good direction (the readability
+# gate is its own workflow, readability.yml):
 #   1. Stack frames: no NEW src/core function with a frame over 16 KiB
 #      (objdump report against the allow-list).
 #   2. Counting allocator: the established 1:1 stanza path must not add
@@ -39,5 +39,3 @@ jobs:
         run: sh test/quality/catch_ratchet.sh
       - name: Counting-allocator 1:1 path check
         run: zig build alloc-test -Darchive-storage=lmdb
-      - name: Readability report (advisory, doc/CODING_STYLE.md)
-        run: zig build quality-report
