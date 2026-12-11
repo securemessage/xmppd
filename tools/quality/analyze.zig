@@ -3,12 +3,16 @@
 //!
 //! Lengths count lines that hold code: comments, doc comments, blank lines
 //! and test blocks do not count. A function that returns `type` is a type
-//! constructor, so its methods are measured instead. Files whose header says
-//! "do not edit" are generated and skipped. Nesting counts block braces only;
-//! struct, array and container literals are not blocks. Code in `foo_test.zig`
-//! counts toward the file size of `foo.zig` when that file exists, so moving
-//! tests and their helpers out of a file does not shrink it. A file whose
-//! header says `//! quality: exempt <reason>` is listed but not measured.
+//! constructor, so its methods are measured instead. A method's name is
+//! qualified by its container chain (`A.step`, `Outer.Inner.m`), so
+//! same-named methods in different containers never share an identity.
+//! Generated files are skipped by explicit path (`generated_paths`); no
+//! header text turns measurement off, so a skip is always a reviewable edit
+//! to the list. Nesting counts block braces only; struct, array and
+//! container literals are not blocks. Code in `foo_test.zig` counts toward
+//! the file size of `foo.zig` when that file exists, so moving tests and
+//! their helpers out of a file does not shrink it. A file whose header says
+//! `//! quality: exempt <reason>` is listed but not measured.
 //!
 //! A root or file that cannot be read is an error, never a silent gap: a
 //! comparison against a partly read base would report false findings.
@@ -45,8 +49,19 @@ pub const Waivers = struct {
     locals: ?[]const u8 = null,
 };
 
+/// Files built by a repository tool (`tools/gen_precis_tables.py`,
+/// `tools/gen_nfc_tables.py`). They are skipped by path alone: the list is
+/// the only thing that turns measurement off, so every skip is a reviewable
+/// edit here. No header text skips a file.
+pub const generated_paths = [_][]const u8{
+    "lib/precis/precis_tables.zig",
+    "lib/unicode/nfc_tables.zig",
+};
+
 pub const FnStat = struct {
     path: []const u8,
+    /// Container-qualified where the function sits in one (`A.step`,
+    /// `Outer.Inner.m`); a file-root function keeps its bare name.
     name: []const u8,
     line: u32,
     lines: u32,
@@ -136,6 +151,15 @@ const LineMap = struct {
     }
 };
 
+/// A named scope that can hold functions: a container assigned to a
+/// declaration (`const A = struct { ... }`), or a function whose body holds
+/// local types (a type constructor). Spans are token ranges.
+const Scope = struct {
+    name: []const u8,
+    first: Ast.TokenIndex,
+    last: Ast.TokenIndex,
+};
+
 /// Everything the per-function measurement needs about one parsed file.
 const FileCtx = struct {
     tree: *const Ast,
@@ -145,6 +169,8 @@ const FileCtx = struct {
     tests: []const TokenRange,
     /// Main tokens of every local or nested var/const declaration, sorted.
     locals: []const Ast.TokenIndex,
+    /// Named scopes anywhere in the file, for method qualification.
+    scopes: []const Scope,
 };
 
 /// Measure every .zig file under `roots`. Paths are read below `prefix`
@@ -261,7 +287,7 @@ pub fn analyzeSource(
     limits: Limits,
 ) !FileStat {
     var stat: FileStat = .{ .path = path };
-    if (isGenerated(source)) {
+    if (isGenerated(path)) {
         stat.generated = true;
         return stat;
     }
@@ -278,6 +304,7 @@ pub fn analyzeSource(
         .path = path,
         .tests = try collectTests(arena, &tree, map),
         .locals = try collectLocals(arena, &tree),
+        .scopes = try collectScopes(arena, &tree),
     };
     try collectFns(arena, &ctx, fns);
     try countLines(arena, &stat, map, source, limits.columns);
@@ -287,10 +314,96 @@ pub fn analyzeSource(
     return stat;
 }
 
-/// A generated file says so in its header ("do not edit").
-fn isGenerated(source: []const u8) bool {
-    const head = source[0..@min(source.len, 600)];
-    return std.ascii.indexOfIgnoreCase(head, "do not edit") != null;
+/// A generated file is one of the explicit `generated_paths`; nothing in
+/// the file's text can make it generated.
+fn isGenerated(path: []const u8) bool {
+    for (generated_paths) |known| {
+        if (std.mem.eql(u8, path, known)) return true;
+    }
+    return false;
+}
+
+/// Every named scope in the file: containers assigned to a declaration, and
+/// functions (a type constructor's methods qualify through it). Containment
+/// is decided by token spans, so nesting depth does not matter.
+fn collectScopes(arena: Allocator, tree: *const Ast) ![]const Scope {
+    var scopes: std.ArrayList(Scope) = .empty;
+    for (0..tree.nodes.len) |i| {
+        const node: Ast.Node.Index = @enumFromInt(i);
+        switch (tree.nodeTag(node)) {
+            .fn_decl => {
+                var buf: [1]Ast.Node.Index = undefined;
+                const proto = tree.fullFnProto(&buf, node) orelse continue;
+                const name_token = proto.name_token orelse continue;
+                try scopes.append(arena, .{
+                    .name = tree.tokenSlice(name_token),
+                    .first = tree.firstToken(node),
+                    .last = tree.lastToken(node),
+                });
+            },
+            .global_var_decl, .local_var_decl, .simple_var_decl, .aligned_var_decl => {
+                const decl = tree.fullVarDecl(node) orelse continue;
+                const init = decl.ast.init_node.unwrap() orelse continue;
+                if (!isContainerTag(tree.nodeTag(init))) continue;
+                const name_token = decl.ast.mut_token + 1;
+                if (tree.tokenTag(name_token) != .identifier) continue;
+                try scopes.append(arena, .{
+                    .name = tree.tokenSlice(name_token),
+                    .first = tree.firstToken(init),
+                    .last = tree.lastToken(init),
+                });
+            },
+            else => {},
+        }
+    }
+    return scopes.items;
+}
+
+fn isContainerTag(tag: Ast.Node.Tag) bool {
+    return switch (tag) {
+        .container_decl,
+        .container_decl_trailing,
+        .container_decl_two,
+        .container_decl_two_trailing,
+        .container_decl_arg,
+        .container_decl_arg_trailing,
+        => true,
+        else => false,
+    };
+}
+
+/// The declaration identity of the fn at `node`: the enclosing scope chain
+/// outermost first, then the function name (`Outer.Inner.m`). A file-root
+/// function keeps its bare name. Anonymous inline containers cannot qualify;
+/// they are rare enough that the bare name is accepted there.
+fn qualifiedName(
+    arena: Allocator,
+    ctx: *const FileCtx,
+    node: Ast.Node.Index,
+    proto: Ast.full.FnProto,
+) ![]const u8 {
+    const tree = ctx.tree;
+    const bare = if (proto.name_token) |t| tree.tokenSlice(t) else "(anonymous)";
+    const first = tree.firstToken(node);
+    const last = tree.lastToken(node);
+    var chain: std.ArrayList(Scope) = .empty;
+    for (ctx.scopes) |scope| {
+        if (scope.first < first and scope.last > last) try chain.append(arena, scope);
+    }
+    if (chain.items.len == 0) return bare;
+    std.mem.sort(Scope, chain.items, {}, widerFirst);
+    var name: std.ArrayList(u8) = .empty;
+    for (chain.items) |scope| {
+        try name.appendSlice(arena, scope.name);
+        try name.append(arena, '.');
+    }
+    try name.appendSlice(arena, bare);
+    return name.items;
+}
+
+/// Outermost scope first: a wider token span encloses a narrower one.
+fn widerFirst(_: void, a: Scope, b: Scope) bool {
+    return a.last - a.first > b.last - b.first;
 }
 
 fn markTokens(tree: *const Ast, map: LineMap) void {
@@ -343,11 +456,11 @@ fn collectFns(arena: Allocator, ctx: *const FileCtx, fns: *std.ArrayList(FnStat)
     for (0..ctx.tree.nodes.len) |i| {
         const node: Ast.Node.Index = @enumFromInt(i);
         if (ctx.tree.nodeTag(node) != .fn_decl) continue;
-        if (measureFn(ctx, node)) |stat| try fns.append(arena, stat);
+        if (try measureFn(arena, ctx, node)) |stat| try fns.append(arena, stat);
     }
 }
 
-fn measureFn(ctx: *const FileCtx, node: Ast.Node.Index) ?FnStat {
+fn measureFn(arena: Allocator, ctx: *const FileCtx, node: Ast.Node.Index) !?FnStat {
     const tree = ctx.tree;
     var buf: [1]Ast.Node.Index = undefined;
     const proto = tree.fullFnProto(&buf, node) orelse return null;
@@ -362,7 +475,7 @@ fn measureFn(ctx: *const FileCtx, node: Ast.Node.Index) ?FnStat {
     const last_line = ctx.map.lineOf(tree.tokenStart(last));
     return .{
         .path = ctx.path,
-        .name = if (proto.name_token) |t| tree.tokenSlice(t) else "(anonymous)",
+        .name = try qualifiedName(arena, ctx, node, proto),
         .line = first_line + 1,
         .lines = countTrue(ctx.map.code[first_line .. last_line + 1]),
         .depth = blockDepth(tree, body_first, last),
@@ -467,7 +580,8 @@ const waiver_marker = "quality: allow ";
 const exempt_marker = "quality: exempt ";
 
 /// Waivers in the comment lines directly above a function (a blank line or
-/// code ends the search). A waiver without a reason is ignored.
+/// code ends the search). The marker must open the comment's text, so prose
+/// about the mechanism is not a waiver; a waiver without a reason is ignored.
 fn fnWaivers(map: LineMap, source: []const u8, fn_line: u32) Waivers {
     var waivers: Waivers = .{};
     var i = fn_line;
@@ -475,8 +589,10 @@ fn fnWaivers(map: LineMap, source: []const u8, fn_line: u32) Waivers {
         i -= 1;
         const line = std.mem.trim(u8, map.text(source, i), " \t");
         if (!std.mem.startsWith(u8, line, "//")) break;
-        const at = std.mem.indexOf(u8, line, waiver_marker) orelse continue;
-        const rest = line[at + waiver_marker.len ..];
+        const slashes: usize = if (std.mem.startsWith(u8, line, "//!")) 3 else 2;
+        const text = std.mem.trimLeft(u8, line[slashes..], " \t");
+        if (!std.mem.startsWith(u8, text, waiver_marker)) continue;
+        const rest = text[waiver_marker.len..];
         const space = std.mem.indexOfScalar(u8, rest, ' ') orelse continue;
         const reason = std.mem.trim(u8, rest[space + 1 ..], " \t");
         if (reason.len == 0) continue;
@@ -488,14 +604,17 @@ fn fnWaivers(map: LineMap, source: []const u8, fn_line: u32) Waivers {
     return waivers;
 }
 
-/// The reason after `marker` in a leading `//!` header line, or null.
+/// The reason after `marker` in a leading `//!` header line, or null. The
+/// marker must open the line's text: a header line that only mentions the
+/// marker in prose is documentation, not a directive.
 fn headerMarker(source: []const u8, comptime marker: []const u8) ?[]const u8 {
     var it = std.mem.splitScalar(u8, source, '\n');
     while (it.next()) |raw| {
         const line = std.mem.trim(u8, raw, " \t\r");
         if (!std.mem.startsWith(u8, line, "//!")) return null;
-        const at = std.mem.indexOf(u8, line, marker) orelse continue;
-        const reason = std.mem.trim(u8, line[at + marker.len ..], " \t");
+        const text = std.mem.trimLeft(u8, line[3..], " \t");
+        if (!std.mem.startsWith(u8, text, marker)) continue;
+        const reason = std.mem.trim(u8, text[marker.len..], " \t");
         if (reason.len > 0) return reason;
     }
     return null;
@@ -604,7 +723,7 @@ test "function length counts code lines only; tests and type constructors are sk
     try testing.expectEqual(@as(u32, 1), add.locals);
     try testing.expectEqual(@as(u32, 0), add.depth);
     const get = fns.items[1];
-    try testing.expectEqualStrings("get", get.name);
+    try testing.expectEqualStrings("Box.get", get.name);
     try testing.expectEqual(@as(u32, 3), get.lines);
 
     try testing.expectEqual(@as(u32, 13), stat.code_lines);
@@ -654,12 +773,32 @@ test "long lines: soft and hard width, string-literal lines apart" {
     try testing.expectEqual(@as(u32, 1), stat.long_string_lines);
 }
 
-test "a generated file is skipped" {
+test "generated files are skipped by explicit path only" {
     var arena_state = std.heap.ArenaAllocator.init(testing.allocator);
     defer arena_state.deinit();
     const arena = arena_state.allocator();
     const source =
-        \\//! Lookup tables, GENERATED FILE - do not edit.
+        \\pub fn lookup(x: u32) u32 {
+        \\    return x;
+        \\}
+        \\
+    ;
+    for (generated_paths) |path| {
+        var fns: std.ArrayList(FnStat) = .empty;
+        const stat = try analyzeSource(arena, path, source, &fns, .{});
+        try testing.expect(stat.generated);
+        try testing.expectEqual(@as(usize, 0), fns.items.len);
+    }
+}
+
+test "a hand-written do-not-edit comment does not skip the file" {
+    var arena_state = std.heap.ArenaAllocator.init(testing.allocator);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+    // The reviewer's probe: prose in a module header is not a generator
+    // marker, and the file is measured in full.
+    const source =
+        \\//! Do not edit these protocol constants by hand.
         \\pub fn lookup(x: u32) u32 {
         \\    return x;
         \\}
@@ -667,8 +806,83 @@ test "a generated file is skipped" {
     ;
     var fns: std.ArrayList(FnStat) = .empty;
     const stat = try analyzeForTest(arena, source, &fns);
-    try testing.expect(stat.generated);
-    try testing.expectEqual(@as(usize, 0), fns.items.len);
+    try testing.expect(!stat.generated);
+    try testing.expectEqual(@as(usize, 1), fns.items.len);
+}
+
+fn steppedContainerSource(arena: Allocator, order: enum { ab, ba }) ![:0]const u8 {
+    var out: std.Io.Writer.Allocating = .init(arena);
+    const a =
+        \\const A = struct {
+        \\    pub fn step() void {
+        \\        _ = @as(u32, 0);
+        \\    }
+        \\};
+        \\
+    ;
+    const b =
+        \\const B = struct {
+        \\    pub fn step() void {
+        \\        _ = @as(u32, 0);
+        \\    }
+        \\};
+        \\
+    ;
+    if (order == .ab) {
+        try out.writer.writeAll(a);
+        try out.writer.writeAll(b);
+    } else {
+        try out.writer.writeAll(b);
+        try out.writer.writeAll(a);
+    }
+    const bytes = try arena.allocSentinel(u8, out.written().len, 0);
+    @memcpy(bytes, out.written());
+    return bytes;
+}
+
+test "methods are qualified by their container, in both declaration orders" {
+    var arena_state = std.heap.ArenaAllocator.init(testing.allocator);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+    inline for (.{ .ab, .ba }) |order| {
+        const source = try steppedContainerSource(arena, order);
+        var fns: std.ArrayList(FnStat) = .empty;
+        _ = try analyzeForTest(arena, source, &fns);
+        try testing.expectEqual(@as(usize, 2), fns.items.len);
+        var names: [2][]const u8 = undefined;
+        for (fns.items, 0..) |f, i| names[i] = f.name;
+        std.mem.sort([]const u8, &names, {}, lessPath);
+        try testing.expectEqualStrings("A.step", names[0]);
+        try testing.expectEqualStrings("B.step", names[1]);
+    }
+}
+
+test "qualification chains nested containers and type constructors; root fns stay plain" {
+    var arena_state = std.heap.ArenaAllocator.init(testing.allocator);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+    const source =
+        \\const Outer = struct {
+        \\    const Inner = struct {
+        \\        fn m() void {}
+        \\    };
+        \\};
+        \\fn Ring(comptime T: type) type {
+        \\    return struct {
+        \\        fn push(x: T) void {
+        \\            _ = x;
+        \\        }
+        \\    };
+        \\}
+        \\fn plain() void {}
+        \\
+    ;
+    var fns: std.ArrayList(FnStat) = .empty;
+    _ = try analyzeForTest(arena, source, &fns);
+    var names: std.ArrayList([]const u8) = .empty;
+    for (fns.items) |f| try names.append(arena, f.name);
+    std.mem.sort([]const u8, names.items, {}, lessPath);
+    try testing.expectEqualDeep(&[_][]const u8{ "Outer.Inner.m", "Ring.push", "plain" }, names.items);
 }
 
 test "waivers: the comment block above a function, a reason required" {

@@ -29,6 +29,7 @@ pub fn text(w: *std.Io.Writer, arena: Allocator, ctx: Context) !void {
     try triggeredText(w, arena, ctx);
     try waiversText(w, ctx.findings);
     try exemptText(w, ctx.findings);
+    try generatedText(w, ctx.findings);
     try summaryText(w, arena, ctx);
     try debtText(w, arena, ctx);
 }
@@ -86,6 +87,17 @@ fn exemptText(w: *std.Io.Writer, findings: []const Finding) !void {
     }
 }
 
+fn generatedText(w: *std.Io.Writer, findings: []const Finding) !void {
+    var any = false;
+    for (findings) |f| {
+        if (f.metric != .generated) continue;
+        if (!any) try w.print("\nGenerated files (a repository tool's output, not measured):\n", .{});
+        any = true;
+        const note = if (f.status == .new) "  NEW" else "";
+        try w.print("  {s}{s}\n", .{ f.path, note });
+    }
+}
+
 fn triggeredText(w: *std.Io.Writer, arena: Allocator, ctx: Context) !void {
     var any = false;
     for (ctx.findings) |f| {
@@ -94,6 +106,10 @@ fn triggeredText(w: *std.Io.Writer, arena: Allocator, ctx: Context) !void {
         any = true;
         if (f.metric == .exempt) {
             try w.print("  [soft] new file exempted: {s}: {s}\n", .{ f.path, f.reason orelse "" });
+            continue;
+        }
+        if (f.metric == .generated) {
+            try w.print("  [soft] new generated file skipped: {s}\n", .{f.path});
             continue;
         }
         try w.print("  [{s}] {s} {s}: {s}", .{ @tagName(f.level), @tagName(f.status), f.metric.label(), f.path });
@@ -232,6 +248,10 @@ pub fn markdown(w: *std.Io.Writer, arena: Allocator, ctx: Context, run_url: []co
         if (!f.triggers()) continue;
         if (f.metric == .exempt) {
             try w.print("| soft | new | file exempted | `{s}` | {s} | | |\n", .{ f.path, f.reason orelse "" });
+            continue;
+        }
+        if (f.metric == .generated) {
+            try w.print("| soft | new | generated file skipped | `{s}` | | | |\n", .{f.path});
             continue;
         }
         try w.print("| {s} | {s} | {s} | `{s}", .{ @tagName(f.level), @tagName(f.status), f.metric.label(), f.path });

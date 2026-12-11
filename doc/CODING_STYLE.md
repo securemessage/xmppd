@@ -80,8 +80,11 @@ the xmppd specifics and the measurements.
 - Order within a file: the module's `//!` header, the main type or entry point
   first, then helpers. Within a struct: fields, then types, then methods.
 - One primary type per file. A file that holds a single type is named after it.
-- Generated files say "do not edit" in their header and are exempt
-  (`lib/precis/precis_tables.zig`, `lib/unicode/nfc_tables.zig`).
+- Generated files are skipped by explicit path in the report tool
+  (`lib/precis/precis_tables.zig`, `lib/unicode/nfc_tables.zig`). No header
+  text skips a file: adding a path to the tool's list is the only way, and a
+  file newly skipped is itself a soft finding, so a skip is a reviewed
+  decision.
 
 ## Tests
 
@@ -205,9 +208,10 @@ S:H`, `--depth`, `--locals`, `--columns`, `--file-lines`, `--file-gate P=S:H`).
 
 ## Baseline
 
-A snapshot of master `6e38b98`, measured by `zig build quality-report`. It
-records the starting point and is not updated after merges; run the report
-for current numbers.
+A snapshot of master `6e38b98`, measured by `zig build quality-report` with
+the roots `src lib` (the default now includes `tools`, which yields 3,444
+functions on the same base instead of 3,417). It records the starting point
+and is not updated after merges; run the report for current numbers.
 
 - 3,417 functions; length median 9, p90 36, p99 114 code lines. Over the soft
   and hard limits: length 90 and 45, nesting 53 and 4, locals 132 and 31.
