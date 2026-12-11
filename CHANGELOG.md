@@ -222,14 +222,17 @@
   routing; accepted clients are assigned round robin and each lane owns
   its clients, backpressure and flush coalescing. Account mutations run
   on the crypto pool and are refused when no pool is attached.
-- X1 federation data path (PRs #110, #112, #113, #114): outbound TLS
+- X1 federation data path (PRs #110, #112, #113, #114, #115): outbound TLS
   handshakes run on the handshake pool; every outbound delivery failure
   is reported once, to the core worker that originated the stanza;
   authenticated inbound stanzas are forwarded to the core from their
-  wire bytes with routing facts carried beside the XML; and outbound
-  writes go through the lib/net Outbox, which retires the 16 KiB
-  per-stanza outbound cap. See doc/X1-DELIVERY-FAILURE-PROVENANCE.md,
-  doc/X1-RAW-STANZA-FORWARDING.md and doc/X1-OUTBOUND-OUTBOX.md.
+  wire bytes with routing facts carried beside the XML; outbound writes
+  go through the lib/net Outbox, which retires the 16 KiB per-stanza
+  outbound cap; and inbound writes move onto the same Outbox, which
+  retires the inbound linear buffer whose front space was never reused
+  after a partial flush. See doc/X1-DELIVERY-FAILURE-PROVENANCE.md,
+  doc/X1-RAW-STANZA-FORWARDING.md, doc/X1-OUTBOUND-OUTBOX.md and
+  doc/X1-INBOUND-OUTBOX.md.
 - F6 local-domain ingress preparation (PR #46): stanza `to`/`from` and
   the payload JIDs that name the hosted domain are prepared at ingress on
   both c2s and s2s (iq_handler, muc_handler, presence, router, session).
@@ -320,6 +323,60 @@
   completions costs one wake instead of one per item.
 
 ### Fixed
+
+- Independent review, tests: the core worker and delivery tests bound their
+  unix sockets at the absolute path of the test tmp dir, so thirty tests
+  failed with `PathTooLong` in any checkout nested deeper than about sixty
+  characters. The paths are cwd-relative now and `zig build test` is green
+  there.
+- Independent review, core: an RSM `<max/>` in a MAM query is clamped to
+  500 results instead of materializing the account's whole archive on the
+  worker loop; a local SM resume carries `csi_active` and the outstanding
+  `<r/>`; the actor retry list keeps its tail when a non-head entry
+  exhausts, so a later push cannot orphan the survivors; the handoff store
+  no longer leaks a bundle key; presence fan-out, remote-domain PEP and
+  cross-worker consumer drops are counted and exported; and a MUC admin
+  item that names no supported role or any affiliation change answers
+  `feature-not-implemented` instead of a result for a change that did not
+  happen.
+- Independent review, kqueue: `ChangeList.purgeFd` matches on ident and
+  filter, so closing an fd no longer disarms a staged lifecycle timer whose
+  ident happens to equal the fd number.
+- Independent review, s2s: SIGPIPE is ignored process-wide and
+  `SO_NOSIGPIPE` is set on accepted and connected federation sockets, so a
+  peer that resets while the outbox holds bytes can no longer terminate the
+  daemon. The accept loop skips aborted peers, closes a session whose read
+  arm was lost and pauses the listener on descriptor exhaustion instead of
+  spinning; a lost handshake arm closes the session or fails the attempt; a
+  stream error now ends the stream (RFC 6120 4.9.1); the daemon refuses to
+  start without a TLS context, and the master names the keys to set when
+  federation is enabled without one; inbound stanzas no core lane takes are
+  counted and bounced to the peer; the pending stanza queue has a byte
+  bound; a stream that carries both a dialback callback and queued stanzas
+  still authenticates for its own queue; and the X1 counters reach the
+  SIGUSR1 dump.
+- Independent review, auth and ctl: `xmppctl` parses the first field of the
+  pid-file line (it has been `PID START_SECONDS COMMBASE` since T259, so
+  the SIGHUP it sent never arrived) and reads the configured `run_dir`;
+  SIGHUP now clears the daemon's credential cache, so a direct-store
+  `deluser` or `passwd` takes effect at once. A replay cache above the
+  bound and a crypto pool that fails to start are startup errors. The
+  password buffers are wiped and an over-long password is refused instead
+  of truncated.
+- Independent review, ipc: a credential-bearing frame is wiped before the
+  next read parses over it, and `listen()` binds first, so a second daemon
+  can no longer unlink a live socket and a non-socket file at the path is
+  refused rather than removed.
+- Independent review, config: `[oidc] jwks_min_refresh` is a real key; it
+  was documented in `src/auth/oidc.zig` and rejected as unknown by the
+  strict loader.
+- Independent review, lib: an xmppc stanza capture that cannot allocate
+  fails the parse instead of delivering a truncated stanza; a handshake
+  pool attach failure no longer leaks the job's descriptor; and two
+  resolver paths no longer leak a parsed SRV target or TLSA record.
+- `build.zig.zon` carried the Zig toolchain version as the package version;
+  it names the project version now and the toolchain requirement moved to
+  `minimum_zig_version`.
 
 - Code review sweep, roster: subscription changes (`subscribe`,
   `subscribed`) and a roster remove rewrote existing roster items without
@@ -477,6 +534,14 @@
   (PRs #79, #80).
 
 ### Documentation
+
+- Independent review: doc/ARCHITECTURE.md gains the scale model, the
+  current IPC tag list, the s2s handshake pool and the complete module
+  layout; doc/UPGRADING.md, doc/TESTING.md, doc/F7-HANDSHAKE-POOL.md,
+  doc/A5-SCRAM-V2.md, doc/DEPLOYMENT.md, doc/STORAGE_DESIGN.md,
+  doc/V091_DOC_AUDIT.md, README.md and xmppd.doap are corrected against
+  the code; and module headers and comments that narrated history now
+  describe current behavior.
 
 - doc/ARCHITECTURE.md rewritten for the ADR-12 layout (Outbox, envelope
   ring, shared auth runner, lib/conf, lib/net), doc/STORAGE_DESIGN.md

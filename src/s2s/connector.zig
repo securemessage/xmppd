@@ -32,7 +32,12 @@ const net = @import("net");
 
 /// s2s is a single-loop daemon; the counter block is threadlocal so unit
 /// tests on other threads cannot race the production loop's counters.
-threadlocal var outbound_outbox_counters: net.Counters = .{};
+pub threadlocal var outbound_outbox_counters: net.Counters = .{};
+
+/// The loop thread's outbox counter block, for the SIGUSR1 dump.
+pub fn outboundCounters() *const net.Counters {
+    return &outbound_outbox_counters;
+}
 
 /// Outbound connection establishment state.
 pub const OutboundState = enum {
@@ -253,6 +258,10 @@ pub const OutboundConnection = struct {
     /// Bound on queued stanzas per domain (X1, ADR-13): overflow is
     /// bounced and counted by the daemon.
     pub const MAX_PENDING_STANZAS = 256;
+    /// Byte bound on the same queue. The count bound alone would let one
+    /// domain pin 256 maximum-size stanzas (16 MiB) while its connection is
+    /// down; with 128 domains that is gigabytes of queued stanza bytes.
+    pub const MAX_PENDING_BYTES: usize = 4 * 1024 * 1024;
     const PendingQueue = std.ArrayList(PendingStanza);
     const WriteCompletionQueue = std.ArrayList(WriteCompletion);
 
@@ -615,6 +624,7 @@ pub const OutboundConnection = struct {
             .from_jid = from_copy,
             .to_jid = to_copy,
             .end_pos = self.write_stream_pos,
+            .bytes = stanza_xml.len,
         });
     }
 
@@ -637,6 +647,7 @@ pub const OutboundConnection = struct {
         // Bytes already copied but not yet written still carry provenance
         // and memory, so they count against the same per-domain bound.
         if (self.pending_stanzas.items.len + self.write_stanzas.items.len >= MAX_PENDING_STANZAS) return error.QueueFull;
+        if (self.pendingBytes() + xml.len > MAX_PENDING_BYTES) return error.QueueFull;
         const from_copy = try allocator.dupe(u8, from);
         errdefer allocator.free(from_copy);
         const to_copy = try allocator.dupe(u8, to);
@@ -958,6 +969,16 @@ pub const OutboundConnection = struct {
         return self.pending_stanzas.items.len;
     }
 
+    /// Stanza bytes this connection still holds: queued stanzas plus the
+    /// ones already copied into the outbox whose completion has not retired.
+    /// Counted on demand; both queues are bounded at MAX_PENDING_STANZAS.
+    pub fn pendingBytes(self: *const OutboundConnection) usize {
+        var total: usize = 0;
+        for (self.pending_stanzas.items) |stanza| total += stanza.xml.len;
+        for (self.write_stanzas.items) |completion| total += completion.bytes;
+        return total;
+    }
+
     /// Get the remote stream ID.
     pub fn getRemoteStreamId(self: *const OutboundConnection) []const u8 {
         return self.remote_stream_id[0..self.remote_stream_id_len];
@@ -986,6 +1007,9 @@ pub const WriteCompletion = struct {
     from_jid: []const u8,
     to_jid: []const u8,
     end_pos: u64,
+    /// Stanza bytes this completion still accounts for, so the byte bound
+    /// covers copied-but-unwritten stanzas as well as queued ones.
+    bytes: usize = 0,
 
     pub fn deinit(self: WriteCompletion, allocator: std.mem.Allocator) void {
         allocator.free(self.from_jid);

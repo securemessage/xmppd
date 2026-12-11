@@ -4,9 +4,8 @@
 //! expiry are allocation-free; the wheel itself is worker-local state owned
 //! by the single loop thread, so no locking exists or is needed. The worker
 //! stages a single one-shot EVFILT_TIMER at `nextDeadline()` and re-arms it
-//! after every mutation, replacing the old 30 s periodic sweep of the whole
-//! session table: the loop sleeps until the earliest deadline and expiry
-//! costs O(due), not O(sessions).
+//! after every mutation, so the loop sleeps until the earliest deadline and
+//! expiry costs O(due), not O(sessions).
 //!
 //! Invariants:
 //! - Only detached sessions are linked, each at most once

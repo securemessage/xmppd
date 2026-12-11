@@ -14,7 +14,7 @@ compile-time polymorphism.
 ### Key Features
 
 - **Hybrid process model** - master daemon supervises isolated components
-- **Event-driven I/O** - one kqueue/kevent event loop per worker thread, no blocking I/O on a loop
+- **Event-driven I/O** - one kqueue/kevent event loop per worker thread; socket, IPC and archive writes never block a loop, and operational store writes are memory-mapped (LMDB) or memtable (RocksDB) appends. The SQLite operational backend commits with an fsync per write on the calling loop: use LMDB or RocksDB for the operational role on a latency-sensitive deployment
 - **DANE-first** - TLSA certificate validation as primary trust path for S2S federation
 - **Pluggable storage** - LMDB, RocksDB, SQLite selected at build time
 - **Pluggable auth** - internal SCRAM/PLAIN or OIDC OAUTHBEARER/PLAIN daemon

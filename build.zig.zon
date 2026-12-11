@@ -1,6 +1,10 @@
 .{
     .name = .xmppd,
-    .version = "0.15.2",
+    // Project version. `version` in build.zig is the source the binaries
+    // report through `--version` and XEP-0092; this field mirrors it.
+    .version = "0.9.0",
+    // Earliest Zig release this package builds with.
+    .minimum_zig_version = "0.15.2",
     .dependencies = .{
         // git.morante.net is internal-only; its public DNS view serves an
         // unrelated landing page, so CI and external clones cannot fetch the

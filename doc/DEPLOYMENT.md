@@ -33,10 +33,12 @@ cert = /usr/local/etc/xmppd/fullchain.pem
 key = /usr/local/etc/xmppd/privkey.pem
 ```
 
-For Let's Encrypt with DANE, ensure your DNS has a TLSA record:
+For Let's Encrypt with DANE, publish a TLSA record at the s2s SRV target:
 ```
-_5222._tcp.xmpp.example.com. IN TLSA 3 1 1 <sha256-of-cert-spki>
+_5269._tcp.xmpp.example.com. IN TLSA 3 1 1 <sha256-of-cert-spki>
 ```
+xmppd looks up TLSA only for federation targets; a c2s TLSA record is never
+queried.
 
 ## DNS Records
 

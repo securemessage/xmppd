@@ -1,6 +1,6 @@
 # F7: process-shared TLS context and handshake pool
 
-Plan reference: T197/F7, ADR-11 approved as option B. This note is the design record for the lib/net TLS handshake pool and the core c2s adoption. Its scope is STARTTLS on c2s. X1 will reuse the same pool for outbound s2s and DANE work.
+Plan reference: T197/F7, ADR-11 approved as option B. This note is the design record for the lib/net TLS handshake pool and the core c2s adoption. Its scope is STARTTLS on c2s; xmppd-s2s reuses the same pool for outbound handshakes.
 
 ## 0. Scale litmus
 
@@ -131,10 +131,10 @@ The driver-side stall metric remains noisy on this shared host and is not treate
 
 The structural evidence is exact in every head run: one pool startup line, 200 `starting pooled TLS handshake` lines, 200 `TLS handshake complete` lines, and 200 cipher/kTLS lines. Successful handshakes logged TLSv1.3 `TLS_AES_256_GCM_SHA384` with server-side `ktls tx=true rx=true`.
 
-These runs do not evaluate ticket count or `SSL_MODE_RELEASE_BUFFERS`; those remain the separate measurement required by section 4. They also do not clear the pre-existing master quality-gate failure. Quality was red before this branch, and after PR #108 master run 3807 still fails `stack_frames` because `main.workerThread` is 362000 bytes against the 355680-byte pinned cap. PR #109 quality run 3825 reports that same worker frame plus `main.main` at 1303272 bytes against the 1301992-byte cap. The frame gate is under independent investigation and is documented here rather than treated as measurement evidence.
+These runs do not evaluate ticket count or `SSL_MODE_RELEASE_BUFFERS`; those remain the separate measurement required by section 4.
 
 ## 8. Deliberate non-goals
 
-- s2s adoption, outbound DANE verification scheduling, and bounded outbound handshakes are X1.
+- Inbound s2s handshakes and outbound DANE verification scheduling remain inline on the s2s loop.
 - Replacing the legacy c2s loop with lib/net Conn is not part of F7.
 - Direct TLS c2s listeners remain future work. When added, they must submit accepted sockets to the same pool before any plaintext byte is consumed.

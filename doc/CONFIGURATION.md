@@ -60,8 +60,8 @@ listed under the daemon that accepts them.
 | `lane_threads` | `0` | auth | Auth IPC/event lane threads; `0` follows `core.workers` |
 | `registration` | `false` | auth | In-band registration (XEP-0077) |
 | `require_invite` | `true` | auth | Require invitation code for registration |
-| `login_rate_ceiling` | `512` | auth | Sustained SCRAM login rate the replay cache is sized for (capacity = ceiling x nonce window) |
-| `scram_nonce_window_seconds` | `60` | auth | Seconds a core-minted server nonce stays consumable; also the replay-cache entry TTL |
+| `login_rate_ceiling` | `512` | auth | Sustained SCRAM login rate the replay cache is sized for (capacity = ceiling x nonce window; the product is refused above 2000000 entries) |
+| `scram_nonce_window_seconds` | `60` | auth | Seconds a core-minted server nonce stays consumable; also the replay-cache entry TTL (the product with login_rate_ceiling is refused above 2000000 entries) |
 | `scram_nonce_skew_seconds` | `15` | auth | Seconds of forward clock skew tolerated on server-nonce timestamps |
 
 ### [s2s]
@@ -118,6 +118,7 @@ Required when `[master] auth_path` points at xmppd-auth-oidc; ignored otherwise.
 | `idp_max_outstanding` | `256` | oidc | Max in-flight IdP requests (1..4096) |
 | `idp_connect_timeout_ms` | `3000` | oidc | IdP connect timeout in ms (100..60000) |
 | `idp_timeout_ms` | `10000` | oidc | IdP request timeout in ms (connect timeout..120000) |
+| `jwks_min_refresh` | `1m` | oidc | Minimum time between JWKS refetches after a failed fetch (`60`, `60s` and `1m` are equivalent); `0` disables the suppression |
 | `localpart_claim` | `preferred_username` | oidc | Claim supplying the first-login localpart suggestion: `preferred_username`, `email`, `sub`, or empty to disable auto-provisioning |
 | `localpart_claim_prefix` | (none) | oidc | Prefix stripped from the suggestion claim before PRECIS preparation (e.g., `user:` for handle-form subjects) |
 | `localpart_auto_suffix` | `false` | oidc | When the suggested localpart is taken, try `lp-2` .. `lp-99`; `false` refuses a taken suggestion instead |
@@ -146,8 +147,8 @@ bound-localpart error at the ctl) instead of attaching a password
 credential to the bound account.
 
 Claiming a localpart is a conditional write that must hold against every
-process that can open `{db}/auth` (`xmppd-auth-oidc`, the core daemon,
-`xmppctl`, and any second auth daemon). Only the LMDB and SQLite
+process that can open `{db}/auth` (`xmppd-auth-oidc`, `xmppctl`, and any
+second auth daemon). Only the LMDB and SQLite
 backends serialize that check across processes; RocksDB orders
 `putIfAbsent` with an in-process mutex, so `xmppd-auth-oidc` refuses to
 start when the operational storage backend is RocksDB. OIDC account
@@ -300,6 +301,7 @@ File keys:
   [oidc] idp_max_outstanding          default: 256
   [oidc] idp_connect_timeout_ms       default: 3000
   [oidc] idp_timeout_ms               default: 10000
+  [oidc] jwks_min_refresh             default: 1m
   [oidc] localpart_claim              default: preferred_username
   [oidc] localpart_claim_prefix       default: 
   [oidc] localpart_auto_suffix        default: false

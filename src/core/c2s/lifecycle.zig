@@ -2,7 +2,6 @@
 //!
 //! Manages session creation (accept), binding (resource assignment),
 //! teardown (close + cleanup), and offline message delivery.
-//! Extracted from server.zig as part of T51 decomposition.
 //!
 //! ## Entry Points
 //!

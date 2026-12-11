@@ -40,8 +40,9 @@ const log = std.log.scoped(.delivery_queue);
 pub const MAX_BLOB_SIZE: u32 = 128 * 1024;
 
 /// Cross-worker stanzas that could not be handed to the delivery system,
-/// most often because they exceeded the 4080-byte slot (S14). Atomic: every
-/// worker increments it; the M1 SIGUSR1 dump exports it.
+/// most often because they exceeded the 4080-byte slot (S14), plus the ones
+/// the consumer dropped because the payload carried no usable stanza facts.
+/// Atomic: every worker increments it; the M1 SIGUSR1 dump exports it.
 pub var cross_worker_drops = std.atomic.Value(u64).init(0);
 
 /// Delivery outcomes. All are process-wide, incremented by multiple
@@ -502,15 +503,18 @@ pub const ActorRetryList = struct {
     }
 
     fn unlink(self: *ActorRetryList, e: *ActorRetry) void {
-        if (self.head == e) self.head = e.next;
-        if (self.tail == e) self.tail = null;
-        // Interior unlink: the list is drained in order so a non-head
-        // removal only happens on exhaustion; walk from head (count <= 64).
-        if (self.head != e) {
+        if (self.head == e) {
+            self.head = e.next;
+            // `e` was the only entry when it was also the tail.
+            if (self.tail == e) self.tail = null;
+        } else {
+            // Interior unlink: the list is drained in order so a non-head
+            // removal only happens on exhaustion; walk from head (count <= 64).
             var cur = self.head;
             while (cur) |c| {
                 if (c.next == e) {
                     c.next = e.next;
+                    // `e` was the tail: its predecessor becomes the tail.
                     if (self.tail == e) self.tail = c;
                     break;
                 }
@@ -1587,4 +1591,50 @@ test "actor retry list resends into a drained ring and exhausts with the class f
     try std.testing.expectEqual(DeliveryClass.sm_actor, exh.last_class);
     try std.testing.expectEqual(drops_before + 1, actor_retry_drops.load(.monotonic));
     _ = ds.getQueue(1).drain(@as(usize, 0), handler);
+}
+
+test "actor retry list keeps its tail when a non-head entry exhausts" {
+    const allocator = std.testing.allocator;
+    var ds = try DeliverySystem.init(allocator, 2);
+    defer ds.deinit();
+
+    // Fill worker 1's ring so both actor deliveries park on the retry list.
+    const fill = try ds.produceBlob(0, "fill");
+    for (0..QUEUE_SLOTS) |_| try ds.getQueue(1).enqueue(Token.init(1, 1, token_kinds.session), fill);
+    fill.release();
+
+    try ds.deliverActor(0, 1, ROOM_ACTOR_TARGET, "first", 1, 1, .room_actor);
+    try ds.deliverActor(0, 1, ROOM_ACTOR_TARGET, "second", 2, 2, .room_actor);
+
+    const list = &ds.retry_lists[0];
+    try std.testing.expectEqual(@as(u16, 2), list.count);
+
+    // The tail is one attempt from exhaustion, so the next tick removes it
+    // while the head stays. The surviving entry is then both head and tail.
+    const head_before = list.head.?;
+    list.tail.?.attempts = ActorRetryList.ATTEMPTS - 1;
+
+    const Exh = struct {
+        calls: u16 = 0,
+        fn onExhausted(self: *@This(), e: *const ActorRetry) void {
+            _ = e;
+            self.calls += 1;
+        }
+    };
+    var exh = Exh{};
+    list.drain(&ds, &exh, Exh.onExhausted);
+
+    try std.testing.expectEqual(@as(u16, 1), exh.calls);
+    try std.testing.expectEqual(@as(u16, 1), list.count);
+    try std.testing.expectEqual(head_before, list.head.?);
+    try std.testing.expectEqual(head_before, list.tail.?);
+
+    // A later push must chain onto the survivor instead of orphaning it.
+    const third = try ds.produceBlob(0, "third");
+    try list.push(1, Token.init(1, 1, token_kinds.session), third, 0, 0, .room_actor);
+    third.release();
+
+    try std.testing.expectEqual(@as(u16, 2), list.count);
+    try std.testing.expectEqual(head_before, list.head.?);
+    try std.testing.expectEqual(head_before.next.?, list.tail.?);
 }

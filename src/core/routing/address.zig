@@ -7,7 +7,7 @@
 /// this buffer holds every valid key in full (S4).
 pub const BARE_JID_MAX = 512;
 /// Full-JID buffer bound. A bound session's JID is already capped by the
-/// session-map bind buffer (asserted in server.zig); remote contact JIDs get
+/// session-map bind buffer (asserted in worker/worker.zig); remote contact JIDs get
 /// headroom up to this bound instead of truncating (S4).
 pub const FULL_JID_MAX = 1024;
 /// Stack buffer bound for a stanza assembled inline that embeds up to two

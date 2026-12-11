@@ -1,10 +1,9 @@
 //! # c2s session: client connection state machine
 //!
-//! The per-connection Session and the c2s read/write path moved out of
-//! server.zig (ADR-12): stream open, pre-bind policy, SASL, stanza
-//! accumulation and dispatch, backpressure, STARTTLS and stream errors.
-//! Functions take the worker as `self: *Server`; Session methods stay on the
-//! struct.
+//! The per-connection Session and the c2s read/write path: stream open,
+//! pre-bind policy, SASL, stanza accumulation and dispatch, backpressure,
+//! STARTTLS and stream errors. Functions take the worker as `self: *Server`;
+//! Session methods stay on the struct.
 
 const std = @import("std");
 const posix = std.posix;
@@ -361,6 +360,9 @@ pub const Session = struct {
     iq_roster_item_jid: []const u8 = "",
     iq_roster_item_name: []const u8 = "",
     iq_roster_item_sub: []const u8 = "",
+    /// The `affiliation` attribute of a MUC admin <item> (XEP-0045 9.1). No
+    /// affiliation change is implemented, so its presence answers the IQ.
+    iq_muc_item_affiliation: []const u8 = "",
     /// Number of <item> elements seen inside a roster set IQ (for multi-item rejection).
     iq_roster_item_count: u8 = 0,
     /// Number of <group> elements seen inside the current roster <item>.

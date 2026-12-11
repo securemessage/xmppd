@@ -1,13 +1,13 @@
 # A5: protocol v2, stateless SCRAM verify (ADR-6)
 
-Status: decided per ADR-6; this note fixes the wire layouts, cache bounds and
-the scale litmus. T272, T279, T308, T327, V4, V6.
+Status: implemented (PR #95). The v1 flow described as "today" below no longer
+exists; sections 1 to 10 record the shipped design.
 
 ## 1. Protocol v2 flow
 
-Today SCRAM-SHA-256 costs two IPC round trips and one row of daemon state per
-in-flight exchange (the 8192-slot `scram_sessions` table keyed by
-(lane, conn_id), with the T279 lane-close sweep and the 60 s stale probe).
+Before this change SCRAM-SHA-256 cost two IPC round trips and one row of
+daemon state per in-flight exchange (the 8192-slot `scram_sessions` table
+keyed by (lane, conn_id), with the lane-close sweep and the 60 s stale probe).
 
 v2 makes SCRAM a one-round-trip exchange like PLAIN:
 
@@ -15,8 +15,9 @@ v2 makes SCRAM a one-round-trip exchange like PLAIN:
    Core decodes the payload, splits the gs2 header, reads `n=` and `r=` out of
    client-first-message-bare, and looks up `(salt, iterations)` in its
    per-worker SCRAM parameter cache keyed by the raw `n=` name.
-   - Hit (and unexpired): core builds server-first itself: a fresh 24-byte
-     server nonce, base64'd and appended to the client nonce,
+   - Hit (and unexpired): core builds server-first itself: a fresh 26-byte
+     server nonce (8-byte issue timestamp plus 18 random bytes), base64'd
+     and appended to the client nonce,
      `r=<combined>,s=<salt-b64>,i=<iterations>`. It sends `<challenge>` and
      parks {client-first-bare, server-first, raw n= name} in a per-worker
      exchange slot (section 7).

@@ -2,7 +2,8 @@
 
 ## 0.9.0 -> 0.9.1: stateless SCRAM, SM drain and core TLS handshakes
 
-No operator migration is required for these changes.
+No operator migration is required for these changes, with two exceptions
+listed at the end of this section.
 
 - SCRAM-SHA-256 authentication is now a stateless exchange. On a core
   cache hit the core sends one `scram_verify` IPC request to `xmppd-auth`;
@@ -22,14 +23,29 @@ No operator migration is required for these changes.
   or the 300 second detached-session expiry, eligible messages are offered
   to offline storage and other unacked stanzas are bounced or counted
   according to type instead of silently disappearing.
-- Core C2S STARTTLS handshakes run in the bounded pool governed by `[tls]
-  handshake_threads`, `handshake_concurrency`, `handshake_queue` and
-  `handshake_timeout_ms`. These keys are used only by `xmppd-core`. In
-  this release `xmppd-s2s` still drives inbound and outbound TLS
-  handshakes inline on its own loop. The defaults require no
-  configuration. Raising the queue or concurrency increases worst-case
-  handshake memory and CPU; lowering them increases admission refusals
-  during reconnect storms.
+- Core C2S STARTTLS handshakes and outbound s2s handshakes run in the
+  bounded pool governed by `[tls] handshake_threads`,
+  `handshake_concurrency`, `handshake_queue` and
+  `handshake_timeout_ms`. `xmppd-s2s` drives inbound handshakes inline on
+  its own loop. The defaults require no configuration. Raising the queue
+  or concurrency increases worst-case handshake memory and CPU; lowering
+  them increases admission refusals during reconnect storms.
+
+- **Federation now requires a TLS context.** `xmppd-s2s` refuses to start
+  when `[tls] enabled` is false or `[tls] cert`/`[tls] key` are empty, and
+  the master checks the same before it spawns children, so an installation
+  that ran c2s only while federation was enabled without certificates now
+  fails at startup with an error that names the keys. Either configure
+  `[tls] cert` and `[tls] key`, or disable federation with
+  `[s2s] enabled = false` (or `--no-s2s`).
+- **IPC sockets carry a liveness token.** Each daemon now holds an
+  exclusive `flock` on `<socket>.lock` next to its IPC socket, and a
+  starting daemon replaces a socket file only when that token is free. A
+  daemon from before this release holds no token, so during a mixed-version
+  upgrade a new daemon that starts while an old one is still listening on
+  the same path treats that socket as stale and replaces it. The master
+  restarts every child together, so this only matters if a new daemon is
+  started by hand next to an old one.
 
 ## 0.9.0 -> 0.9.1: OIDC account binding
 

@@ -12,7 +12,7 @@
 //!
 //! ## Signals
 //!
-//! - SIGHUP: logged (LMDB always sees latest committed data)
+//! - SIGHUP: credential cache cleared (an out-of-process writer changed accounts)
 //! - SIGTERM: graceful shutdown
 
 const std = @import("std");
@@ -53,6 +53,11 @@ comptime {
 }
 
 const log = std.log.scoped(.xmppd_auth);
+
+/// Upper bound on the SCRAM replay cache, in entries. The cache is sized from
+/// `[auth] login_rate_ceiling` times `[auth] scram_nonce_window_seconds`; at
+/// roughly 32 bytes per entry this caps the allocation near 64 MiB.
+const REPLAY_CAPACITY_MAX: usize = 2_000_000;
 
 /// Loads into caller-owned storage so the parser does not remain in main's
 /// long-lived stack frame. Values borrow the loader arena until deinit.
@@ -234,6 +239,13 @@ pub fn main() !void {
     }
     defer if (scram_secret) |*s| std.crypto.secureZero(u8, s[0..]);
     const replay_capacity = @as(usize, v.auth.login_rate_ceiling) * @as(usize, v.auth.scram_nonce_window_seconds);
+    // The product of two independent keys is not bounded anywhere else: an
+    // operator who raises both would otherwise reach the allocator and get an
+    // allocation error instead of a diagnostic that names the keys.
+    if (replay_capacity > REPLAY_CAPACITY_MAX) {
+        log.err("[auth] login_rate_ceiling x scram_nonce_window_seconds = {d} entries exceeds the {d} bound", .{ replay_capacity, REPLAY_CAPACITY_MAX });
+        return error.InvalidArgs;
+    }
     var handler = AuthHandler.init(allocator, &store, .{
         .replay_capacity = replay_capacity,
         .nonce_window_seconds = v.auth.scram_nonce_window_seconds,
@@ -278,21 +290,28 @@ pub fn main() !void {
     }
 
     // T121: crypto offload pool: PBKDF2 derives run off the event loop.
-    // Started before the listener accepts anything; on failure the daemon
-    // continues with inline password derivation and rejects account mutations.
+    // Started before the listener accepts anything. The pool is the only
+    // path account mutations take, so a failure to start is a startup error
+    // rather than a daemon that answers every registration, password change
+    // and delete with resource-constraint.
     var crypto_pool = crypto_pool_mod.CryptoPool{ .allocator = allocator };
     var pool_started = false;
     if (crypto_threads > 0) {
         crypto_pool.start(crypto_threads) catch |err| {
-            log.err("crypto pool failed to start ({}): falling back to inline derivation", .{err});
+            log.err("crypto pool failed to start ({}); refusing to start", .{err});
+            return error.CryptoPoolUnavailable;
         };
         pool_started = crypto_pool.thread_count > 0;
+        if (!pool_started) {
+            log.err("crypto pool started no worker threads; refusing to start", .{});
+            return error.CryptoPoolUnavailable;
+        }
     }
     if (pool_started) {
         handler.enableCryptoPool(&crypto_pool);
         log.info("crypto pool: {d} worker threads", .{crypto_pool.thread_count});
     } else {
-        log.warn("crypto pool unavailable: password derives run inline; account mutations will be rejected", .{});
+        log.warn("crypto pool disabled ([auth] crypto_threads = 0): password derives run inline; account mutations will be rejected", .{});
     }
     defer if (pool_started) crypto_pool.stop();
 
@@ -302,7 +321,10 @@ pub fn main() !void {
     // auth.lane_threads pins it independently.
     const lane_count = resolveLaneCount(v.core.workers, v.auth.lane_threads);
     log.info("auth lane threads: {d}", .{lane_count});
-    var hooks = AuthHooks{ .crypto_pool = if (pool_started) &crypto_pool else null };
+    var hooks = AuthHooks{
+        .crypto_pool = if (pool_started) &crypto_pool else null,
+        .handler = &handler,
+    };
     var auth_runner: lane_runner_mod.LaneRunner(UserStore, AuthHooks) = undefined;
     try auth_runner.init(
         allocator,
@@ -325,6 +347,7 @@ pub fn main() !void {
 /// reference behavior.
 const AuthHooks = struct {
     crypto_pool: ?*crypto_pool_mod.CryptoPool,
+    handler: *AuthHandler,
 
     pub const log = std.log.scoped(.xmppd_auth);
 
@@ -353,8 +376,13 @@ const AuthHooks = struct {
     }
 
     pub fn onSighup(self: *AuthHooks) void {
-        _ = self;
-        AuthHooks.log.info("received SIGHUP (LMDB -- no reload needed)", .{});
+        // xmppctl writes the store directly when its IPC exchange cannot
+        // complete and then signals the daemon. The 30 s credential cache
+        // would otherwise keep serving the credentials the store no longer
+        // holds, so a deleted account would still authenticate and a changed
+        // password would keep working.
+        self.handler.cacheClear();
+        AuthHooks.log.info("received SIGHUP: credential cache cleared", .{});
     }
 
     pub fn onSigusr1(self: *AuthHooks) void {

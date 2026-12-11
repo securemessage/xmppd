@@ -399,8 +399,13 @@ pub const ChangeList = struct {
         // EV_DELETE/EV_ADD pair (S20).
         var dst: usize = 0;
         for (0..self.len) |src| {
-            if (self.buf[src].ident == target) continue;
-            self.buf[dst] = self.buf[src];
+            const ev = self.buf[src];
+            // Timers and signals share the ident space with fds, so an entry
+            // belongs to this fd only when its filter is a descriptor filter.
+            // Matching on the ident alone would drop a staged timer whose
+            // ident happens to equal the closed fd number.
+            if (ev.ident == target and (ev.filter == std.c.EVFILT.READ or ev.filter == std.c.EVFILT.WRITE)) continue;
+            self.buf[dst] = ev;
             dst += 1;
         }
         self.len = dst;
@@ -1634,4 +1639,21 @@ test "S28: staging a closed fd (-1) is a no-op, never a panic" {
     try std.testing.expectEqual(@as(usize, 0), batch.slice().len);
     // Every skip is counted, not swallowed: 11 closed-fd stages above.
     try std.testing.expectEqual(@as(u64, 11), batch.closed_fd_skips);
+}
+
+test "ChangeList: purgeFd leaves a staged timer that shares the fd's ident" {
+    var scratch: [8]posix.Kevent = undefined;
+    var batch = ChangeList.init(&scratch);
+
+    // A lifecycle timer ident and a socket fd live in the same ident space:
+    // purging the fd must not disarm the timer.
+    try batch.addTimer(7, 5_000, true, 0xD);
+    try batch.addRead(7, 0xA);
+    try batch.addWrite(7, 0xA);
+    batch.purgeFd(7);
+
+    const out = batch.slice();
+    try std.testing.expectEqual(@as(usize, 1), out.len);
+    try std.testing.expectEqual(@as(usize, 7), out[0].ident);
+    try std.testing.expectEqual(std.c.EVFILT.TIMER, out[0].filter);
 }

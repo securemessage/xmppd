@@ -31,8 +31,7 @@ threadlocal var scram_sfinal_buf: [64]u8 = undefined;
 /// (auth.login_rate_ceiling x auth.scram_nonce_window_seconds); this is the
 /// fallback default.
 pub const DEFAULT_REPLAY_CAPACITY = 16384;
-/// A server nonce is consumable for this long after core mints it; matches
-/// the old exchange staleness deadline (SCRAM_SLOT_STALE_SECONDS). The
+/// A server nonce is consumable for this long after core mints it. The
 /// handler's configured window replaces this at runtime.
 pub const DEFAULT_NONCE_WINDOW_SECONDS: i64 = 60;
 /// Forward tolerance for a nonce timestamped a little ahead of the auth

@@ -1,8 +1,8 @@
 //! # presence/broadcast: outbound presence to remote domains
 //!
-//! The S2S egress helpers for pre-built presence stanzas moved out of
-//! server.zig (ADR-12). Local broadcast and probe fan-out live in
-//! handler.zig; these two functions only wrap the s2s IPC send.
+//! The S2S egress helpers for pre-built presence stanzas. Local broadcast
+//! and probe fan-out live in handler.zig; these two functions only wrap the
+//! s2s IPC send.
 
 const std = @import("std");
 const server_mod = @import("../worker/worker.zig");

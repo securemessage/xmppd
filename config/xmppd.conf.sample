@@ -82,8 +82,8 @@ socket = /var/run/xmppd/auth.sock
 # max_per_account = 60
 
 # Rate limiting: max authentication attempts per IP per window
-# (covers agent fleets and NAT-shared egress; keep below the internal
-# per-key ring size of 256 or the limit goes inert)
+# (covers agent fleets and NAT-shared egress; the limiter's u16 window counter
+# caps a maximum at 65535, and a value above that is a startup error)
 # max_per_ip = 200
 
 # Rate window in seconds (default: 120)

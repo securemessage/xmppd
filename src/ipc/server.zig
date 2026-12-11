@@ -68,18 +68,15 @@ pub fn peerCredentialsAuthorized(fd: c_int, self_euid: std.c.uid_t, self_egid: s
 /// 64 worker cap + 16 headroom for xmppctl / s2s / monitoring.
 pub const MAX_IPC_CLIENTS = 80;
 
-/// Per-IPC-client receive buffer: one full wire frame (T257: the
-/// 8 KiB buf silently closed the core-s2s lane on 9-16 KiB stanzas).
-/// Heap-allocated per client at accept time (80 slots * 64 KiB).
+/// Per-IPC-client receive buffer: one full wire frame. Heap-allocated per
+/// client at accept time (80 slots * 64 KiB).
 const RECV_BUF_SIZE = protocol.MAX_FRAME_SIZE;
 
 /// Hard cap on a client's unsent response backlog. Login storms against
 /// xmppd-auth queue one SCRAM challenge plus one result per in-flight SASL
-/// exchange; the old fixed 16 KiB buffer overflowed after ~118 in-flight
-/// requests and the caller closed the core link, wedging auth until restart.
-/// The buffer now GROWS on demand (heap), and intake backpressure (EV_READ
-/// disable at the auth daemon's high-water mark) keeps reality far below
-/// this cap.
+/// exchange. The buffer grows on demand (heap), and intake backpressure
+/// (EV_READ disable at the auth daemon's high-water mark) keeps reality far
+/// below this cap.
 const CLIENT_SEND_CAP: usize = 4 << 20;
 
 /// A connected IPC client (one xmppd-core process).
@@ -95,6 +92,12 @@ pub const IpcConn = struct {
     /// Set when the slot is activated (IpcServer.accept) or by tests.
     alloc: ?std.mem.Allocator = null,
     active: bool = false,
+    /// Bytes of the credential frame the last `nextMessage` returned. They
+    /// stay in the buffer until the next recv() compacts them, so a SASL
+    /// PLAIN response, a registration or a password change would keep its
+    /// password readable in daemon memory until a later frame happened to
+    /// overwrite it.
+    last_frame: []u8 = &.{},
 
     /// Pull bytes into the frame buffer until EAGAIN, full, or EOF.
     /// .eof is the peer's orderly shutdown; .would_block moved nothing:
@@ -104,18 +107,39 @@ pub const IpcConn = struct {
         // uninitialized slot, and .full on it would wedge the lane
         // instead of dying loudly.
         if (self.reader.buf.len == 0) return error.BufferNotAllocated;
+        // recv() compacts the buffer, so the previous frame's bytes have to
+        // be wiped before it runs.
+        self.wipeLastFrame();
         return self.reader.recv(self.fd);
+    }
+
+    /// Zero the bytes of the credential frame the last `nextMessage` returned.
+    pub fn wipeLastFrame(self: *IpcConn) void {
+        if (self.last_frame.len == 0) return;
+        std.crypto.secureZero(u8, self.last_frame);
+        self.last_frame = &.{};
     }
 
     /// Extract the next complete message from the recv buffer.
     /// Returns null if no complete frame is available.
-    /// The returned Message borrows from the recv buffer — process it
-    /// before calling nextMessage() or recv() again.
+    /// The returned Message borrows from the recv buffer: process it before
+    /// calling nextMessage() or recv() again, which wipe a credential frame.
     pub fn nextMessage(self: *IpcConn) (protocol.NextError || protocol.DecodeError)!?protocol.Message {
+        // The previous credential frame's bytes are still in place (no
+        // recv() since): wipe them before a new frame is parsed over them.
+        self.wipeLastFrame();
         const frame = try self.reader.next() orelse return null;
-        const msg = try protocol.decode(frame.payload);
+        const msg = protocol.decode(frame.payload) catch |err| {
+            // A frame that does not decode may still be a credential frame,
+            // and the caller closes the lane without ever decoding it.
+            std.crypto.secureZero(u8, @constCast(frame.payload));
+            return err;
+        };
         // consume() only moves the cursor; the decoded slices stay valid
-        // until the next recv() compacts the consumed prefix away.
+        // until the next recv() compacts the consumed prefix away. Only
+        // credential frames are remembered for wiping: the stanza lanes
+        // would otherwise pay a volatile memset per 64 KiB frame.
+        if (protocol.carriesCredential(msg)) self.last_frame = @constCast(frame.payload);
         self.reader.consume(frame.consumed);
         return msg;
     }
@@ -189,6 +213,12 @@ pub const IpcServer = struct {
     /// Path to the socket file (for cleanup).
     socket_path: [108]u8 = std.mem.zeroes([108]u8),
     path_len: usize = 0,
+    /// Inode of the socket file this server bound, or 0 when it could not be
+    /// read. deinit removes the path only while it still names this socket.
+    bound_inode: u64 = 0,
+    /// Liveness token: the flock'd sidecar file this server holds for its
+    /// lifetime. -1 when the server never listened.
+    lock_fd: posix.fd_t = -1,
 
     pub fn init(allocator: std.mem.Allocator) IpcServer {
         return .{ .allocator = allocator };
@@ -199,15 +229,57 @@ pub const IpcServer = struct {
         const sock = try posix.socket(posix.AF.UNIX, posix.SOCK.STREAM | posix.SOCK.NONBLOCK, 0);
         errdefer posix.close(sock);
 
-        // Remove stale socket file
-        std.fs.cwd().deleteFile(path) catch {};
-
         var addr: std.c.sockaddr.un = std.mem.zeroes(std.c.sockaddr.un);
         addr.family = posix.AF.UNIX;
         if (path.len >= addr.path.len) return error.PathTooLong;
         @memcpy(addr.path[0..path.len], path);
 
-        try posix.bind(sock, @ptrCast(&addr), @sizeOf(std.c.sockaddr.un));
+        // Liveness token: an exclusive flock on a sidecar file, held for the
+        // server's lifetime. A connect probe cannot tell a busy daemon (a
+        // full accept queue refuses with ECONNREFUSED) from a dead one, and
+        // unlinking a live daemon's socket is exactly what this must not do.
+        // Whoever holds the token owns the path; the kernel releases it when
+        // the holder dies, so a crash leaves the socket file but not the
+        // lock.
+        var lock_path_buf: [256]u8 = undefined;
+        const lock_path = std.fmt.bufPrint(&lock_path_buf, "{s}.lock", .{path}) catch {
+            log.warn("socket path too long for a liveness token; refusing", .{});
+            return error.PathTooLong;
+        };
+        const lock_file = std.fs.cwd().createFile(lock_path, .{ .read = true, .truncate = false, .mode = 0o600 }) catch |err| {
+            log.err("cannot open the liveness token {s}: {s}", .{ lock_path, @errorName(err) });
+            return error.AddressInUse;
+        };
+        errdefer lock_file.close();
+        posix.flock(lock_file.handle, posix.LOCK.EX | posix.LOCK.NB) catch |err| switch (err) {
+            error.WouldBlock => {
+                log.warn("{s} is held by a live IPC server; refusing to take its socket", .{lock_path});
+                return error.AddressInUse;
+            },
+            else => {
+                log.err("cannot lock the liveness token {s}: {s}", .{ lock_path, @errorName(err) });
+                return error.AddressInUse;
+            },
+        };
+
+        // The token is ours, so nothing is listening on this path: a socket
+        // file left behind by a crash is stale and may go. Anything else at
+        // the path is refused, never removed.
+        if (std.fs.cwd().statFile(path)) |st| {
+            if (st.kind != .unix_domain_socket) {
+                log.warn("{s} exists and is not a socket; refusing", .{path});
+                return error.AddressInUse;
+            }
+            std.fs.cwd().deleteFile(path) catch |del_err| {
+                log.err("cannot remove the stale socket {s}: {s}", .{ path, @errorName(del_err) });
+                return error.AddressInUse;
+            };
+        } else |_| {}
+
+        posix.bind(sock, @ptrCast(&addr), @sizeOf(std.c.sockaddr.un)) catch |err| {
+            log.err("cannot bind {s}: {s}", .{ path, @errorName(err) });
+            return error.AddressInUse;
+        };
         try posix.listen(sock, 8);
 
         // The socket must not be world-writable (T258): group mode is the
@@ -220,8 +292,15 @@ pub const IpcServer = struct {
         }
 
         self.listen_fd = sock;
+        // The token stays open for the server's lifetime; closing it in
+        // deinit releases the lock. The lock file itself is left in place:
+        // unlinking it would race a second server that already opened it.
+        self.lock_fd = lock_file.handle;
         @memcpy(self.socket_path[0..path.len], path);
         self.path_len = path.len;
+        // Remember which inode this server created, so deinit never removes a
+        // socket another daemon bound after this one exited.
+        self.bound_inode = if (std.fs.cwd().statFile(path)) |st| st.inode else |_| 0;
 
         log.info("IPC server listening on {s}", .{path});
     }
@@ -319,10 +398,25 @@ pub const IpcServer = struct {
             posix.close(self.listen_fd);
             self.listen_fd = -1;
         }
-        // Remove socket file
+        // Remove the socket file, but only while it is still the one this
+        // server bound: a daemon that started after this one exited owns the
+        // path now, and unlinking it would take that daemon's socket away.
         if (self.path_len > 0) {
             const path = self.socket_path[0..self.path_len];
-            std.fs.cwd().deleteFile(path) catch {};
+            const st = std.fs.cwd().statFile(path) catch null;
+            if (st) |s| {
+                if (self.bound_inode == 0 or s.inode == self.bound_inode) {
+                    std.fs.cwd().deleteFile(path) catch {};
+                } else {
+                    log.warn("IPC socket {s} now belongs to another process; leaving it", .{path});
+                }
+            }
+        }
+        // Release the liveness token last: a second server may bind as soon
+        // as the lock is free.
+        if (self.lock_fd >= 0) {
+            posix.close(self.lock_fd);
+            self.lock_fd = -1;
         }
     }
 };
@@ -332,10 +426,10 @@ pub const IpcServer = struct {
 // ============================================================================
 
 test "IpcServer: listen, accept, send/receive" {
-    const path = "/tmp/xmppd-test-ipc.sock";
-
-    // Clean up in case of previous test failure
-    std.fs.cwd().deleteFile(path) catch {};
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    var path_buf: [160]u8 = undefined;
+    const path = try testSocketPath(&tmp, &path_buf, "ipc.sock");
 
     var server = IpcServer.init(std.testing.allocator);
     defer server.deinit();
@@ -507,9 +601,10 @@ test "IpcConn: frames larger than the old 4 KiB encode buffer are deliverable (T
 }
 
 test "IpcServer: socket file lands with mode 0660 (T258)" {
-    const path = "/tmp/xmppd-test-ipc-mode.sock";
-    std.fs.cwd().deleteFile(path) catch {};
-    defer std.fs.cwd().deleteFile(path) catch {};
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    var path_buf: [160]u8 = undefined;
+    const path = try testSocketPath(&tmp, &path_buf, "mode.sock");
 
     var server = IpcServer.init(std.testing.allocator);
     try server.listen(path);
@@ -560,8 +655,10 @@ test "IpcServer: peer gate reads cr_groups, not just the effective gid (T258)" {
 }
 
 test "IpcServer: deinit cleans up socket file" {
-    const path = "/tmp/xmppd-test-ipc-cleanup.sock";
-    std.fs.cwd().deleteFile(path) catch {};
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    var path_buf: [160]u8 = undefined;
+    const path = try testSocketPath(&tmp, &path_buf, "cleanup.sock");
 
     var server = IpcServer.init(std.testing.allocator);
     try server.listen(path);
@@ -611,4 +708,66 @@ test "IpcConn: queueSend and flush" {
     const frame = (try protocol.parseFrame(buf[0..n])) orelse return error.NoFrame;
     const msg = try protocol.decode(frame.payload);
     try std.testing.expectEqual(@as(u32, 10), msg.auth_success.conn_id);
+}
+
+/// A cwd-relative socket path inside the test's own tmp dir: it fits
+/// sun_path however deep the checkout is, it never lands in /tmp, and
+/// concurrent suites cannot collide on it. The lock file the server
+/// creates beside it is removed by tmp.cleanup().
+fn testSocketPath(tmp: *const std.testing.TmpDir, buf: []u8, name: []const u8) ![]const u8 {
+    return std.fmt.bufPrint(buf, ".zig-cache/tmp/{s}/{s}", .{ &tmp.sub_path, name });
+}
+
+test "IpcServer: a second listen at a live path is refused, a stale socket is replaced" {
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    var path_buf: [160]u8 = undefined;
+    const path = try testSocketPath(&tmp, &path_buf, "live.sock");
+
+    var first = IpcServer.init(std.testing.allocator);
+    defer first.deinit();
+    try first.listen(path);
+
+    // A second server must not take the live socket out from under the
+    // first: the liveness token is held, so the bind is refused.
+    var second = IpcServer.init(std.testing.allocator);
+    defer second.deinit();
+    try std.testing.expectError(error.AddressInUse, second.listen(path));
+    try std.testing.expect(first.listen_fd >= 0);
+
+    // A socket file nothing listens on (a crashed daemon) is stale and is
+    // replaced, because its token is free.
+    var stale_buf: [160]u8 = undefined;
+    const stale = try testSocketPath(&tmp, &stale_buf, "stale.sock");
+    {
+        const sock = try posix.socket(posix.AF.UNIX, posix.SOCK.STREAM | posix.SOCK.NONBLOCK, 0);
+        defer posix.close(sock);
+        var addr: std.c.sockaddr.un = std.mem.zeroes(std.c.sockaddr.un);
+        addr.family = posix.AF.UNIX;
+        @memcpy(addr.path[0..stale.len], stale);
+        try posix.bind(sock, @ptrCast(&addr), @sizeOf(std.c.sockaddr.un));
+        try posix.listen(sock, 8);
+    }
+    var third = IpcServer.init(std.testing.allocator);
+    defer third.deinit();
+    try third.listen(stale);
+    try std.testing.expect(third.listen_fd >= 0);
+}
+
+test "IpcServer: a non-socket file at the path is refused, never removed" {
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    var path_buf: [160]u8 = undefined;
+    const path = try testSocketPath(&tmp, &path_buf, "notasocket.sock");
+    {
+        const f = try std.fs.cwd().createFile(path, .{});
+        defer f.close();
+        try f.writeAll("not a socket");
+    }
+
+    var server = IpcServer.init(std.testing.allocator);
+    defer server.deinit();
+    try std.testing.expectError(error.AddressInUse, server.listen(path));
+    // The file is still there.
+    _ = try std.fs.cwd().statFile(path);
 }

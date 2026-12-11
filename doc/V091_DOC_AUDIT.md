@@ -1,5 +1,7 @@
 # v0.9.1 documentation audit
 
+Status: point-in-time audit of master 0d4cc3eb. The F7 scope section below predates PR #110; xmppd-s2s pools outbound handshakes. Use doc/ARCHITECTURE.md and CHANGELOG.md for current behavior.
+
 Audit base: master `0d4cc3eb9add7d26de7579b3c11513b259e53152`.
 Scope: root documentation and `doc/` against the implementation merged for
 v0.9.1. Evidence was taken from source reads and the merge history for PRs
@@ -91,14 +93,9 @@ files.
      authentication path.
    - `doc/UPGRADING.md` carries the `(iss, sub)` discovery, linking and
      first-login provisioning procedure that operators must follow.
-4. F7 scope.
-   - `src/config/schema.zig:188-195` marks `handshake_threads`,
-     `handshake_concurrency`, `handshake_queue` and `handshake_timeout_ms`
-     as `used_by = "core"`.
-   - `src/core/c2s/session.zig:2313-2374` admits core C2S STARTTLS work to
-     the pool. In contrast, `src/s2s/main.zig:1483-1486` and
-     `src/s2s/main.zig:3012-3015` continue inbound and outbound s2s TLS
-     handshakes inline in this release.
+4. F7 scope. The handshake-pool keys are used by xmppd-core for c2s STARTTLS
+   and by xmppd-s2s for outbound handshakes; inbound s2s handshakes are
+   inline.
 5. A8 IdP transport and JWKS behavior.
    - `lib/http/client.zig:595-620` resolves through the shared async
      resolver on the request kqueue; `lib/http/client.zig:746-749` selects

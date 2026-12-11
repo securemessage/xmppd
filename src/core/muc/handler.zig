@@ -7,7 +7,7 @@
 //!
 //! ## Entry Points
 //!
-//! Called from server.zig's dispatchStanza/handlePresence when the target
+//! Called from worker/worker.zig's dispatchStanza/handlePresence when the target
 //! domain matches the MUC service domain (conference.{host}).
 //!
 //! - `handleMucPresence` — join (available), part (unavailable)
@@ -727,6 +727,7 @@ pub fn handleMucAdminIq(
             .actor_jid = req_jid,
             .target_nick = target_nick,
             .new_role = new_role_str,
+            .affiliation = session.iq_muc_item_affiliation,
             .iq_id = iq_id,
             .reply_to_worker = server.worker_id,
             .reply_to_token = reply_token,
@@ -750,6 +751,15 @@ pub fn handleMucAdminIq(
 
     if (requester.role != .moderator and requester.affiliation != .admin and requester.affiliation != .owner) {
         sendIqErrorFromRoom(server, session, room_jid, iq_id, "forbidden", changes);
+        return;
+    }
+
+    // Any affiliation change, a ban included, is not implemented: answer the
+    // request instead of applying the role the item may also carry
+    // (XEP-0045 9.1). Checked after the room and the requester so a
+    // non-occupant still gets not-allowed and a missing room item-not-found.
+    if (session.iq_muc_item_affiliation.len > 0) {
+        sendIqErrorFromRoom(server, session, room_jid, iq_id, "feature-not-implemented", changes);
         return;
     }
 
@@ -802,6 +812,12 @@ pub fn handleMucAdminIq(
         if (room.occupants[target_idx]) |*occ| {
             occ.role = .participant;
         }
+    } else {
+        // Any other role, and every affiliation change (a ban included), is
+        // not implemented: answer the request instead of reporting a result
+        // for a change that did not happen.
+        sendIqErrorFromRoom(server, session, room_jid, iq_id, "feature-not-implemented", changes);
+        return;
     }
 
     // Send IQ result
@@ -3025,6 +3041,13 @@ pub fn processRemoteAdminAction(
         return;
     }
 
+    // No affiliation change is implemented: refuse the whole item, role
+    // included, rather than apply half of it (XEP-0045 9.1).
+    if (ev.affiliation.len > 0) {
+        sendIqErrorToRemote(server, ev.room_jid, ev.iq_id, ev.reply_to_worker, ev.reply_to_token, "feature-not-implemented");
+        return;
+    }
+
     // Find target by nick
     const target_idx = room.findByNick(ev.target_nick) orelse {
         sendIqErrorToRemote(server, ev.room_jid, ev.iq_id, ev.reply_to_worker, ev.reply_to_token, "item-not-found");
@@ -3061,6 +3084,12 @@ pub fn processRemoteAdminAction(
         if (room.occupants[target_idx]) |*occ| {
             occ.role = .participant;
         }
+    } else {
+        // Any other role, and every affiliation change (a ban included), is
+        // not implemented: answer the request instead of reporting a result
+        // for a change that did not happen.
+        sendIqErrorToRemote(server, ev.room_jid, ev.iq_id, ev.reply_to_worker, ev.reply_to_token, "feature-not-implemented");
+        return;
     }
 
     // Send IQ result back to requester
@@ -3114,11 +3143,9 @@ pub fn processRemoteMamQuery(
     const start_ts = if (ev.start.len > 0) parseTs(ev.start) else null;
     const end_ts = if (ev.end_field.len > 0) parseTs(ev.end_field) else null;
 
-    // RSM params travel with the query (T112); same defaults as the local path.
-    const max: u32 = if (ev.max.len > 0)
-        std.fmt.parseInt(u32, ev.max, 10) catch 50
-    else
-        50;
+    // RSM params travel with the query (T112); same defaults and clamp as the
+    // local path.
+    const max: u32 = mam_handler.parseMax(ev.max);
 
     const query = mam_handler.MamQuery{
         .iq_id = ev.iq_id,
@@ -4651,4 +4678,53 @@ test "R-385: a full buffer on a deliverable stanza still flags overflow teardown
 
     try std.testing.expect(session.sm_overflow);
     try std.testing.expectEqual(drops_before, delivery_queue.oversize_queue_drops.load(.monotonic));
+}
+
+test "MUC admin: an affiliation change answers feature-not-implemented" {
+    var server: Server = undefined;
+    try server.init("localhost", "127.0.0.1", 0, std.testing.allocator);
+    defer server.deinit();
+    var reg = RoomRegistry.init(std.testing.allocator);
+    defer reg.deinit();
+    server.room_registry = &reg;
+    server.muc_host = "conference.localhost";
+
+    const room = try reg.createRoom("room@conference.localhost", .{ .persistent = false });
+    _ = try room.addOccupant("mod", "mod@localhost/x", "mod@localhost", st(0, 1), 0, .moderator, .owner);
+    _ = try room.addOccupant("vic", "vic@localhost/y", "vic@localhost", st(1, 1), 0, .participant, .none);
+
+    const allocator = std.testing.allocator;
+    const session = try allocator.create(Session);
+    defer allocator.destroy(session);
+    session.init(-1, 0, server.server_host, false, allocator);
+    defer session.deinit();
+    session.stream.setBoundJid(.{ .local = "mod", .domain = "localhost", .resource = "x" });
+
+    var scratch: [16]std.posix.Kevent = undefined;
+    var changes = ChangeList.init(&scratch);
+
+    // The canonical XEP-0045 9.1 ban: an <item> with an affiliation and no
+    // nick. It used to be answered bad-request (the attribute was never
+    // parsed); it must be answered feature-not-implemented, with no state
+    // change.
+    session.iq_roster_item_jid = "";
+    session.iq_roster_item_sub = "";
+    session.iq_muc_item_affiliation = "outcast";
+    handleMucAdminIq(&server, session, "room", "ban1", &changes);
+
+    try std.testing.expectEqual(@as(usize, 2), room.occupant_count);
+    const ob = &session.conn.outbox;
+    try std.testing.expect(std.mem.indexOf(u8, ob.ring[ob.head..][0..ob.used], "feature-not-implemented") != null);
+
+    // An item that carries both a role and an affiliation is refused too:
+    // the role must not be applied while the affiliation is dropped. The
+    // target is another occupant, so a role-only path would have kicked it.
+    session.iq_roster_item_jid = "vic";
+    session.iq_roster_item_sub = "none";
+    session.iq_muc_item_affiliation = "outcast";
+    handleMucAdminIq(&server, session, "room", "ban2", &changes);
+    try std.testing.expectEqual(@as(usize, 2), room.occupant_count);
+    try std.testing.expect(room.findByNick("vic") != null);
+    const ob2 = &session.conn.outbox;
+    try std.testing.expect(std.mem.indexOf(u8, ob2.ring[ob2.head..][0..ob2.used], "feature-not-implemented") != null);
 }

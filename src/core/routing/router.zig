@@ -3,7 +3,6 @@
 //! Routes accumulated stanzas to target session(s) via SessionMap lookup,
 //! handles cross-thread MPSC delivery, S2S federation forwarding, message
 //! archiving (XEP-0313), offline storage, and carbon copies (XEP-0280).
-//! Extracted from server.zig as part of T51 decomposition.
 //!
 //! ## Entry Points
 //!

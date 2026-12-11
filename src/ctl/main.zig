@@ -35,6 +35,7 @@ const ipc_protocol = @import("ipc_protocol");
 const precis = @import("precis_username");
 const conf = @import("conf");
 const schema = @import("schema");
+const procinfo = @import("procinfo");
 
 threadlocal var ctl_precis_scratch: precis.Scratch = undefined;
 const backend_mod = @import("backend");
@@ -170,7 +171,9 @@ pub fn main() !void {
 
         // Resolve password: --password > --password-file > interactive prompt
         var pass_buf: [256]u8 = undefined;
+        defer std.crypto.secureZero(u8, &pass_buf);
         var file_buf: [256]u8 = undefined;
+        defer std.crypto.secureZero(u8, &file_buf);
         const password = blk: {
             if (cli_password) |p| {
                 break :blk p;
@@ -180,6 +183,18 @@ pub fn main() !void {
                     return error.InvalidArgs;
                 };
                 defer f.close();
+                // The prompt accepts up to 256 bytes, so a file of exactly
+                // that size (255 characters and a newline) must be accepted
+                // too: size the file first instead of inferring from a full
+                // buffer.
+                const size = f.stat() catch {
+                    printErr("cannot stat password file\n");
+                    return error.InvalidArgs;
+                };
+                if (size.size > file_buf.len) {
+                    printErr("password file exceeds 256 bytes\n");
+                    return error.InvalidArgs;
+                }
                 const n = f.read(&file_buf) catch {
                     printErr("cannot read password file\n");
                     return error.InvalidArgs;
@@ -198,6 +213,7 @@ pub fn main() !void {
                 }
                 // Confirm
                 var confirm_buf: [256]u8 = undefined;
+                defer std.crypto.secureZero(u8, &confirm_buf);
                 const confirm = readPassword("Confirm password: ", &confirm_buf) catch return error.InvalidArgs;
                 if (!std.mem.eql(u8, p, confirm)) {
                     printErr("passwords do not match\n");
@@ -223,7 +239,7 @@ pub fn main() !void {
         printOut("User ");
         printOut(jid);
         printOut(" created.\n");
-        signalAuthDaemon();
+        signalAuthDaemon(run_dir);
     } else if (std.mem.eql(u8, command, "deluser")) {
         if (pos.len < 2) {
             printErr("deluser requires a JID argument\n");
@@ -243,7 +259,7 @@ pub fn main() !void {
         printOut("User ");
         printOut(jid);
         printOut(" removed.\n");
-        signalAuthDaemon();
+        signalAuthDaemon(run_dir);
     } else if (std.mem.eql(u8, command, "passwd")) {
         if (pos.len < 2) {
             printErr("passwd requires a JID argument\n");
@@ -253,9 +269,17 @@ pub fn main() !void {
         const username = extractLocal(jid);
 
         var pass_buf: [256]u8 = undefined;
-        const password = try readPassword("New password: ", &pass_buf);
+        defer std.crypto.secureZero(u8, &pass_buf);
+        const password = readPassword("New password: ", &pass_buf) catch {
+            printErr("password must be 1..256 bytes\n");
+            return error.InvalidArgs;
+        };
         var confirm_buf: [256]u8 = undefined;
-        const confirm = try readPassword("Confirm password: ", &confirm_buf);
+        defer std.crypto.secureZero(u8, &confirm_buf);
+        const confirm = readPassword("Confirm password: ", &confirm_buf) catch {
+            printErr("password must be 1..256 bytes\n");
+            return error.InvalidArgs;
+        };
         if (!std.mem.eql(u8, password, confirm)) {
             printErr("passwords do not match\n");
             return error.InvalidArgs;
@@ -272,7 +296,7 @@ pub fn main() !void {
         printOut("Password changed for ");
         printOut(jid);
         printOut(".\n");
-        signalAuthDaemon();
+        signalAuthDaemon(run_dir);
     } else if (std.mem.eql(u8, command, "listusers")) {
         const users = try store.listUsers(allocator);
         defer {
@@ -303,7 +327,7 @@ pub fn main() !void {
         printOut("Account ");
         printOut(jid);
         printOut(" locked.\n");
-        signalAuthDaemon();
+        signalAuthDaemon(run_dir);
     } else if (std.mem.eql(u8, command, "unlock")) {
         if (pos.len < 2) {
             printErr("unlock requires a JID argument\n");
@@ -319,7 +343,7 @@ pub fn main() !void {
         printOut("Account ");
         printOut(jid);
         printOut(" unlocked.\n");
-        signalAuthDaemon();
+        signalAuthDaemon(run_dir);
     } else if (std.mem.eql(u8, command, "invite")) {
         if (pos.len < 2) {
             printErr("invite requires a subcommand: create, list, revoke\n");
@@ -329,8 +353,8 @@ pub fn main() !void {
 
         if (std.mem.eql(u8, subcmd, "create")) {
             // --max-uses and --expires are schema options now; an explicit
-            // --expires keeps the old absolute-deadline semantics and no
-            // flag means no expiry.
+            // --expires is an absolute deadline from now, and no flag means
+            // no expiry.
             const max_uses = v.ctl.max_uses;
             const expires: u32 = if (loaded.provenanceOf("ctl", "expires_hours") == .cli) blk: {
                 const now: u32 = @intCast(@as(u64, @bitCast(std.time.timestamp())) & 0xFFFFFFFF);
@@ -1025,12 +1049,16 @@ fn readPassword(prompt: []const u8, out: *[256]u8) ![]const u8 {
 
     // Read one byte at a time until newline (handles piped input correctly)
     var len: usize = 0;
-    while (len < out.len) {
+    while (true) {
         var byte: [1]u8 = undefined;
         const n = posix.read(stdin_fd, &byte) catch return error.ReadFailed;
         if (n == 0) break; // EOF
         if (byte[0] == '\n') break;
         if (byte[0] == '\r') continue;
+        // A password longer than the buffer is refused, never truncated: the
+        // account would otherwise be created with a prefix the operator does
+        // not know is only part of the password.
+        if (len == out.len) return error.PasswordTooLong;
         out[len] = byte[0];
         len += 1;
     }
@@ -1040,17 +1068,79 @@ fn readPassword(prompt: []const u8, out: *[256]u8) ![]const u8 {
     return out[0..len];
 }
 
-/// Try to send SIGHUP to xmppd-auth if a PID file exists.
-fn signalAuthDaemon() void {
-    const pid_path = "/var/run/xmppd/auth.pid";
+/// The daemons an auth pid file may name. The basename comes from the file
+/// itself, so it is checked against this list rather than trusted: a stale
+/// or forged file must not make xmppctl signal some other process.
+fn isAuthDaemonBase(base: []const u8) bool {
+    return std.mem.eql(u8, base, "xmppd-auth") or std.mem.eql(u8, base, "xmppd-auth-oidc");
+}
+
+/// One "PID START_SECONDS COMMBASE" pid-file line (src/master/procinfo.zig).
+const PidLine = struct { pid: posix.pid_t, start_sec: i64, base: []const u8 };
+
+fn parsePidLine(line: []const u8) ?PidLine {
+    var fields = std.mem.tokenizeScalar(u8, line, ' ');
+    const pid_field = fields.next() orelse return null;
+    const start_field = fields.next() orelse return null;
+    const base = fields.next() orelse return null;
+    const pid = std.fmt.parseInt(posix.pid_t, pid_field, 10) catch return null;
+    const start_sec = std.fmt.parseInt(i64, start_field, 10) catch return null;
+    return .{ .pid = pid, .start_sec = start_sec, .base = base };
+}
+
+/// Signal xmppd-auth that the accounts may have changed, so it drops its
+/// credential cache. Pid numbers recycle, so the recorded start time and
+/// command name must match a live auth daemon before anything is signalled
+/// (T259); SIGHUP's default action terminates the process.
+fn signalAuthDaemon(run_dir: []const u8) void {
+    var path_buf: [std.fs.max_path_bytes]u8 = undefined;
+    const pid_path = std.fmt.bufPrint(&path_buf, "{s}/auth.pid", .{run_dir}) catch {
+        printErr("cannot build the auth pid path\n");
+        return;
+    };
     const file = std.fs.cwd().openFile(pid_path, .{}) catch return;
     defer file.close();
 
-    var buf: [32]u8 = undefined;
+    var buf: [80]u8 = undefined;
     const n = file.read(&buf) catch return;
-    const trimmed = std.mem.trim(u8, buf[0..n], " \t\r\n");
-    const pid = std.fmt.parseInt(posix.pid_t, trimmed, 10) catch return;
-    _ = std.c.kill(pid, posix.SIG.HUP);
+    const line = parsePidLine(std.mem.trim(u8, buf[0..n], " \t\r\n")) orelse {
+        printErr("auth.pid is not a PID START_SECONDS COMMBASE line; not signalling\n");
+        return;
+    };
+    if (!isAuthDaemonBase(line.base)) {
+        printErr("auth.pid does not name an auth daemon; not signalling\n");
+        return;
+    }
+    if (!procinfo.procMatchesIdentity(line.pid, line.base, line.start_sec)) {
+        printErr("auth.pid does not name a live auth daemon; its credential cache may stay stale for 30 s\n");
+        return;
+    }
+    if (std.c.kill(line.pid, posix.SIG.HUP) != 0) {
+        printErr("cannot signal the auth daemon; its credential cache may stay stale for 30 s\n");
+    }
+}
+
+test "xmppctl: the auth pid line is parsed and the identity is checked" {
+    const parsed = parsePidLine("1234 1700000000 xmppd-auth") orelse return error.NoParse;
+    try std.testing.expectEqual(@as(posix.pid_t, 1234), parsed.pid);
+    try std.testing.expectEqual(@as(i64, 1_700_000_000), parsed.start_sec);
+    try std.testing.expectEqualStrings("xmppd-auth", parsed.base);
+
+    try std.testing.expect(parsePidLine("1234 1700000000") == null);
+    try std.testing.expect(parsePidLine("not-a-pid 1700000000 xmppd-auth") == null);
+    try std.testing.expect(parsePidLine("1234 not-a-time xmppd-auth") == null);
+
+    try std.testing.expect(isAuthDaemonBase("xmppd-auth"));
+    try std.testing.expect(isAuthDaemonBase("xmppd-auth-oidc"));
+    try std.testing.expect(!isAuthDaemonBase("xmppd-core"));
+
+    // The test process is live: its own start time and comm match, and a
+    // wrong basename or start time does not.
+    const pid = std.c.getpid();
+    const start = procinfo.childStartSec(pid) orelse return error.NoKinfo;
+    try std.testing.expect(procinfo.procMatchesIdentity(pid, "xmppctl", start));
+    try std.testing.expect(!procinfo.procMatchesIdentity(pid, "xmppd-auth", start));
+    try std.testing.expect(!procinfo.procMatchesIdentity(pid, "xmppctl", start + 1));
 }
 
 fn printOut(msg: []const u8) void {
@@ -1076,7 +1166,10 @@ fn tryIpcCommand(
     password_file: ?[]const u8,
 ) bool {
     // Connect to auth daemon (blocking)
-    const sock = posix.socket(posix.AF.UNIX, posix.SOCK.STREAM, 0) catch return false;
+    const sock = posix.socket(posix.AF.UNIX, posix.SOCK.STREAM, 0) catch |err| {
+        log.info("auth IPC socket unavailable ({s}); using the store directly", .{@errorName(err)});
+        return false;
+    };
     defer posix.close(sock);
 
     var addr: std.c.sockaddr.un = std.mem.zeroes(std.c.sockaddr.un);
@@ -1084,7 +1177,10 @@ fn tryIpcCommand(
     if (socket_path.len >= addr.path.len) return false;
     @memcpy(addr.path[0..socket_path.len], socket_path);
 
-    posix.connect(sock, @ptrCast(&addr), @sizeOf(std.c.sockaddr.un)) catch return false;
+    posix.connect(sock, @ptrCast(&addr), @sizeOf(std.c.sockaddr.un)) catch |err| {
+        log.info("auth daemon not reachable on {s} ({s}); using the store directly", .{ socket_path, @errorName(err) });
+        return false;
+    };
 
     if (cmd_args.len < 2) {
         printErr(command);

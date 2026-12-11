@@ -1,4 +1,7 @@
-//! # INI Config Parser — Shared configuration for all xmppd daemons
+//! # INI Config Parser: legacy loader retained for its test suite
+//!
+//! The daemons load configuration through lib/conf and src/config/schema.zig.
+//! This parser is built only as a test root; no daemon imports it.
 //!
 //! Minimal INI-style config parser supporting:
 //! - `[section]` headers
