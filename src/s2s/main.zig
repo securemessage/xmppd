@@ -1742,6 +1742,13 @@ pub fn main() !void {
 fn handleInboundReadable(daemon: *S2sDaemon, batch: *ChangeList, slot: usize) void {
     const session = daemon.getInbound(slot) orelse return;
 
+    // A read that needs writable progress belongs to the writable pass, which
+    // clears the state and re-drives this function. Retrying it here would run
+    // the receive driver on the wrong readiness direction and stage another
+    // writable arm; the gate reads live state, so it also holds for a readable
+    // event already in this batch, before or after the writable one.
+    if (session.read_retry == .write) return;
+
     // If TLS handshake is in progress, drive it instead of parsing XML
     if (session.isTlsHandshaking()) {
         continueTlsHandshake(daemon, batch, slot, session);
@@ -3089,10 +3096,18 @@ fn armInboundWriteRetry(daemon: *S2sDaemon, batch: *ChangeList, slot: usize, ses
 
 /// A TLS read that wanted output progress wakes on the same writable edge as
 /// an outbox retry. The edge is one-shot because an idle writable socket is
-/// otherwise a permanent readiness source.
+/// otherwise a permanent readiness source, and read interest is held off for
+/// the wait: with output blocked, a level-triggered read edge would wake the
+/// loop on every pass for a read that cannot run. Writable dispatch clears
+/// the state and re-enables reads once the re-drive no longer needs output.
 fn armInboundReadRetry(daemon: *S2sDaemon, batch: *ChangeList, slot: usize, session: *S2sSession) bool {
     batch.addWriteOnce(session.fd, INBOUND_UDATA_BASE + slot) catch {
         log.warn("inbound S2S id={d}: read retry arm failed; closing session", .{slot});
+        daemon.closeInbound(batch, slot);
+        return false;
+    };
+    batch.disableRead(session.fd) catch {
+        log.warn("inbound S2S id={d}: read retry hold failed; closing session", .{slot});
         daemon.closeInbound(batch, slot);
         return false;
     };
@@ -3150,6 +3165,19 @@ fn handleInboundWritable(daemon: *S2sDaemon, batch: *ChangeList, slot: usize) vo
         handleInboundReadable(daemon, batch, slot);
         if (daemon.getInbound(slot) == null) return;
         if (session.read_retry == .write) return;
+        // The wait held read interest off. A DANE lookup started by the
+        // re-drive holds it too and its completion lifts that one; the two
+        // waits never overlap, because no receive runs while a lookup pends.
+        // A lost EV_ENABLE strands the session with reads disabled forever
+        // (L5): close rather than lie.
+        if (!session.dane_lookup_pending) {
+            batch.enableRead(session.fd) catch {
+                daemon.inbound_kevent_closes += 1;
+                log.warn("inbound S2S id={d}: kevent read re-enable failed after a read retry; closing session", .{slot});
+                daemon.closeInbound(batch, slot);
+                return;
+            };
+        }
     }
 
     // If TLS handshake wants to write, drive the handshake
@@ -6236,18 +6264,50 @@ test "S2sDaemon: a TLS read wanting writable progress arms the writable retry" {
 
     try std.testing.expect(daemon.getInbound(1) == in1.session);
     try std.testing.expectEqual(session_mod.ReadRetryState.write, in1.session.read_retry);
-    try std.testing.expectEqual(@as(usize, 1), cl.count());
+    // One one-shot writable edge for the retry, and read interest held off
+    // for the wait.
+    try std.testing.expectEqual(@as(usize, 2), cl.count());
     const ev = cl.slice()[0];
     try std.testing.expect(ev.filter == std.c.EVFILT.WRITE);
     try std.testing.expect(ev.flags & std.c.EV.ONESHOT != 0);
+    const hold = cl.slice()[1];
+    try std.testing.expect(hold.filter == std.c.EVFILT.READ);
+    try std.testing.expect(hold.flags & std.c.EV.DISABLE != 0);
+
+    // Ordinary readable dispatch must not retry a read the writable pass
+    // owns: no receive attempt on the wrong readiness direction and no new
+    // writable registration, however often the read edge wakes the loop.
+    cl.reset();
+    handleInboundReadable(&daemon, &cl, 1);
+    try std.testing.expectEqual(@as(usize, 0), cl.count());
+    try std.testing.expectEqual(session_mod.ReadRetryState.write, in1.session.read_retry);
 
     // A producer answering during this window must not reach the transport
     // before the pending read is retried: the dialback answer stays queued
-    // for the writable pass that owns the read retry.
+    // for the writable pass that owns the read retry, which also stages
+    // nothing while that pass is pending.
     const attempts_before_producer = in1.session.write_flush_attempts;
     answerDbResultInvalid(&daemon, &cl, in1.session, "them.example", "them.example");
     try std.testing.expectEqual(attempts_before_producer, in1.session.write_flush_attempts);
     try std.testing.expect(in1.session.hasPendingWrite());
+    try std.testing.expectEqual(@as(usize, 0), cl.count());
+
+    // Both events in one batch: a readable that arrives while the writable
+    // pass owns the retry stays gated, before or after that writable, and
+    // only the writable pass clears the state and invokes the receive
+    // driver. Output is still blocked here, so each writable re-drive stalls
+    // again and re-arms.
+    handleInboundReadable(&daemon, &cl, 1);
+    try std.testing.expectEqual(@as(usize, 0), cl.count());
+    handleInboundWritable(&daemon, &cl, 1);
+    try std.testing.expectEqual(session_mod.ReadRetryState.write, in1.session.read_retry);
+    const staged_after_writable = cl.count();
+    try std.testing.expectEqual(@as(usize, 2), staged_after_writable);
+    try std.testing.expect(cl.slice()[0].filter == std.c.EVFILT.WRITE);
+    try std.testing.expect(cl.slice()[1].filter == std.c.EVFILT.READ);
+    try std.testing.expect(cl.slice()[1].flags & std.c.EV.DISABLE != 0);
+    handleInboundReadable(&daemon, &cl, 1);
+    try std.testing.expectEqual(staged_after_writable, cl.count());
 
     // Once output space exists, the writable pass re-drives the read first.
     // The connect-state SSL_read can then send its ClientHello and returns to
@@ -6271,10 +6331,17 @@ test "S2sDaemon: a TLS read wanting writable progress arms the writable retry" {
     // The answer's single flush attempt belongs to this pass, after the read
     // re-drive. It stays queued: a connect-state connection cannot put
     // application data on the wire before the handshake completes, so the
-    // re-drive arms one writable edge for the outbox instead.
+    // re-drive arms one writable edge for the outbox. The retry's read hold
+    // is lifted after it, now that the re-drive no longer needs output.
     try std.testing.expectEqual(attempts_before_producer + 1, in1.session.write_flush_attempts);
     try std.testing.expect(in1.session.hasPendingWrite());
-    try std.testing.expectEqual(@as(usize, 1), cl.count());
+    try std.testing.expectEqual(@as(usize, 2), cl.count());
+    const outbox_arm = cl.slice()[0];
+    try std.testing.expect(outbox_arm.filter == std.c.EVFILT.WRITE);
+    try std.testing.expect(outbox_arm.flags & std.c.EV.ONESHOT != 0);
+    const lifted = cl.slice()[1];
+    try std.testing.expect(lifted.filter == std.c.EVFILT.READ);
+    try std.testing.expect(lifted.flags & std.c.EV.ENABLE != 0);
 }
 
 test "S2sDaemon: a post-SASL empty receive returns to kqueue readiness" {
