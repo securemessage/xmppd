@@ -30,7 +30,7 @@ pub fn text(w: *std.Io.Writer, arena: Allocator, ctx: Context) !void {
     try waiversText(w, ctx.findings);
     try exemptText(w, ctx.findings);
     try generatedText(w, ctx.findings);
-    try ambiguityText(w, ctx.findings);
+    try unprovenText(w, ctx.findings);
     try summaryText(w, arena, ctx);
     try debtText(w, arena, ctx);
 }
@@ -99,15 +99,27 @@ fn generatedText(w: *std.Io.Writer, findings: []const Finding) !void {
     }
 }
 
-fn ambiguityText(w: *std.Io.Writer, findings: []const Finding) !void {
+fn unprovenText(w: *std.Io.Writer, findings: []const Finding) !void {
     var any = false;
     for (findings) |f| {
-        if (f.metric != .ambiguous) continue;
-        if (!any) try w.print("\nAmbiguous declaration identities (no cross-tree match, listed every run):\n", .{});
+        if (f.metric != .unproven) continue;
+        if (!any) try w.print("\nUnproven declaration identities (matched by exact content only, listed every run):\n", .{});
         any = true;
         const note = if (f.status == .new) "  NEW" else "";
-        try w.print("  {s}:{d} {s}: {s}{s}\n", .{ f.path, f.line, f.name, f.reason orelse "", note });
+        try w.print("  {s}:{d} {s}", .{ f.path, f.line, f.name });
+        try countNote(w, f);
+        try w.print(": {s}{s}\n", .{ f.reason orelse "", note });
     }
+}
+
+/// ` (2 declarations, was 1)` for an unproven-identity group, when the
+/// count is not simply one in each tree.
+fn countNote(w: *std.Io.Writer, f: Finding) !void {
+    const was = f.base_value orelse f.value;
+    if (f.value == 1 and was == 1) return;
+    try w.print(" ({d} declaration{s}", .{ f.value, if (f.value == 1) "" else "s" });
+    if (was != f.value) try w.print(", was {d}", .{was});
+    try w.print(")", .{});
 }
 
 fn triggeredText(w: *std.Io.Writer, arena: Allocator, ctx: Context) !void {
@@ -124,10 +136,10 @@ fn triggeredText(w: *std.Io.Writer, arena: Allocator, ctx: Context) !void {
             try w.print("  [soft] new generated file skipped: {s}\n", .{f.path});
             continue;
         }
-        if (f.metric == .ambiguous) {
-            try w.print("  [soft] {s} identity ambiguity: {s}:{d} {s}: {s}\n", .{
-                @tagName(f.status), f.path, f.line, f.name, f.reason orelse "",
-            });
+        if (f.metric == .unproven) {
+            try w.print("  [soft] {s} unproven identity: {s}:{d} {s}", .{ @tagName(f.status), f.path, f.line, f.name });
+            try countNote(w, f);
+            try w.print(": {s}\n", .{f.reason orelse ""});
             continue;
         }
         try w.print("  [{s}] {s} {s}: {s}", .{ @tagName(f.level), @tagName(f.status), f.metric.label(), f.path });
@@ -152,7 +164,7 @@ fn widthDetail(w: *std.Io.Writer, arena: Allocator, ctx: Context, level: compare
 fn waiversText(w: *std.Io.Writer, findings: []const Finding) !void {
     var any = false;
     for (findings) |f| {
-        if (f.metric == .exempt or f.metric == .ambiguous) continue;
+        if (f.metric == .exempt or f.metric == .unproven) continue;
         const reason = f.reason orelse continue;
         if (!any) try w.print("\nWaivers (`quality: allow`):\n", .{});
         any = true;
@@ -272,10 +284,10 @@ pub fn markdown(w: *std.Io.Writer, arena: Allocator, ctx: Context, run_url: []co
             try w.print("| soft | new | generated file skipped | `{s}` | | | |\n", .{f.path});
             continue;
         }
-        if (f.metric == .ambiguous) {
-            try w.print("| soft | {s} | identity ambiguity | `{s}:{d}` `{s}` | {s} | | |\n", .{
-                @tagName(f.status), f.path, f.line, f.name, f.reason orelse "",
-            });
+        if (f.metric == .unproven) {
+            try w.print("| soft | {s} | unproven identity | `{s}:{d}` `{s}`", .{ @tagName(f.status), f.path, f.line, f.name });
+            try countNote(w, f);
+            try w.print(" | {s} | | |\n", .{f.reason orelse ""});
             continue;
         }
         try w.print("| {s} | {s} | {s} | `{s}", .{ @tagName(f.level), @tagName(f.status), f.metric.label(), f.path });
@@ -294,7 +306,7 @@ pub fn markdown(w: *std.Io.Writer, arena: Allocator, ctx: Context, run_url: []co
 fn waiversMarkdown(w: *std.Io.Writer, findings: []const Finding) !void {
     var any = false;
     for (findings) |f| {
-        if (f.metric == .exempt or f.metric == .ambiguous) continue;
+        if (f.metric == .exempt or f.metric == .unproven) continue;
         const reason = f.reason orelse continue;
         if (!any) try w.print("\n**Waivers in force**\n\n", .{});
         any = true;

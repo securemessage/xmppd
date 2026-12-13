@@ -3,10 +3,11 @@
 //!
 //! Lengths count lines that hold code: comments, doc comments, blank lines
 //! and test blocks do not count. A function that returns `type` is a type
-//! constructor, so its methods are measured instead. A method's name is
-//! qualified by its container chain (`A.step`, `Outer.Inner.m`), so
-//! same-named methods in different containers never share an identity.
-//! Generated files are skipped by explicit path (`generated_paths`); no
+//! constructor, so its methods are measured instead. A function's name is
+//! its container chain (`Outer.Inner.step`), and it is proven only when
+//! every step from the file root is a construction the analyzer resolves
+//! (see `Walk`); a function beneath anything else gets a display name and
+//! is marked unproven. Generated files are skipped by explicit path (`generated_paths`); no
 //! header text turns measurement off, so a skip is always a reviewable edit
 //! to the list. Nesting counts block braces only; struct, array and
 //! container literals are not blocks. Code in `foo_test.zig` counts toward
@@ -68,12 +69,15 @@ pub const FnStat = struct {
     depth: u32,
     locals: u32,
     waivers: Waivers = .{},
-    /// Hash of the body's token text: identifies a function moved to another
-    /// file even when the destination already defines the same name.
+    /// Hash of the body's token text: pairs byte-identical bodies across
+    /// trees, wherever they sit.
     body_hash: u64 = 0,
-    /// The qualified name contains a token-order ordinal component: sound
-    /// for measuring within one snapshot, never cross-tree identity.
-    positional: bool = false,
+    /// The name was reached from the file root through transparent steps
+    /// only (see `Walk`). An unproven name is for display: it never matches
+    /// across trees by identity or by name.
+    proven: bool = true,
+    /// For an unproven name: the construct that blocked the proof.
+    unproven_reason: []const u8 = "",
 };
 
 pub const FileStat = struct {
@@ -154,18 +158,13 @@ const LineMap = struct {
     }
 };
 
-/// A named scope that can hold functions: a container assigned to a
-/// declaration (`const A = struct { ... }`, parenthesized initializers
-/// unwrapped), or a function whose body holds local types (a type
-/// constructor). Spans are token ranges. `positional` marks a scope that
-/// was told apart from same-named siblings by a token-order ordinal: its
-/// name disambiguates within this snapshot but is not stable identity
-/// across insertion or reordering.
+/// A named span that encloses an unproven function, for its display name:
+/// a declaration's initializer of any shape, or a function. Spans are
+/// token ranges.
 const Scope = struct {
     name: []const u8,
     first: Ast.TokenIndex,
     last: Ast.TokenIndex,
-    positional: bool = false,
 };
 
 /// Everything the per-function measurement needs about one parsed file.
@@ -177,7 +176,9 @@ const FileCtx = struct {
     tests: []const TokenRange,
     /// Main tokens of every local or nested var/const declaration, sorted.
     locals: []const Ast.TokenIndex,
-    /// Named scopes anywhere in the file, for method qualification.
+    /// Proven identities and the nodes the walk declined to enter.
+    walk: *const Walk,
+    /// Named scopes around unproven functions, for display names.
     scopes: []const Scope,
 };
 
@@ -305,14 +306,18 @@ pub fn analyzeSource(
 
     const map = try LineMap.init(arena, source);
     markTokens(&tree, map);
+    var walk: Walk = .{ .arena = arena, .tree = &tree };
+    for (tree.rootDecls()) |member| try walk.member(member, "");
+    const tests = try collectTests(arena, &tree, map);
     const ctx: FileCtx = .{
         .tree = &tree,
         .map = map,
         .source = source,
         .path = path,
-        .tests = try collectTests(arena, &tree, map),
+        .tests = tests,
         .locals = try collectLocals(arena, &tree),
-        .scopes = try collectScopes(arena, &tree),
+        .walk = &walk,
+        .scopes = try collectScopes(arena, &tree, try unprovenFns(arena, &tree, &walk, tests)),
     };
     try collectFns(arena, &ctx, fns);
     try countLines(arena, &stat, map, source, limits.columns);
@@ -331,56 +336,195 @@ fn isGenerated(path: []const u8) bool {
     return false;
 }
 
-/// Every named scope in the file: containers assigned to a declaration, and
-/// functions (a type constructor's methods qualify through it). Containment
-/// is decided by token spans, so nesting depth does not matter.
-fn collectScopes(arena: Allocator, tree: *const Ast) ![]const Scope {
-    var scopes: std.ArrayList(Scope) = .empty;
+/// The structural walk that proves identities. From the file root it
+/// follows only transparent steps: `const NAME = <container>` (any number
+/// of parentheses), `fn NAME`, and inside a function body its top-level
+/// container declarations and its single top-level `return <container>`,
+/// which adds no name (`Ring.push`). Every other node is declined without
+/// being entered, so a function beneath any construct the walk does not
+/// recognize, including shapes it has never seen, stays unproven.
+const Walk = struct {
+    arena: Allocator,
+    tree: *const Ast,
+    /// fn_decl node to its proven qualified name.
+    proven: std.AutoHashMapUnmanaged(Ast.Node.Index, []const u8) = .empty,
+    /// Nodes declined; disjoint, because a declined node is never entered.
+    declined: std.ArrayList(TokenRange) = .empty,
+
+    fn member(w: *Walk, node: Ast.Node.Index, chain: []const u8) Allocator.Error!void {
+        switch (w.tree.nodeTag(node)) {
+            .fn_decl => try w.function(node, chain),
+            .global_var_decl, .local_var_decl, .simple_var_decl, .aligned_var_decl => {
+                try w.varDecl(node, chain);
+            },
+            // Functions inside tests are not measured.
+            .test_decl => {},
+            else => try w.decline(node),
+        }
+    }
+
+    fn container(w: *Walk, node: Ast.Node.Index, chain: []const u8) Allocator.Error!void {
+        var buf: [2]Ast.Node.Index = undefined;
+        const decl = w.tree.fullContainerDecl(&buf, node) orelse return w.decline(node);
+        for (decl.ast.members) |m| try w.member(m, chain);
+    }
+
+    fn varDecl(w: *Walk, node: Ast.Node.Index, chain: []const u8) Allocator.Error!void {
+        const tree = w.tree;
+        const decl = tree.fullVarDecl(node) orelse return w.decline(node);
+        const init = decl.ast.init_node.unwrap() orelse return;
+        const inner = unwrapGroups(tree, init);
+        const name_token = decl.ast.mut_token + 1;
+        const named = tree.tokenTag(decl.ast.mut_token) == .keyword_const and
+            tree.tokenTag(name_token) == .identifier;
+        if (!named or !isContainer(tree, inner)) return w.decline(init);
+        try w.container(inner, try joinName(w.arena, chain, tree.tokenSlice(name_token)));
+    }
+
+    fn function(w: *Walk, node: Ast.Node.Index, chain: []const u8) Allocator.Error!void {
+        const tree = w.tree;
+        var buf: [1]Ast.Node.Index = undefined;
+        const proto = tree.fullFnProto(&buf, node) orelse return w.decline(node);
+        const name_token = proto.name_token orelse return w.decline(node);
+        const name = try joinName(w.arena, chain, tree.tokenSlice(name_token));
+        try w.proven.put(w.arena, node, name);
+        const body = tree.nodeData(node).node_and_node[1];
+        var stmt_buf: [2]Ast.Node.Index = undefined;
+        const stmts = tree.blockStatements(&stmt_buf, body) orelse return w.decline(body);
+        var returns: usize = 0;
+        for (stmts) |s| returns += @intFromBool(returnedContainer(tree, s) != null);
+        for (stmts) |s| try w.statement(s, name, returns == 1);
+    }
+
+    fn statement(
+        w: *Walk,
+        node: Ast.Node.Index,
+        chain: []const u8,
+        single_return: bool,
+    ) Allocator.Error!void {
+        switch (w.tree.nodeTag(node)) {
+            .local_var_decl, .simple_var_decl, .aligned_var_decl => return w.varDecl(node, chain),
+            else => {},
+        }
+        const returned = returnedContainer(w.tree, node) orelse return w.decline(node);
+        if (!single_return) return w.decline(node);
+        try w.container(returned, chain);
+    }
+
+    fn decline(w: *Walk, node: Ast.Node.Index) Allocator.Error!void {
+        const range: TokenRange = .{
+            .first = w.tree.firstToken(node),
+            .last = w.tree.lastToken(node),
+        };
+        try w.declined.append(w.arena, range);
+    }
+};
+
+fn joinName(arena: Allocator, chain: []const u8, name: []const u8) Allocator.Error![]const u8 {
+    if (chain.len == 0) return name;
+    return std.fmt.allocPrint(arena, "{s}.{s}", .{ chain, name });
+}
+
+/// A parenthesized expression is transparent: unwrap any nesting.
+fn unwrapGroups(tree: *const Ast, node: Ast.Node.Index) Ast.Node.Index {
+    var inner = node;
+    while (tree.nodeTag(inner) == .grouped_expression) {
+        inner = tree.nodeData(inner).node_and_token[0];
+    }
+    return inner;
+}
+
+/// Any struct, enum, union (tagged or not) or opaque type expression.
+fn isContainer(tree: *const Ast, node: Ast.Node.Index) bool {
+    if (tree.nodeTag(node) == .root) return false;
+    var buf: [2]Ast.Node.Index = undefined;
+    return tree.fullContainerDecl(&buf, node) != null;
+}
+
+/// The container a `return` statement returns, parentheses unwrapped.
+fn returnedContainer(tree: *const Ast, node: Ast.Node.Index) ?Ast.Node.Index {
+    if (tree.nodeTag(node) != .@"return") return null;
+    const value = tree.nodeData(node).opt_node.unwrap() orelse return null;
+    const inner = unwrapGroups(tree, value);
+    return if (isContainer(tree, inner)) inner else null;
+}
+
+/// First tokens of the measured functions the walk did not prove.
+fn unprovenFns(
+    arena: Allocator,
+    tree: *const Ast,
+    walk: *const Walk,
+    tests: []const TokenRange,
+) ![]const Ast.TokenIndex {
+    var tokens: std.ArrayList(Ast.TokenIndex) = .empty;
     for (0..tree.nodes.len) |i| {
         const node: Ast.Node.Index = @enumFromInt(i);
-        switch (tree.nodeTag(node)) {
-            .fn_decl => {
-                var buf: [1]Ast.Node.Index = undefined;
-                const proto = tree.fullFnProto(&buf, node) orelse continue;
-                const name_token = proto.name_token orelse continue;
-                try scopes.append(arena, .{
-                    .name = tree.tokenSlice(name_token),
-                    .first = tree.firstToken(node),
-                    .last = tree.lastToken(node),
-                });
-            },
-            .global_var_decl, .local_var_decl, .simple_var_decl, .aligned_var_decl => {
-                const decl = tree.fullVarDecl(node) orelse continue;
-                var init = decl.ast.init_node.unwrap() orelse continue;
-                // A parenthesized initializer is a grouped expression
-                // wrapping the container; unwrap nesting to reach it.
-                while (tree.nodeTag(init) == .grouped_expression) {
-                    init = tree.nodeData(init).node_and_token[0];
-                }
-                if (!isContainerTag(tree.nodeTag(init))) continue;
-                const name_token = decl.ast.mut_token + 1;
-                if (tree.tokenTag(name_token) != .identifier) continue;
-                try scopes.append(arena, .{
-                    .name = tree.tokenSlice(name_token),
-                    .first = tree.firstToken(init),
-                    .last = tree.lastToken(init),
-                });
-            },
-            else => {},
+        if (tree.nodeTag(node) != .fn_decl or walk.proven.contains(node)) continue;
+        const first = tree.firstToken(node);
+        if (!inRanges(tests, first)) try tokens.append(arena, first);
+    }
+    return tokens.items;
+}
+
+/// The named spans around unproven functions, for display names: every
+/// function, and every declaration's initializer whatever its shape. Only
+/// spans that hold one of `targets` are kept, so a file whose functions are
+/// all proven builds none.
+fn collectScopes(
+    arena: Allocator,
+    tree: *const Ast,
+    targets: []const Ast.TokenIndex,
+) ![]const Scope {
+    var scopes: std.ArrayList(Scope) = .empty;
+    if (targets.len == 0) return scopes.items;
+    for (0..tree.nodes.len) |i| {
+        const node: Ast.Node.Index = @enumFromInt(i);
+        const scope = displayScope(tree, node) orelse continue;
+        for (targets) |t| {
+            if (scope.first < t and scope.last > t) {
+                try scopes.append(arena, scope);
+                break;
+            }
         }
     }
     try assignOrdinals(arena, scopes.items);
     return scopes.items;
 }
 
-/// Sibling scopes that declare the same name under the same immediately
-/// enclosing scope are told apart by a 1-based ordinal in token order
-/// (`Local#1`, `Local#2`). Two sibling blocks in one function can each
-/// declare a local type of the same name, and without the ordinal both
-/// would qualify their methods to the same identity and share a baseline.
-/// Container-level declarations cannot collide in valid Zig, so they keep
-/// their bare names; the rule is generic so unparsable edge cases still
-/// produce distinct identities.
+fn displayScope(tree: *const Ast, node: Ast.Node.Index) ?Scope {
+    switch (tree.nodeTag(node)) {
+        .fn_decl => {
+            var buf: [1]Ast.Node.Index = undefined;
+            const proto = tree.fullFnProto(&buf, node) orelse return null;
+            const name_token = proto.name_token orelse return null;
+            const span: Scope = .{
+                .name = tree.tokenSlice(name_token),
+                .first = tree.firstToken(node),
+                .last = tree.lastToken(node),
+            };
+            return span;
+        },
+        .global_var_decl, .local_var_decl, .simple_var_decl, .aligned_var_decl => {
+            const decl = tree.fullVarDecl(node) orelse return null;
+            const init = decl.ast.init_node.unwrap() orelse return null;
+            const name_token = decl.ast.mut_token + 1;
+            if (tree.tokenTag(name_token) != .identifier) return null;
+            const span: Scope = .{
+                .name = tree.tokenSlice(name_token),
+                .first = tree.firstToken(init),
+                .last = tree.lastToken(init),
+            };
+            return span;
+        },
+        else => return null,
+    }
+}
+
+/// Same-named sibling scopes under the same enclosing scope get a 1-based
+/// ordinal in token order (`Local#1`, `Local#2`), so two sibling blocks
+/// that each declare `Local` produce distinguishable display names. An
+/// ordinal says where a scope sits in this snapshot only; display names
+/// never match across trees.
 fn assignOrdinals(arena: Allocator, scopes: []Scope) !void {
     const parents = try arena.alloc(?usize, scopes.len);
     for (scopes, 0..) |s, i| {
@@ -410,44 +554,25 @@ fn assignOrdinals(arena: Allocator, scopes: []Scope) !void {
         if (siblings > 0) ordinals[i] = ordinal;
     }
     for (scopes, 0..) |*s, i| {
-        if (ordinals[i] > 0) {
-            s.name = try std.fmt.allocPrint(arena, "{s}#{d}", .{ s.name, ordinals[i] });
-            s.positional = true;
-        }
+        if (ordinals[i] > 0) s.name = try std.fmt.allocPrint(arena, "{s}#{d}", .{ s.name, ordinals[i] });
     }
 }
 
-fn isContainerTag(tag: Ast.Node.Tag) bool {
-    return switch (tag) {
-        .container_decl,
-        .container_decl_trailing,
-        .container_decl_two,
-        .container_decl_two_trailing,
-        .container_decl_arg,
-        .container_decl_arg_trailing,
-        => true,
-        else => false,
-    };
-}
-
-const QualName = struct {
+const Identity = struct {
     name: []const u8,
-    positional: bool,
+    proven: bool,
+    reason: []const u8 = "",
 };
 
-/// The declaration identity of the fn at `node`: the enclosing scope chain
-/// outermost first, then the function name (`Outer.Inner.m`). A file-root
-/// function keeps its bare name. Anonymous containers contribute nothing to
-/// the chain: methods of the struct a type constructor returns qualify
-/// through the constructor (`Ring.push`), and when several anonymous or
-/// same-named sibling scopes make that ambiguous, the duplicate or ordinal
-/// keys that result are refused as cross-tree identity downstream.
-fn qualifiedName(
+/// The proven name the walk gave the fn at `node`, or a display name built
+/// from the named spans around it, with the construct that blocked proof.
+fn identity(
     arena: Allocator,
     ctx: *const FileCtx,
     node: Ast.Node.Index,
     proto: Ast.full.FnProto,
-) !QualName {
+) !Identity {
+    if (ctx.walk.proven.get(node)) |name| return .{ .name = name, .proven = true };
     const tree = ctx.tree;
     const bare = if (proto.name_token) |t| tree.tokenSlice(t) else "(anonymous)";
     const first = tree.firstToken(node);
@@ -456,17 +581,38 @@ fn qualifiedName(
     for (ctx.scopes) |scope| {
         if (scope.first < first and scope.last > last) try chain.append(arena, scope);
     }
-    if (chain.items.len == 0) return .{ .name = bare, .positional = false };
     std.mem.sort(Scope, chain.items, {}, widerFirst);
-    var positional = false;
     var name: std.ArrayList(u8) = .empty;
     for (chain.items) |scope| {
         try name.appendSlice(arena, scope.name);
         try name.append(arena, '.');
-        positional = positional or scope.positional;
     }
     try name.appendSlice(arena, bare);
-    return .{ .name = name.items, .positional = positional };
+    return .{
+        .name = name.items,
+        .proven = false,
+        .reason = try unprovenReason(arena, ctx, first),
+    };
+}
+
+/// Names the declined node that holds `token` by its opening source text,
+/// trimmed to one line.
+fn unprovenReason(arena: Allocator, ctx: *const FileCtx, token: Ast.TokenIndex) ![]const u8 {
+    const range = for (ctx.walk.declined.items) |r| {
+        if (r.first <= token and token <= r.last) break r;
+    } else return "declared where the analyzer does not resolve a named scope";
+    const start = ctx.tree.tokenStart(range.first);
+    const line = ctx.map.lineOf(start);
+    const rest = ctx.source[start..];
+    var end = std.mem.indexOfScalar(u8, rest, '\n') orelse rest.len;
+    const max_excerpt = 48;
+    const cut = end > max_excerpt;
+    if (cut) {
+        end = max_excerpt;
+        while (end > 0 and (rest[end] & 0xC0) == 0x80) end -= 1;
+    }
+    const excerpt = std.mem.trimRight(u8, rest[0..end], " \t\r");
+    return std.fmt.allocPrint(arena, "under `{s}{s}` at line {d}", .{ excerpt, if (cut) "..." else "", line + 1 });
 }
 
 /// Outermost scope first: a wider token span encloses a narrower one.
@@ -541,17 +687,18 @@ fn measureFn(arena: Allocator, ctx: *const FileCtx, node: Ast.Node.Index) !?FnSt
     const last = tree.lastToken(node);
     const first_line = ctx.map.lineOf(tree.tokenStart(first));
     const last_line = ctx.map.lineOf(tree.tokenStart(last));
-    const qual = try qualifiedName(arena, ctx, node, proto);
+    const id = try identity(arena, ctx, node, proto);
     return .{
         .path = ctx.path,
-        .name = qual.name,
+        .name = id.name,
         .line = first_line + 1,
         .lines = countTrue(ctx.map.code[first_line .. last_line + 1]),
         .depth = blockDepth(tree, body_first, last),
         .locals = countBetween(ctx.locals, body_first, last),
         .waivers = fnWaivers(ctx.map, ctx.source, first_line),
         .body_hash = bodyHash(tree, body_first, last),
-        .positional = qual.positional,
+        .proven = id.proven,
+        .unproven_reason = id.reason,
     };
 }
 
@@ -980,15 +1127,17 @@ test "grouped container expressions qualify their methods" {
     std.mem.sort([]const u8, &names, {}, lessPath);
     try testing.expectEqualStrings("A.step", names[0]);
     try testing.expectEqualStrings("B.other", names[1]);
+    for (fns.items) |f| try testing.expect(f.proven);
 }
 
-test "sibling scopes with the same name are distinguished by ordinal" {
+test "same-named sibling scopes get display ordinals and stay unproven" {
     var arena_state = std.heap.ArenaAllocator.init(testing.allocator);
     defer arena_state.deinit();
     const arena = arena_state.allocator();
     // zed's review 1222 probe: two sibling blocks in a type constructor
-    // each declare a local struct named Local with a method step. Without
-    // ordinals both methods are parent.Local.step and share one baseline.
+    // each declare a local struct named Local with a method step. Ordinals
+    // tell the two apart in the report; both sit inside `if` blocks, beneath
+    // an opaque step, so neither identity is proven.
     const source =
         \\fn parent() type {
         \\    if (true) {
@@ -1017,6 +1166,7 @@ test "sibling scopes with the same name are distinguished by ordinal" {
     std.mem.sort([]const u8, &names, {}, lessPath);
     try testing.expectEqualStrings("parent.Local#1.step", names[0]);
     try testing.expectEqualStrings("parent.Local#2.step", names[1]);
+    for (fns.items) |f| try testing.expect(!f.proven);
 }
 
 test "a single local scope keeps its bare name" {
@@ -1038,6 +1188,7 @@ test "a single local scope keeps its bare name" {
     _ = try analyzeForTest(arena, source, &fns);
     try testing.expectEqual(@as(usize, 1), fns.items.len);
     try testing.expectEqualStrings("parent.Local.step", fns.items[0].name);
+    try testing.expect(fns.items[0].proven);
 }
 
 test "waivers: the comment block above a function, a reason required" {
@@ -1111,4 +1262,103 @@ test "a _test.zig sibling counts toward its subject's file size" {
     try testing.expectEqual(@as(u32, 7), files[2].attributed_lines);
     try testing.expectEqualStrings("one-off", files[4].exempt.?);
     try testing.expect(files[2].exempt == null);
+}
+
+test "identity is proven only through transparent steps; every other shape is opaque" {
+    var arena_state = std.heap.ArenaAllocator.init(testing.allocator);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+    // Named containers of every kind, parentheses, a function's top-level
+    // container declarations and its single returned container prove a
+    // name. Conditional, switch, labeled-block, call-argument, comptime and
+    // field-type scopes, and a return inside an `if`, do not: the walk
+    // never names them, it only declines what it does not recognize.
+    const source =
+        \\const Plain = struct {
+        \\    fn a() void {}
+        \\};
+        \\const Tagged = union(enum) {
+        \\    x: u8,
+        \\    fn b() void {}
+        \\};
+        \\fn Ring(comptime T: type) type {
+        \\    const Node = struct {
+        \\        fn c() void {}
+        \\    };
+        \\    return (struct {
+        \\        fn d(x: T) void {
+        \\            _ = x;
+        \\            _ = Node;
+        \\        }
+        \\    });
+        \\}
+        \\const Cond = if (true) struct {
+        \\    fn e() void {}
+        \\} else void;
+        \\const Picked = switch (1) {
+        \\    else => struct {
+        \\        fn f() void {}
+        \\    },
+        \\};
+        \\const Labeled = blk: {
+        \\    break :blk struct {
+        \\        fn g() void {}
+        \\    };
+        \\};
+        \\const Called = Wrap(struct {
+        \\    fn h() void {}
+        \\});
+        \\comptime {
+        \\    _ = struct {
+        \\        fn i() void {}
+        \\    };
+        \\}
+        \\const Holder = struct {
+        \\    field: struct {
+        \\        fn j() void {}
+        \\    } = .{},
+        \\};
+        \\fn Twice(comptime n: u32) type {
+        \\    if (n == 0) return struct {
+        \\        fn k() void {}
+        \\    };
+        \\    return struct {
+        \\        fn l() void {}
+        \\    };
+        \\}
+        \\
+    ;
+    var fns: std.ArrayList(FnStat) = .empty;
+    const stat = try analyzeForTest(arena, source, &fns);
+    try testing.expectEqual(@as(u32, 0), stat.parse_errors);
+    const proven = [_][]const u8{ "Plain.a", "Tagged.b", "Ring.Node.c", "Ring.d", "Twice.l" };
+    const unproven = [_][]const u8{ "Cond.e", "Picked.f", "Labeled.g", "Called.h", "i", "Holder.j", "Twice.k" };
+    try testing.expectEqual(proven.len + unproven.len, fns.items.len);
+    for (fns.items) |f| {
+        const want_proven = for (proven) |name| {
+            if (std.mem.eql(u8, name, f.name)) break true;
+        } else for (unproven) |name| {
+            if (std.mem.eql(u8, name, f.name)) break false;
+        } else return error.TestUnexpectedResult;
+        try testing.expectEqual(want_proven, f.proven);
+        try testing.expectEqual(want_proven, f.unproven_reason.len == 0);
+    }
+}
+
+test "an unproven name says which construct blocked the proof" {
+    var arena_state = std.heap.ArenaAllocator.init(testing.allocator);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+    const source =
+        \\pub const A = if (true) struct {
+        \\    pub fn step() void {}
+        \\} else void;
+        \\
+    ;
+    var fns: std.ArrayList(FnStat) = .empty;
+    _ = try analyzeForTest(arena, source, &fns);
+    try testing.expectEqual(@as(usize, 1), fns.items.len);
+    try testing.expectEqualStrings("A.step", fns.items[0].name);
+    try testing.expect(!fns.items[0].proven);
+    try testing.expectEqualStrings("under `if (true) struct {` at line 1", fns.items[0].unproven_reason);
 }

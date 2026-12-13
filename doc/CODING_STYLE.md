@@ -150,49 +150,72 @@ Findings that did not get worse are existing debt and never fail. Long lines
 are compared as a tree-wide total. The gate covers `src/`, `lib/` and
 `tools/`.
 
-A function's identity is its path plus its qualified name: the method name
-qualified by its container chain, so `Outer.Inner.step`. Parenthesized
-container expressions (`const A = (struct { ... })`) are unwrapped, so they
-qualify like bare ones. An identity match must be unique on both sides: a
-key shared by two declarations in either tree matches nothing, because
-there is no sound way to say which declaration is which.
+A function's identity is its path plus its name qualified by its container
+chain (`Outer.Inner.step`). The identity is **proven** only when the
+analyzer reaches the function from the file root through these steps:
 
-Some declarations have no stable identity at all. Anonymous containers,
-like the structs a type constructor returns, qualify through scopes that
-exist only inside one expression; sibling scopes that would collide are
-told apart by a token-order ordinal (`parent.Local#1.step`). An ordinal
-says where a declaration sits in one snapshot, not what it is, so it is
-never evidence across trees: insertions and reorderings renumber it. Keys
-carrying an ordinal cannot match by identity or name.
+1. `const NAME = <container>`, as a container member or as a top-level
+   statement of a function body, where the container is any `struct`,
+   `enum`, `union` (tagged or not) or `opaque`, inside any number of
+   parentheses. It adds `NAME`.
+2. A function declaration `fn NAME`. It adds `NAME`.
+3. The single top-level `return <container>` of a function body. It adds
+   nothing, so a type constructor's methods qualify through it
+   (`Ring.push`).
+
+Everything else is opaque by default: `if` and `switch` expressions,
+`comptime`, labeled and nested blocks, calls and their arguments (a
+comparator struct passed to `std.mem.sort`), `struct { ... }.member`, field
+types, a second top-level return, and any shape not listed above. A
+function beneath an opaque step has an **unproven** identity, and so does
+a proven key that occurs more than once in a tree. An unproven name is a
+display name only: it never lends or borrows a baseline by identity or by
+name, however unique it is. Display names tell same-named sibling scopes
+apart with a token-order ordinal (`parent.Local#1.step`).
 
 A head function is matched to its baseline by the first channel that fires:
 
-1. **Exact identity**: its path and qualified name exist exactly once in
-   the base tree and once in the head tree, and the key is not positional.
-   That baseline is absolute; nothing overrides it, so replacing a function
-   with a donor's body and deleting the donor is an edit that answers to
-   the function's own baseline, not a move.
-2. **Exact body**: the body occurs exactly once in each tree, and either
-   the source identity is gone from the head tree (a relocation) or the
-   match is reflexive, pairing a declaration whose key cannot match with
-   its own unchanged bytes. Byte-identical code is the same debt wherever
-   it sits, so an untouched declaration never turns into a false positive.
-3. **Relocation by unique name**: the channels above missed, the qualified
-   name occurs exactly once in each tree, the source identity is gone from
+1. **Exact identity**: the key is proven in both trees. That baseline is
+   absolute; replacing a function with a donor's body and deleting the
+   donor is an edit of the function, not a move.
+2. **Exact content**: among the head functions channel 1 did not match and
+   the base functions it did not claim, byte-identical bodies (same token
+   stream) pair one to one, as long as the head holds no more copies of
+   that body than the base. When it holds more, no copy pairs. Keys play
+   no part, so this is the one channel that reaches unproven
+   declarations.
+3. **Relocation by unique name**: proven on both sides, the name occurs
+   once in each tree, the source was not claimed and its key is gone from
    the head tree, and the source's exact bytes do not survive in more than
    one head copy. Covers a move with edits in transit.
-4. Anything else is **new**: copies, adoptions, replacements, ambiguous
-   moves, and renames that also edit the body (a documented limitation; it
-   errs on the loud side).
+4. Anything else is **new**, with no baseline.
 
-Where no stable identity exists, the gate says so instead of guessing: each
-positional or duplicated key is reported as an **ambiguous identity**
-finding, soft, and listed on every run, because ambiguity is information
-for a human reviewer, not something to paper over. Ambiguity the base tree
-already had is existing; ambiguity the change introduces is a soft trigger.
-Unchanged declarations at such keys still pair with their own exact bytes
-through channel 2, so reporting them does not manufacture findings; editing
-one is loud on its own merits and never borrows a sibling's baseline.
+Every unproven declaration is listed on every run as an **unproven
+identity** soft finding, one per file and display name, with the count in
+each tree and the source text of the construct that blocked the proof. A
+change that raises that count is a soft trigger.
+
+What the hard gate guarantees:
+
+- A function at a proven identity is compared with the baseline at that
+  identity and nothing else.
+- No baseline is lent by key or by name to or from an unproven
+  declaration.
+- A function whose token stream did not change is never new while the tree
+  holds no more copies of that body than the base, wherever it sits:
+  moves, inserted siblings, reordering, renumbered ordinals and duplicated
+  bodies included. It can only be grown, when reformatting adds code lines.
+
+What it does not guarantee; each case errs loud:
+
+- An edited function with an unproven identity has no baseline: over a
+  limit after the edit, it is new even if it shrank. To edit such debt,
+  first move it unchanged into a proven scope (channel 2 carries it), or
+  split it.
+- Restructuring and editing in one change has no baseline: a rename with
+  edits, or a move with edits whose name is not unique, is new.
+- Adding a byte-identical copy of an over-limit body makes every copy of
+  that body new, because nothing says which one is the copy.
 
 In practice: moving code into files or containers that do not already
 define the same name is not a trigger; moving it into an occupied identity
