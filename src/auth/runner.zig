@@ -284,7 +284,7 @@ pub fn Runner(comptime Store: type, comptime Hooks: type) type {
             const pend = conn.pendingSendBytes();
             if (!self.read_paused[slot] and pend > self.rx_pause_at) {
                 self.read_paused[slot] = true;
-                self.batch.disableRead(conn.fd) catch {
+                self.batch.disableRead(conn.fd, CLIENT_UDATA_BASE + slot) catch {
                     // Can't enforce the throttle: a missed EV_DISABLE would
                     // spin the loop on a drowned lane (S22). Close rather
                     // than lie.
@@ -296,7 +296,7 @@ pub fn Runner(comptime Store: type, comptime Hooks: type) type {
                 Hooks.log.warn("IPC client {d}: {d}B outbound backlog > {d}B -- pausing intake until drained", .{ slot, pend, self.rx_pause_at });
             } else if (self.read_paused[slot] and pend < self.rx_resume_at) {
                 self.read_paused[slot] = false;
-                self.batch.enableRead(conn.fd) catch {
+                self.batch.enableRead(conn.fd, CLIENT_UDATA_BASE + slot) catch {
                     Hooks.log.err("change list full resuming IPC slot {d}: closing the lane", .{slot});
                     self.closeLane(slot);
                     return;

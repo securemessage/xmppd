@@ -1077,7 +1077,7 @@ pub fn deliverOfflineMessages(server: *Server, session: *Session, changes: *Chan
                 // Nothing queued means nothing re-drives the drain
                 // continuation; one enableWrite on the DISPATCH knote
                 // prompts a single writable event for it.
-                changes.enableWrite(session.conn.fd) catch |stage_err| {
+                changes.enableWrite(session.conn.fd, server.sessionToken(session.conn.id).toUdata()) catch |stage_err| {
                     server.offline_retry_sweep_needed = true;
                     log.warn("offline re-drain arm for {s} failed: {s}; using the fallback sweep", .{ bare_jid, @errorName(stage_err) });
                 };
@@ -1383,7 +1383,7 @@ fn stallOnStoreError(
     // The DISPATCH knote auto-disables on delivery, so one enable is a
     // single prompt attempt, not a level-triggered wake that fires on
     // every loop pass while the store stays broken.
-    changes.enableWrite(session.conn.fd) catch |stage_err| {
+    changes.enableWrite(session.conn.fd, server.sessionToken(session.conn.id).toUdata()) catch |stage_err| {
         server.offline_retry_sweep_needed = true;
         log.warn("offline prompt retry for {s} failed: {s}; using the fallback sweep", .{ bare_jid, @errorName(stage_err) });
     };
