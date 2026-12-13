@@ -71,6 +71,9 @@ pub const FnStat = struct {
     /// Hash of the body's token text: identifies a function moved to another
     /// file even when the destination already defines the same name.
     body_hash: u64 = 0,
+    /// The qualified name contains a token-order ordinal component: sound
+    /// for measuring within one snapshot, never cross-tree identity.
+    positional: bool = false,
 };
 
 pub const FileStat = struct {
@@ -152,12 +155,17 @@ const LineMap = struct {
 };
 
 /// A named scope that can hold functions: a container assigned to a
-/// declaration (`const A = struct { ... }`), or a function whose body holds
-/// local types (a type constructor). Spans are token ranges.
+/// declaration (`const A = struct { ... }`, parenthesized initializers
+/// unwrapped), or a function whose body holds local types (a type
+/// constructor). Spans are token ranges. `positional` marks a scope that
+/// was told apart from same-named siblings by a token-order ordinal: its
+/// name disambiguates within this snapshot but is not stable identity
+/// across insertion or reordering.
 const Scope = struct {
     name: []const u8,
     first: Ast.TokenIndex,
     last: Ast.TokenIndex,
+    positional: bool = false,
 };
 
 /// Everything the per-function measurement needs about one parsed file.
@@ -343,7 +351,12 @@ fn collectScopes(arena: Allocator, tree: *const Ast) ![]const Scope {
             },
             .global_var_decl, .local_var_decl, .simple_var_decl, .aligned_var_decl => {
                 const decl = tree.fullVarDecl(node) orelse continue;
-                const init = decl.ast.init_node.unwrap() orelse continue;
+                var init = decl.ast.init_node.unwrap() orelse continue;
+                // A parenthesized initializer is a grouped expression
+                // wrapping the container; unwrap nesting to reach it.
+                while (tree.nodeTag(init) == .grouped_expression) {
+                    init = tree.nodeData(init).node_and_token[0];
+                }
                 if (!isContainerTag(tree.nodeTag(init))) continue;
                 const name_token = decl.ast.mut_token + 1;
                 if (tree.tokenTag(name_token) != .identifier) continue;
@@ -399,6 +412,7 @@ fn assignOrdinals(arena: Allocator, scopes: []Scope) !void {
     for (scopes, 0..) |*s, i| {
         if (ordinals[i] > 0) {
             s.name = try std.fmt.allocPrint(arena, "{s}#{d}", .{ s.name, ordinals[i] });
+            s.positional = true;
         }
     }
 }
@@ -416,16 +430,24 @@ fn isContainerTag(tag: Ast.Node.Tag) bool {
     };
 }
 
+const QualName = struct {
+    name: []const u8,
+    positional: bool,
+};
+
 /// The declaration identity of the fn at `node`: the enclosing scope chain
 /// outermost first, then the function name (`Outer.Inner.m`). A file-root
-/// function keeps its bare name. Anonymous inline containers cannot qualify;
-/// they are rare enough that the bare name is accepted there.
+/// function keeps its bare name. Anonymous containers contribute nothing to
+/// the chain: methods of the struct a type constructor returns qualify
+/// through the constructor (`Ring.push`), and when several anonymous or
+/// same-named sibling scopes make that ambiguous, the duplicate or ordinal
+/// keys that result are refused as cross-tree identity downstream.
 fn qualifiedName(
     arena: Allocator,
     ctx: *const FileCtx,
     node: Ast.Node.Index,
     proto: Ast.full.FnProto,
-) ![]const u8 {
+) !QualName {
     const tree = ctx.tree;
     const bare = if (proto.name_token) |t| tree.tokenSlice(t) else "(anonymous)";
     const first = tree.firstToken(node);
@@ -434,15 +456,17 @@ fn qualifiedName(
     for (ctx.scopes) |scope| {
         if (scope.first < first and scope.last > last) try chain.append(arena, scope);
     }
-    if (chain.items.len == 0) return bare;
+    if (chain.items.len == 0) return .{ .name = bare, .positional = false };
     std.mem.sort(Scope, chain.items, {}, widerFirst);
+    var positional = false;
     var name: std.ArrayList(u8) = .empty;
     for (chain.items) |scope| {
         try name.appendSlice(arena, scope.name);
         try name.append(arena, '.');
+        positional = positional or scope.positional;
     }
     try name.appendSlice(arena, bare);
-    return name.items;
+    return .{ .name = name.items, .positional = positional };
 }
 
 /// Outermost scope first: a wider token span encloses a narrower one.
@@ -517,15 +541,17 @@ fn measureFn(arena: Allocator, ctx: *const FileCtx, node: Ast.Node.Index) !?FnSt
     const last = tree.lastToken(node);
     const first_line = ctx.map.lineOf(tree.tokenStart(first));
     const last_line = ctx.map.lineOf(tree.tokenStart(last));
+    const qual = try qualifiedName(arena, ctx, node, proto);
     return .{
         .path = ctx.path,
-        .name = try qualifiedName(arena, ctx, node, proto),
+        .name = qual.name,
         .line = first_line + 1,
         .lines = countTrue(ctx.map.code[first_line .. last_line + 1]),
         .depth = blockDepth(tree, body_first, last),
         .locals = countBetween(ctx.locals, body_first, last),
         .waivers = fnWaivers(ctx.map, ctx.source, first_line),
         .body_hash = bodyHash(tree, body_first, last),
+        .positional = qual.positional,
     };
 }
 
@@ -927,6 +953,33 @@ test "qualification chains nested containers and type constructors; root fns sta
     for (fns.items) |f| try names.append(arena, f.name);
     std.mem.sort([]const u8, names.items, {}, lessPath);
     try testing.expectEqualDeep(&[_][]const u8{ "Outer.Inner.m", "Ring.push", "plain" }, names.items);
+}
+
+test "grouped container expressions qualify their methods" {
+    var arena_state = std.heap.ArenaAllocator.init(testing.allocator);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+    // zed's review 1224 probe: a parenthesized initializer is a grouped
+    // expression wrapping the container, not a bare container node.
+    const source =
+        \\const A = (struct {
+        \\    pub fn step() void {
+        \\        _ = @as(u32, 0);
+        \\    }
+        \\});
+        \\const B = ((struct {
+        \\    pub fn other() void {}
+        \\}));
+        \\
+    ;
+    var fns: std.ArrayList(FnStat) = .empty;
+    _ = try analyzeForTest(arena, source, &fns);
+    try testing.expectEqual(@as(usize, 2), fns.items.len);
+    var names: [2][]const u8 = undefined;
+    for (fns.items, 0..) |f, i| names[i] = f.name;
+    std.mem.sort([]const u8, &names, {}, lessPath);
+    try testing.expectEqualStrings("A.step", names[0]);
+    try testing.expectEqualStrings("B.other", names[1]);
 }
 
 test "sibling scopes with the same name are distinguished by ordinal" {

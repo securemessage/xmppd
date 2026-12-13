@@ -150,29 +150,53 @@ Findings that did not get worse are existing debt and never fail. Long lines
 are compared as a tree-wide total. The gate covers `src/`, `lib/` and
 `tools/`.
 
+A function's identity is its path plus its qualified name: the method name
+qualified by its container chain, so `Outer.Inner.step`. Parenthesized
+container expressions (`const A = (struct { ... })`) are unwrapped, so they
+qualify like bare ones. An identity match must be unique on both sides: a
+key shared by two declarations in either tree matches nothing, because
+there is no sound way to say which declaration is which.
+
+Some declarations have no stable identity at all. Anonymous containers,
+like the structs a type constructor returns, qualify through scopes that
+exist only inside one expression; sibling scopes that would collide are
+told apart by a token-order ordinal (`parent.Local#1.step`). An ordinal
+says where a declaration sits in one snapshot, not what it is, so it is
+never evidence across trees: insertions and reorderings renumber it. Keys
+carrying an ordinal cannot match by identity or name.
+
 A head function is matched to its baseline by the first channel that fires:
 
-1. **Exact identity**: its path and qualified name exist exactly once in the
-   base tree. That baseline is absolute; nothing overrides it, so replacing
-   a function with a donor's body and deleting the donor is an edit that
-   answers to the function's own baseline, not a move.
-2. **Relocation by exact body**: no identity match, the body occurs exactly
-   once in the base, and the source's own identity is gone from the head
-   tree. The function moved, so the move itself is not a finding.
+1. **Exact identity**: its path and qualified name exist exactly once in
+   the base tree and once in the head tree, and the key is not positional.
+   That baseline is absolute; nothing overrides it, so replacing a function
+   with a donor's body and deleting the donor is an edit that answers to
+   the function's own baseline, not a move.
+2. **Exact body**: the body occurs exactly once in each tree, and either
+   the source identity is gone from the head tree (a relocation) or the
+   match is reflexive, pairing a declaration whose key cannot match with
+   its own unchanged bytes. Byte-identical code is the same debt wherever
+   it sits, so an untouched declaration never turns into a false positive.
 3. **Relocation by unique name**: the channels above missed, the qualified
-   name occurs exactly once in the base, and the source is gone from the
-   head tree. Covers a move with edits in transit.
+   name occurs exactly once in each tree, the source identity is gone from
+   the head tree, and the source's exact bytes do not survive in more than
+   one head copy. Covers a move with edits in transit.
 4. Anything else is **new**: copies, adoptions, replacements, ambiguous
    moves, and renames that also edit the body (a documented limitation; it
    errs on the loud side).
 
-A relocation is one-to-one: when several head functions claim the same
-source, every claim is revoked and each answers as new. Methods are
-qualified by their container chain, and sibling scopes that declare the
-same local type name are told apart by an ordinal, so distinct declarations
-never share one baseline. Moving code into files or containers that do not
-already define the same name is therefore not a trigger; moving it into an
-occupied identity is an edit of that identity and is compared against it.
+Where no stable identity exists, the gate says so instead of guessing: each
+positional or duplicated key is reported as an **ambiguous identity**
+finding, soft, and listed on every run, because ambiguity is information
+for a human reviewer, not something to paper over. Ambiguity the base tree
+already had is existing; ambiguity the change introduces is a soft trigger.
+Unchanged declarations at such keys still pair with their own exact bytes
+through channel 2, so reporting them does not manufacture findings; editing
+one is loud on its own merits and never borrows a sibling's baseline.
+
+In practice: moving code into files or containers that do not already
+define the same name is not a trigger; moving it into an occupied identity
+is an edit of that identity and is compared against it.
 
 A file that does not parse fails both jobs, because nothing in it was
 measured. A root or file that cannot be read stops the run instead of

@@ -30,6 +30,7 @@ pub fn text(w: *std.Io.Writer, arena: Allocator, ctx: Context) !void {
     try waiversText(w, ctx.findings);
     try exemptText(w, ctx.findings);
     try generatedText(w, ctx.findings);
+    try ambiguityText(w, ctx.findings);
     try summaryText(w, arena, ctx);
     try debtText(w, arena, ctx);
 }
@@ -98,6 +99,17 @@ fn generatedText(w: *std.Io.Writer, findings: []const Finding) !void {
     }
 }
 
+fn ambiguityText(w: *std.Io.Writer, findings: []const Finding) !void {
+    var any = false;
+    for (findings) |f| {
+        if (f.metric != .ambiguous) continue;
+        if (!any) try w.print("\nAmbiguous declaration identities (no cross-tree match, listed every run):\n", .{});
+        any = true;
+        const note = if (f.status == .new) "  NEW" else "";
+        try w.print("  {s}:{d} {s}: {s}{s}\n", .{ f.path, f.line, f.name, f.reason orelse "", note });
+    }
+}
+
 fn triggeredText(w: *std.Io.Writer, arena: Allocator, ctx: Context) !void {
     var any = false;
     for (ctx.findings) |f| {
@@ -110,6 +122,12 @@ fn triggeredText(w: *std.Io.Writer, arena: Allocator, ctx: Context) !void {
         }
         if (f.metric == .generated) {
             try w.print("  [soft] new generated file skipped: {s}\n", .{f.path});
+            continue;
+        }
+        if (f.metric == .ambiguous) {
+            try w.print("  [soft] {s} identity ambiguity: {s}:{d} {s}: {s}\n", .{
+                @tagName(f.status), f.path, f.line, f.name, f.reason orelse "",
+            });
             continue;
         }
         try w.print("  [{s}] {s} {s}: {s}", .{ @tagName(f.level), @tagName(f.status), f.metric.label(), f.path });
@@ -134,7 +152,7 @@ fn widthDetail(w: *std.Io.Writer, arena: Allocator, ctx: Context, level: compare
 fn waiversText(w: *std.Io.Writer, findings: []const Finding) !void {
     var any = false;
     for (findings) |f| {
-        if (f.metric == .exempt) continue;
+        if (f.metric == .exempt or f.metric == .ambiguous) continue;
         const reason = f.reason orelse continue;
         if (!any) try w.print("\nWaivers (`quality: allow`):\n", .{});
         any = true;
@@ -254,6 +272,12 @@ pub fn markdown(w: *std.Io.Writer, arena: Allocator, ctx: Context, run_url: []co
             try w.print("| soft | new | generated file skipped | `{s}` | | | |\n", .{f.path});
             continue;
         }
+        if (f.metric == .ambiguous) {
+            try w.print("| soft | {s} | identity ambiguity | `{s}:{d}` `{s}` | {s} | | |\n", .{
+                @tagName(f.status), f.path, f.line, f.name, f.reason orelse "",
+            });
+            continue;
+        }
         try w.print("| {s} | {s} | {s} | `{s}", .{ @tagName(f.level), @tagName(f.status), f.metric.label(), f.path });
         if (f.line > 0) try w.print(":{d}` `{s}`", .{ f.line, f.name }) else try w.print("`", .{});
         try w.print(" | {d} | {d} | ", .{ f.value, f.limit });
@@ -270,7 +294,7 @@ pub fn markdown(w: *std.Io.Writer, arena: Allocator, ctx: Context, run_url: []co
 fn waiversMarkdown(w: *std.Io.Writer, findings: []const Finding) !void {
     var any = false;
     for (findings) |f| {
-        if (f.metric == .exempt) continue;
+        if (f.metric == .exempt or f.metric == .ambiguous) continue;
         const reason = f.reason orelse continue;
         if (!any) try w.print("\n**Waivers in force**\n\n", .{});
         any = true;
