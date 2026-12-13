@@ -181,9 +181,12 @@ A head function is matched to its baseline by the first channel that fires:
 2. **Exact content**: among the head functions channel 1 did not match and
    the base functions it did not claim, byte-identical bodies (same token
    stream) pair one to one, as long as the head holds no more copies of
-   that body than the base. When it holds more, no copy pairs. Keys play
-   no part, so this is the one channel that reaches unproven
-   declarations.
+   that body than the base. When it holds more, no copy pairs. Within one
+   body the pairing is by measurement, never by position: copies over the
+   same number of code lines pair first, so an unchanged multiset of
+   lengths is unchanged debt wherever the copies sit, and what remains
+   pairs in length order on both sides. Keys play no part, so this is the
+   one channel that reaches unproven declarations.
 3. **Relocation by unique name**: proven on both sides, the name occurs
    once in each tree, the source was not claimed and its key is gone from
    the head tree, and the source's exact bytes do not survive in more than
@@ -204,7 +207,10 @@ What the hard gate guarantees:
 - A function whose token stream did not change is never new while the tree
   holds no more copies of that body than the base, wherever it sits:
   moves, inserted siblings, reordering, renumbered ordinals and duplicated
-  bodies included. It can only be grown, when reformatting adds code lines.
+  bodies included. It is not grown by reordering either, even when copies
+  of one body measure different lengths: pairing is by measured length, so
+  only a change in the length multiset itself can report growth, and it
+  reports exactly the copies the multiset difference accounts for.
 
 What it does not guarantee; each case errs loud:
 
