@@ -146,12 +146,33 @@ branch (the merge base) and reacts only to what the change made worse:
 - **new**: a function, file or long-line total crosses a limit it was under;
 - **grown**: one already over that limit gets bigger.
 
-Findings that did not get worse are existing debt and never fail. A moved
-function is matched by its body first (so a move into a file that already
-defines the same name is recognized), then by path and name, then by a name
-that is unique in the base tree. Long lines are compared as a tree-wide total.
-Moving code is therefore not a trigger. The gate covers `src/`, `lib/` and
+Findings that did not get worse are existing debt and never fail. Long lines
+are compared as a tree-wide total. The gate covers `src/`, `lib/` and
 `tools/`.
+
+A head function is matched to its baseline by the first channel that fires:
+
+1. **Exact identity**: its path and qualified name exist exactly once in the
+   base tree. That baseline is absolute; nothing overrides it, so replacing
+   a function with a donor's body and deleting the donor is an edit that
+   answers to the function's own baseline, not a move.
+2. **Relocation by exact body**: no identity match, the body occurs exactly
+   once in the base, and the source's own identity is gone from the head
+   tree. The function moved, so the move itself is not a finding.
+3. **Relocation by unique name**: the channels above missed, the qualified
+   name occurs exactly once in the base, and the source is gone from the
+   head tree. Covers a move with edits in transit.
+4. Anything else is **new**: copies, adoptions, replacements, ambiguous
+   moves, and renames that also edit the body (a documented limitation; it
+   errs on the loud side).
+
+A relocation is one-to-one: when several head functions claim the same
+source, every claim is revoked and each answers as new. Methods are
+qualified by their container chain, and sibling scopes that declare the
+same local type name are told apart by an ordinal, so distinct declarations
+never share one baseline. Moving code into files or containers that do not
+already define the same name is therefore not a trigger; moving it into an
+occupied identity is an edit of that identity and is compared against it.
 
 A file that does not parse fails both jobs, because nothing in it was
 measured. A root or file that cannot be read stops the run instead of

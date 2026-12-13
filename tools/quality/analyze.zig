@@ -356,7 +356,51 @@ fn collectScopes(arena: Allocator, tree: *const Ast) ![]const Scope {
             else => {},
         }
     }
+    try assignOrdinals(arena, scopes.items);
     return scopes.items;
+}
+
+/// Sibling scopes that declare the same name under the same immediately
+/// enclosing scope are told apart by a 1-based ordinal in token order
+/// (`Local#1`, `Local#2`). Two sibling blocks in one function can each
+/// declare a local type of the same name, and without the ordinal both
+/// would qualify their methods to the same identity and share a baseline.
+/// Container-level declarations cannot collide in valid Zig, so they keep
+/// their bare names; the rule is generic so unparsable edge cases still
+/// produce distinct identities.
+fn assignOrdinals(arena: Allocator, scopes: []Scope) !void {
+    const parents = try arena.alloc(?usize, scopes.len);
+    for (scopes, 0..) |s, i| {
+        var best: ?usize = null;
+        for (scopes, 0..) |o, j| {
+            if (i == j) continue;
+            if (!(o.first < s.first and o.last > s.last)) continue;
+            if (best) |b| {
+                const best_span = scopes[b].last - scopes[b].first;
+                if (o.last - o.first < best_span) best = j;
+            } else best = j;
+        }
+        parents[i] = best;
+    }
+    const ordinals = try arena.alloc(usize, scopes.len);
+    @memset(ordinals, 0);
+    for (scopes, 0..) |s, i| {
+        var siblings: usize = 0;
+        var ordinal: usize = 1;
+        for (scopes, 0..) |o, j| {
+            if (i == j) continue;
+            if (!std.mem.eql(u8, o.name, s.name)) continue;
+            if (parents[j] != parents[i]) continue;
+            siblings += 1;
+            if (o.first < s.first) ordinal += 1;
+        }
+        if (siblings > 0) ordinals[i] = ordinal;
+    }
+    for (scopes, 0..) |*s, i| {
+        if (ordinals[i] > 0) {
+            s.name = try std.fmt.allocPrint(arena, "{s}#{d}", .{ s.name, ordinals[i] });
+        }
+    }
 }
 
 fn isContainerTag(tag: Ast.Node.Tag) bool {
@@ -883,6 +927,64 @@ test "qualification chains nested containers and type constructors; root fns sta
     for (fns.items) |f| try names.append(arena, f.name);
     std.mem.sort([]const u8, names.items, {}, lessPath);
     try testing.expectEqualDeep(&[_][]const u8{ "Outer.Inner.m", "Ring.push", "plain" }, names.items);
+}
+
+test "sibling scopes with the same name are distinguished by ordinal" {
+    var arena_state = std.heap.ArenaAllocator.init(testing.allocator);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+    // zed's review 1222 probe: two sibling blocks in a type constructor
+    // each declare a local struct named Local with a method step. Without
+    // ordinals both methods are parent.Local.step and share one baseline.
+    const source =
+        \\fn parent() type {
+        \\    if (true) {
+        \\        const Local = struct {
+        \\            pub fn step() void {
+        \\                _ = @as(u32, 0);
+        \\            }
+        \\        };
+        \\        return Local;
+        \\    } else {
+        \\        const Local = struct {
+        \\            pub fn step() void {
+        \\                _ = @as(u32, 1);
+        \\            }
+        \\        };
+        \\        return Local;
+        \\    }
+        \\}
+        \\
+    ;
+    var fns: std.ArrayList(FnStat) = .empty;
+    _ = try analyzeForTest(arena, source, &fns);
+    try testing.expectEqual(@as(usize, 2), fns.items.len);
+    var names: [2][]const u8 = undefined;
+    for (fns.items, 0..) |f, i| names[i] = f.name;
+    std.mem.sort([]const u8, &names, {}, lessPath);
+    try testing.expectEqualStrings("parent.Local#1.step", names[0]);
+    try testing.expectEqualStrings("parent.Local#2.step", names[1]);
+}
+
+test "a single local scope keeps its bare name" {
+    var arena_state = std.heap.ArenaAllocator.init(testing.allocator);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+    const source =
+        \\fn parent() type {
+        \\    const Local = struct {
+        \\        pub fn step() void {
+        \\            _ = @as(u32, 0);
+        \\        }
+        \\    };
+        \\    return Local;
+        \\}
+        \\
+    ;
+    var fns: std.ArrayList(FnStat) = .empty;
+    _ = try analyzeForTest(arena, source, &fns);
+    try testing.expectEqual(@as(usize, 1), fns.items.len);
+    try testing.expectEqualStrings("parent.Local.step", fns.items[0].name);
 }
 
 test "waivers: the comment block above a function, a reason required" {
