@@ -1247,7 +1247,7 @@ pub const S2sDaemon = struct {
     /// until descriptors free up.
     pub fn pauseListener(self: *S2sDaemon, batch: *ChangeList) void {
         if (self.listener_paused or self.listener_fd < 0) return;
-        batch.disableRead(self.listener_fd) catch {
+        batch.disableRead(self.listener_fd, LISTENER_UDATA) catch {
             log.warn("cannot pause the S2S listener: changelist full", .{});
             return;
         };
@@ -1278,7 +1278,7 @@ pub const S2sDaemon = struct {
     /// Re-arm the listener after a pause. A no-op when it is not paused.
     pub fn resumeListener(self: *S2sDaemon, batch: *ChangeList) void {
         if (!self.listener_paused or self.listener_fd < 0) return;
-        batch.enableRead(self.listener_fd) catch {
+        batch.enableRead(self.listener_fd, LISTENER_UDATA) catch {
             // The changelist is full: the listener stays paused, so its
             // deadline has to come back or nothing would ever retry.
             log.warn("cannot resume the S2S listener: changelist full; re-arming the deadline", .{});
@@ -1742,6 +1742,13 @@ pub fn main() !void {
 fn handleInboundReadable(daemon: *S2sDaemon, batch: *ChangeList, slot: usize) void {
     const session = daemon.getInbound(slot) orelse return;
 
+    // A read that needs writable progress belongs to the writable pass, which
+    // clears the state and re-drives this function. Retrying it here would run
+    // the receive driver on the wrong readiness direction and stage another
+    // writable arm; the gate reads live state, so it also holds for a readable
+    // event already in this batch, before or after the writable one.
+    if (session.read_retry == .write) return;
+
     // If TLS handshake is in progress, drive it instead of parsing XML
     if (session.isTlsHandshaking()) {
         continueTlsHandshake(daemon, batch, slot, session);
@@ -1766,8 +1773,8 @@ fn handleInboundReadable(daemon: *S2sDaemon, batch: *ChangeList, slot: usize) vo
     while (true) {
         // T250: plaintext bytes on the wire while a <proceed/> is parked
         // behind a partial flush are a protocol error, parsed or not.
-        if (session.tls_upgrade_pending and session.read_start < session.read_end) {
-            log.warn("inbound S2S id={d}: {d} plaintext bytes while TLS upgrade pending: stream policy-violation", .{ slot, session.read_end - session.read_start });
+        if (session.tls_upgrade_pending and session.readableSlice().len > 0) {
+            log.warn("inbound S2S id={d}: {d} plaintext bytes while TLS upgrade pending: stream policy-violation", .{ slot, session.readableSlice().len });
             sendStreamError(session, .policy_violation);
             _ = session.flushWrite() catch {};
             daemon.closeInbound(batch, slot);
@@ -1816,8 +1823,8 @@ fn handleInboundReadable(daemon: *S2sDaemon, batch: *ChangeList, slot: usize) vo
         // STARTTLS read-ahead hygiene (T250): plaintext bytes beyond <proceed/>
         // mean the peer spoke before receiving it; they are a protocol error,
         // never silently discarded at handshake completion.
-        if ((session.isTlsHandshaking() or session.tls_upgrade_pending) and session.read_start < session.read_end) {
-            log.warn("inbound S2S id={d}: {d} plaintext bytes after <proceed/>: stream policy-violation", .{ slot, session.read_end - session.read_start });
+        if ((session.isTlsHandshaking() or session.tls_upgrade_pending) and session.readableSlice().len > 0) {
+            log.warn("inbound S2S id={d}: {d} plaintext bytes after <proceed/>: stream policy-violation", .{ slot, session.readableSlice().len });
             sendStreamError(session, .policy_violation);
             _ = session.flushWrite() catch {};
             daemon.closeInbound(batch, slot);
@@ -1847,6 +1854,11 @@ fn handleInboundReadable(daemon: *S2sDaemon, batch: *ChangeList, slot: usize) vo
         recv_attempts += 1;
         const n = session.recv() catch |err| {
             if (err == error.WouldBlock) break;
+            if (err == error.ReadWantWrite) {
+                session.read_retry = .write;
+                _ = armInboundReadRetry(daemon, batch, slot, session);
+                return;
+            }
             daemon.closeInbound(batch, slot);
             return;
         };
@@ -1893,8 +1905,7 @@ fn continueTlsHandshake(daemon: *S2sDaemon, batch: *ChangeList, slot: usize, ses
         // Invariant: no plaintext can outlive <proceed/> (T250 rejects any
         // leftover with policy-violation); the zeroing stays as a start
         // state guard.
-        session.read_start = 0;
-        session.read_end = 0;
+        session.resetReadBuffer();
 
         // OpenSSL may have buffered application data internally during
         // the handshake (client pipelines Finished + new stream open).
@@ -3069,11 +3080,34 @@ fn closeInboundWithStreamError(daemon: *S2sDaemon, batch: *ChangeList, slot: usi
 
 /// Arm the direction that can advance the inbound byte cursor. A TLS
 /// retry blocked on read progress is the exception: read dispatch resumes
-/// it explicitly, so writable interest would only spin.
+/// it explicitly, so writable interest would only spin. A read waiting on
+/// output progress is the other exception: its own one-shot edge is armed,
+/// and that pass flushes the outbox after re-driving the read.
 fn armInboundWriteRetry(daemon: *S2sDaemon, batch: *ChangeList, slot: usize, session: *S2sSession, op: []const u8) bool {
     if (session.write_retry == .read) return true;
+    if (session.read_retry == .write) return true;
     batch.addWriteOnce(session.fd, INBOUND_UDATA_BASE + slot) catch {
         log.warn("inbound S2S id={d}: {s} failed; closing session", .{ slot, op });
+        daemon.closeInbound(batch, slot);
+        return false;
+    };
+    return true;
+}
+
+/// A TLS read that wanted output progress wakes on the same writable edge as
+/// an outbox retry. The edge is one-shot because an idle writable socket is
+/// otherwise a permanent readiness source, and read interest is held off for
+/// the wait: with output blocked, a level-triggered read edge would wake the
+/// loop on every pass for a read that cannot run. Writable dispatch clears
+/// the state and re-enables reads once the re-drive no longer needs output.
+fn armInboundReadRetry(daemon: *S2sDaemon, batch: *ChangeList, slot: usize, session: *S2sSession) bool {
+    batch.addWriteOnce(session.fd, INBOUND_UDATA_BASE + slot) catch {
+        log.warn("inbound S2S id={d}: read retry arm failed; closing session", .{slot});
+        daemon.closeInbound(batch, slot);
+        return false;
+    };
+    batch.disableRead(session.fd, INBOUND_UDATA_BASE + slot) catch {
+        log.warn("inbound S2S id={d}: read retry hold failed; closing session", .{slot});
         daemon.closeInbound(batch, slot);
         return false;
     };
@@ -3121,6 +3155,30 @@ fn resumeReadBlockedInboundWrite(daemon: *S2sDaemon, batch: *ChangeList, slot: u
 
 fn handleInboundWritable(daemon: *S2sDaemon, batch: *ChangeList, slot: usize) void {
     const session = daemon.getInbound(slot) orelse return;
+
+    // A TLS read blocked behind output progress owns the first writable pass.
+    // The redrive is one level deep: if it still needs write progress, read
+    // dispatch has already re-armed the edge and this pass must not fall
+    // through into unrelated outbox work.
+    if (session.read_retry == .write) {
+        session.read_retry = .none;
+        handleInboundReadable(daemon, batch, slot);
+        if (daemon.getInbound(slot) == null) return;
+        if (session.read_retry == .write) return;
+        // The wait held read interest off. A DANE lookup started by the
+        // re-drive holds it too and its completion lifts that one; the two
+        // waits never overlap, because no receive runs while a lookup pends.
+        // A lost EV_ENABLE strands the session with reads disabled forever
+        // (L5): close rather than lie.
+        if (!session.dane_lookup_pending) {
+            batch.enableRead(session.fd, INBOUND_UDATA_BASE + slot) catch {
+                daemon.inbound_kevent_closes += 1;
+                log.warn("inbound S2S id={d}: kevent read re-enable failed after a read retry; closing session", .{slot});
+                daemon.closeInbound(batch, slot);
+                return;
+            };
+        }
+    }
 
     // If TLS handshake wants to write, drive the handshake
     if (session.isTlsHandshaking()) {
@@ -4316,7 +4374,7 @@ fn performInboundDane(daemon: *S2sDaemon, batch: *ChangeList, session: *S2sSessi
     // Inbound read interest is level-triggered: left armed while the
     // lookup pends, any peer byte spins the loop until the chain lands.
     if (session.dane_lookup_pending) {
-        batch.disableRead(session.fd) catch {
+        batch.disableRead(session.fd, INBOUND_UDATA_BASE + session.id) catch {
             // A lost EV_DISABLE leaves the read armed on a lookup that
             // refuses every byte: the loop spins (L5). Close rather
             // than lie; returning true keeps the caller off the freed
@@ -4477,7 +4535,7 @@ fn finishInboundDane(self: *S2sDaemon, session: *S2sSession, status: dns_async.T
     session.dane_key = 0;
     session.dane_tlsa_status = status;
     // Re-arm the read interest performInboundDane held for the wait.
-    batch.enableRead(session.fd) catch {
+    batch.enableRead(session.fd, INBOUND_UDATA_BASE + slot) catch {
         // A lost EV_ENABLE strands the session with reads held off
         // forever (L5): close rather than lie.
         self.inbound_kevent_closes += 1;
@@ -6165,6 +6223,210 @@ test "S2sDaemon: an inbound read-blocked TLS write waits for readable progress" 
     handleInboundReadable(&daemon, &cl, 1);
     try std.testing.expect(daemon.getInbound(1) == in1.session);
     try std.testing.expectEqual(attempts_before_read + 1, in1.session.write_flush_attempts);
+}
+
+test "S2sDaemon: a TLS read wanting writable progress arms the writable retry" {
+    const alloc = std.testing.allocator;
+    var daemon = try S2sDaemon.init(alloc, "us.example");
+    defer daemon.deinit();
+
+    const in1 = try makeTestInboundTcp(alloc, &daemon, 1);
+    defer posix.close(in1.peer_fd);
+
+    // A connect-state SSL_read first owes a ClientHello. Keep the kernel send
+    // queue full so that read cannot make the output progress it needs.
+    const sndbuf: c_int = 8192;
+    try posix.setsockopt(in1.session.fd, posix.SOL.SOCKET, posix.SO.SNDBUF, std.mem.asBytes(&sndbuf));
+    var filler: [4096]u8 = undefined;
+    @memset(&filler, 'x');
+    var blocked_rounds: u8 = 0;
+    while (blocked_rounds < 4) {
+        _ = posix.write(in1.session.fd, &filler) catch |err| switch (err) {
+            error.WouldBlock => {
+                blocked_rounds += 1;
+                std.Thread.sleep(2 * std.time.ns_per_ms);
+                continue;
+            },
+            else => return error.FillFailed,
+        };
+        blocked_rounds = 0;
+    }
+
+    var client_ctx = try SslContext.initClient();
+    defer client_ctx.deinit();
+    client_ctx.disableKtls();
+    in1.session.tls_conn = .{ .conn = try SslConn.initClient(client_ctx, in1.session.fd, null) };
+    in1.session.tls_state = .established;
+
+    var scratch: [8]posix.Kevent = undefined;
+    var cl = ChangeList.init(&scratch);
+    handleInboundReadable(&daemon, &cl, 1);
+
+    try std.testing.expect(daemon.getInbound(1) == in1.session);
+    try std.testing.expectEqual(session_mod.ReadRetryState.write, in1.session.read_retry);
+    // One one-shot writable edge for the retry, and read interest held off
+    // for the wait.
+    try std.testing.expectEqual(@as(usize, 2), cl.count());
+    const ev = cl.slice()[0];
+    try std.testing.expect(ev.filter == std.c.EVFILT.WRITE);
+    try std.testing.expect(ev.flags & std.c.EV.ONESHOT != 0);
+    const hold = cl.slice()[1];
+    try std.testing.expect(hold.filter == std.c.EVFILT.READ);
+    try std.testing.expect(hold.flags & std.c.EV.DISABLE != 0);
+    // The hold keeps the session's dispatch tag: a change to an existing
+    // knote rewrites its udata.
+    try std.testing.expectEqual(INBOUND_UDATA_BASE + 1, hold.udata);
+
+    // Ordinary readable dispatch must not retry a read the writable pass
+    // owns: no receive attempt on the wrong readiness direction and no new
+    // writable registration, however often the read edge wakes the loop.
+    cl.reset();
+    handleInboundReadable(&daemon, &cl, 1);
+    try std.testing.expectEqual(@as(usize, 0), cl.count());
+    try std.testing.expectEqual(session_mod.ReadRetryState.write, in1.session.read_retry);
+
+    // A producer answering during this window must not reach the transport
+    // before the pending read is retried: the dialback answer stays queued
+    // for the writable pass that owns the read retry, which also stages
+    // nothing while that pass is pending.
+    const attempts_before_producer = in1.session.write_flush_attempts;
+    answerDbResultInvalid(&daemon, &cl, in1.session, "them.example", "them.example");
+    try std.testing.expectEqual(attempts_before_producer, in1.session.write_flush_attempts);
+    try std.testing.expect(in1.session.hasPendingWrite());
+    try std.testing.expectEqual(@as(usize, 0), cl.count());
+
+    // Both events in one batch: a readable that arrives while the writable
+    // pass owns the retry stays gated, before or after that writable, and
+    // only the writable pass clears the state and invokes the receive
+    // driver. Output is still blocked here, so each writable re-drive stalls
+    // again and re-arms.
+    handleInboundReadable(&daemon, &cl, 1);
+    try std.testing.expectEqual(@as(usize, 0), cl.count());
+    handleInboundWritable(&daemon, &cl, 1);
+    try std.testing.expectEqual(session_mod.ReadRetryState.write, in1.session.read_retry);
+    const staged_after_writable = cl.count();
+    try std.testing.expectEqual(@as(usize, 2), staged_after_writable);
+    try std.testing.expect(cl.slice()[0].filter == std.c.EVFILT.WRITE);
+    try std.testing.expect(cl.slice()[1].filter == std.c.EVFILT.READ);
+    try std.testing.expect(cl.slice()[1].flags & std.c.EV.DISABLE != 0);
+    handleInboundReadable(&daemon, &cl, 1);
+    try std.testing.expectEqual(staged_after_writable, cl.count());
+
+    // Once output space exists, the writable pass re-drives the read first.
+    // The connect-state SSL_read can then send its ClientHello and returns to
+    // ordinary read starvation rather than re-arming writable readiness.
+    var drain_buf: [8192]u8 = undefined;
+    var drained: usize = 0;
+    while (true) {
+        const n = posix.read(in1.peer_fd, &drain_buf) catch |err| switch (err) {
+            error.WouldBlock => break,
+            else => return error.DrainFailed,
+        };
+        if (n == 0) break;
+        drained += n;
+    }
+    try std.testing.expect(drained > 0);
+    try std.testing.expect(try waitFdEvent(in1.session.fd, std.c.EVFILT.WRITE, 1000));
+    cl.reset();
+    handleInboundWritable(&daemon, &cl, 1);
+    try std.testing.expect(daemon.getInbound(1) == in1.session);
+    try std.testing.expectEqual(session_mod.ReadRetryState.none, in1.session.read_retry);
+    // The answer's single flush attempt belongs to this pass, after the read
+    // re-drive. It stays queued: a connect-state connection cannot put
+    // application data on the wire before the handshake completes, so the
+    // re-drive arms one writable edge for the outbox. The retry's read hold
+    // is lifted after it, now that the re-drive no longer needs output.
+    try std.testing.expectEqual(attempts_before_producer + 1, in1.session.write_flush_attempts);
+    try std.testing.expect(in1.session.hasPendingWrite());
+    try std.testing.expectEqual(@as(usize, 2), cl.count());
+    const outbox_arm = cl.slice()[0];
+    try std.testing.expect(outbox_arm.filter == std.c.EVFILT.WRITE);
+    try std.testing.expect(outbox_arm.flags & std.c.EV.ONESHOT != 0);
+    const lifted = cl.slice()[1];
+    try std.testing.expect(lifted.filter == std.c.EVFILT.READ);
+    try std.testing.expect(lifted.flags & std.c.EV.ENABLE != 0);
+    try std.testing.expectEqual(INBOUND_UDATA_BASE + 1, lifted.udata);
+}
+
+test "S2sDaemon: a lifted read hold routes the next readable event to its session" {
+    const alloc = std.testing.allocator;
+    var daemon = try S2sDaemon.init(alloc, "us.example");
+    defer daemon.deinit();
+
+    const in1 = try makeTestInboundTcp(alloc, &daemon, 1);
+    defer posix.close(in1.peer_fd);
+
+    // The session's persistent read registration with its dispatch tag, on a
+    // real kqueue: the loop routes an inbound readable event by this tag.
+    const kq = try posix.kqueue();
+    defer posix.close(kq);
+    var scratch: [8]posix.Kevent = undefined;
+    var cl = ChangeList.init(&scratch);
+    var events: [8]posix.Kevent = undefined;
+    const nowait: posix.timespec = .{ .sec = 0, .nsec = 0 };
+    try cl.addRead(in1.session.fd, INBOUND_UDATA_BASE + 1);
+    try std.testing.expectEqual(@as(usize, 0), try posix.kevent(kq, cl.slice(), &events, &nowait));
+
+    // A connect-state SSL_read first owes a ClientHello. Keep the kernel send
+    // queue full so that read cannot make the output progress it needs.
+    const sndbuf: c_int = 8192;
+    try posix.setsockopt(in1.session.fd, posix.SOL.SOCKET, posix.SO.SNDBUF, std.mem.asBytes(&sndbuf));
+    var filler: [4096]u8 = undefined;
+    @memset(&filler, 'x');
+    var blocked_rounds: u8 = 0;
+    while (blocked_rounds < 4) {
+        _ = posix.write(in1.session.fd, &filler) catch |err| switch (err) {
+            error.WouldBlock => {
+                blocked_rounds += 1;
+                std.Thread.sleep(2 * std.time.ns_per_ms);
+                continue;
+            },
+            else => return error.FillFailed,
+        };
+        blocked_rounds = 0;
+    }
+
+    var client_ctx = try SslContext.initClient();
+    defer client_ctx.deinit();
+    client_ctx.disableKtls();
+    in1.session.tls_conn = .{ .conn = try SslConn.initClient(client_ctx, in1.session.fd, null) };
+    in1.session.tls_state = .established;
+
+    // The read stalls on output progress: the retry arms the writable edge
+    // and holds the read off, on the real kqueue.
+    cl.reset();
+    handleInboundReadable(&daemon, &cl, 1);
+    try std.testing.expectEqual(session_mod.ReadRetryState.write, in1.session.read_retry);
+    try std.testing.expectEqual(@as(usize, 0), try posix.kevent(kq, cl.slice(), &events, &nowait));
+
+    // Output space appears: the one-shot writable edge fires on the real
+    // kqueue, and that pass re-drives the read, then lifts the hold.
+    var drain_buf: [8192]u8 = undefined;
+    while (true) {
+        const n = posix.read(in1.peer_fd, &drain_buf) catch |err| switch (err) {
+            error.WouldBlock => break,
+            else => return error.DrainFailed,
+        };
+        if (n == 0) break;
+    }
+    var wait: posix.timespec = .{ .sec = 1, .nsec = 0 };
+    const fired = try posix.kevent(kq, &.{}, &events, &wait);
+    try std.testing.expectEqual(@as(usize, 1), fired);
+    try std.testing.expectEqual(std.c.EVFILT.WRITE, events[0].filter);
+    try std.testing.expectEqual(INBOUND_UDATA_BASE + 1, events[0].udata);
+    cl.reset();
+    handleInboundWritable(&daemon, &cl, 1);
+    try std.testing.expectEqual(session_mod.ReadRetryState.none, in1.session.read_retry);
+    try std.testing.expectEqual(@as(usize, 0), try posix.kevent(kq, cl.slice(), &events, &nowait));
+
+    // The next peer byte must come back tagged for this session. A lift that
+    // rewrites the knote's udata delivers tag 0, and the loop routes that
+    // nowhere: the session is silently stranded.
+    _ = try posix.write(in1.peer_fd, "x");
+    const delivered = try posix.kevent(kq, &.{}, &events, &wait);
+    try std.testing.expectEqual(@as(usize, 1), delivered);
+    try std.testing.expectEqual(std.c.EVFILT.READ, events[0].filter);
+    try std.testing.expectEqual(INBOUND_UDATA_BASE + 1, events[0].udata);
 }
 
 test "S2sDaemon: a post-SASL empty receive returns to kqueue readiness" {
@@ -11482,7 +11744,7 @@ test "S2sDaemon: bytes pipelined behind the post-TLS stream open wait for the DA
     var early_buf: [4096]u8 = undefined;
     const early = early_buf[0..drainTlsPeer(&peer, &early_buf)];
     try std.testing.expect(std.mem.indexOf(u8, early, "type='invalid'") == null);
-    try std.testing.expect(in1.session.read_end > in1.session.read_start);
+    try std.testing.expect(in1.session.readableSlice().len > 0);
 
     // Land the chain as absent; the completion sends the features and
     // then parses the buffered verify exactly once.

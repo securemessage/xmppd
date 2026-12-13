@@ -345,7 +345,7 @@ pub fn LaneRunner(comptime Store: type, comptime Hooks: type) type {
                 const pend = conn.pendingSendBytes();
                 if (!self.read_paused[slot] and pend > self.rx_pause_at) {
                     self.read_paused[slot] = true;
-                    self.batch.disableRead(conn.fd) catch {
+                    self.batch.disableRead(conn.fd, CLIENT_UDATA_BASE + slot) catch {
                         Hooks.log.err("change list full pausing IPC slot {d} on auth lane {d}: closing the lane", .{ slot, self.id });
                         self.closeLane(slot);
                         return;
@@ -354,7 +354,7 @@ pub fn LaneRunner(comptime Store: type, comptime Hooks: type) type {
                     Hooks.log.warn("IPC client {d} on auth lane {d}: {d}B outbound backlog > {d}B -- pausing intake until drained", .{ slot, self.id, pend, self.rx_pause_at });
                 } else if (self.read_paused[slot] and pend < self.rx_resume_at) {
                     self.read_paused[slot] = false;
-                    self.batch.enableRead(conn.fd) catch {
+                    self.batch.enableRead(conn.fd, CLIENT_UDATA_BASE + slot) catch {
                         Hooks.log.err("change list full resuming IPC slot {d} on auth lane {d}: closing the lane", .{ slot, self.id });
                         self.closeLane(slot);
                         return;

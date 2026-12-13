@@ -312,15 +312,21 @@ pub const ChangeList = struct {
     }
 
     /// Enable read monitoring for an fd (must be previously added).
-    pub fn enableRead(self: *ChangeList, fd: posix.fd_t) !void {
+    ///
+    /// `udata` must repeat the registration's tag. FreeBSD rewrites an
+    /// existing knote's udata on every change to it (kern_event.c,
+    /// kqueue_register), so a toggle that omits the tag leaves the filter
+    /// enabled but delivering 0: the loop can no longer route the event.
+    pub fn enableRead(self: *ChangeList, fd: posix.fd_t, udata: usize) !void {
         if (self.skipClosedFd(fd, "enableRead")) return;
-        try self.append(makeKevent(@intCast(fd), std.c.EVFILT.READ, std.c.EV.ENABLE, 0));
+        try self.append(makeKevent(@intCast(fd), std.c.EVFILT.READ, std.c.EV.ENABLE, udata));
     }
 
-    /// Disable read monitoring for an fd without removing it.
-    pub fn disableRead(self: *ChangeList, fd: posix.fd_t) !void {
+    /// Disable read monitoring for an fd without removing it. `udata` must
+    /// repeat the registration's tag, for the reason given on `enableRead`.
+    pub fn disableRead(self: *ChangeList, fd: posix.fd_t, udata: usize) !void {
         if (self.skipClosedFd(fd, "disableRead")) return;
-        try self.append(makeKevent(@intCast(fd), std.c.EVFILT.READ, std.c.EV.DISABLE, 0));
+        try self.append(makeKevent(@intCast(fd), std.c.EVFILT.READ, std.c.EV.DISABLE, udata));
     }
 
     /// Add an fd's write filter registered but disabled, in DISPATCH
@@ -337,16 +343,18 @@ pub const ChangeList = struct {
 
     /// Enable write monitoring for an fd (must be previously added).
     /// On a DISPATCH knote this is the only arm needed after EAGAIN:
-    /// one delivery auto-disables it again.
-    pub fn enableWrite(self: *ChangeList, fd: posix.fd_t) !void {
+    /// one delivery auto-disables it again. `udata` must repeat the
+    /// registration's tag, for the reason given on `enableRead`.
+    pub fn enableWrite(self: *ChangeList, fd: posix.fd_t, udata: usize) !void {
         if (self.skipClosedFd(fd, "enableWrite")) return;
-        try self.append(makeKevent(@intCast(fd), std.c.EVFILT.WRITE, std.c.EV.ENABLE, 0));
+        try self.append(makeKevent(@intCast(fd), std.c.EVFILT.WRITE, std.c.EV.ENABLE, udata));
     }
 
-    /// Disable write monitoring for an fd without removing it.
-    pub fn disableWrite(self: *ChangeList, fd: posix.fd_t) !void {
+    /// Disable write monitoring for an fd without removing it. `udata` must
+    /// repeat the registration's tag, for the reason given on `enableRead`.
+    pub fn disableWrite(self: *ChangeList, fd: posix.fd_t, udata: usize) !void {
         if (self.skipClosedFd(fd, "disableWrite")) return;
-        try self.append(makeKevent(@intCast(fd), std.c.EVFILT.WRITE, std.c.EV.DISABLE, 0));
+        try self.append(makeKevent(@intCast(fd), std.c.EVFILT.WRITE, std.c.EV.DISABLE, udata));
     }
 
     /// Add a one-shot or repeating timer. `udata` is returned with every
@@ -587,7 +595,9 @@ pub const EventLoop = struct {
             .flags = 0,
             .fflags = std.c.NOTE.TRIGGER,
             .data = 0,
-            .udata = 0,
+            // A change to an existing knote rewrites its udata, so the
+            // trigger repeats the token the knote was registered with.
+            .udata = (Token{ .index = 0, .gen = 0, .kind = token_kinds.self_wake }).toUdata(),
         };
         try keventctl(self.kq, &.{trigger});
     }
@@ -631,11 +641,13 @@ pub const EventLoop = struct {
     /// - `fd` — the file descriptor
     /// - `filter` — which filter to modify
     /// - `enable` — `true` to enable, `false` to disable
+    /// - `udata`: the registration's tag; a change to an existing knote
+    ///   rewrites its udata, so it must be repeated here
     ///
     /// ## Errors
     /// - `error.FileDescriptorInvalid` — fd is not open
     /// - `error.EventNotFound` — fd was never registered for this filter
-    pub fn modifyFd(self: *EventLoop, fd: posix.fd_t, filter: Filter, enable: bool) !void {
+    pub fn modifyFd(self: *EventLoop, fd: posix.fd_t, filter: Filter, enable: bool, udata: usize) !void {
         const kfilter: i16 = switch (filter) {
             .read => std.c.EVFILT.READ,
             .write => std.c.EVFILT.WRITE,
@@ -647,7 +659,7 @@ pub const EventLoop = struct {
             @intCast(fd),
             kfilter,
             flags,
-            0,
+            udata,
         )};
 
         try keventctl(self.kq, &changelist);
@@ -1535,6 +1547,68 @@ test "ChangeList: addWriteOnce fires once then stops" {
     try std.testing.expectEqual(@as(usize, 0), events2.len);
 }
 
+test "ChangeList: a lifted read hold delivers its dispatch tag" {
+    const kq = try posix.kqueue();
+    defer posix.close(kq);
+
+    var fds: [2]posix.fd_t = undefined;
+    if (std.c.socketpair(std.c.AF.UNIX, std.c.SOCK.STREAM, 0, &fds) != 0) return error.SocketPairFailed;
+    defer posix.close(fds[0]);
+    defer posix.close(fds[1]);
+
+    var scratch: [4]posix.Kevent = undefined;
+    var batch = ChangeList.init(&scratch);
+    var events: [4]posix.Kevent = undefined;
+    const nowait: posix.timespec = .{ .sec = 0, .nsec = 0 };
+
+    // The session's registration: read interest with its dispatch tag.
+    try batch.addRead(fds[0], 42);
+    try std.testing.expectEqual(@as(usize, 0), try posix.kevent(kq, batch.slice(), &events, &nowait));
+
+    // The hold, with peer data arriving behind it.
+    batch.reset();
+    try batch.disableRead(fds[0], 42);
+    try std.testing.expectEqual(@as(usize, 0), try posix.kevent(kq, batch.slice(), &events, &nowait));
+    _ = try posix.write(fds[1], "x");
+    try std.testing.expectEqual(@as(usize, 0), try posix.kevent(kq, &.{}, &events, &nowait));
+
+    // The lift. The loop routes the pending readable event by its tag alone:
+    // an enable that rewrites the knote's udata strands the session.
+    batch.reset();
+    try batch.enableRead(fds[0], 42);
+    const n = try posix.kevent(kq, batch.slice(), &events, &nowait);
+    try std.testing.expectEqual(@as(usize, 1), n);
+    try std.testing.expectEqual(std.c.EVFILT.READ, events[0].filter);
+    try std.testing.expectEqual(@as(usize, 42), events[0].udata);
+}
+
+test "ChangeList: a re-armed DISPATCH write delivers its dispatch tag" {
+    const kq = try posix.kqueue();
+    defer posix.close(kq);
+
+    var fds: [2]posix.fd_t = undefined;
+    if (std.c.socketpair(std.c.AF.UNIX, std.c.SOCK.STREAM, 0, &fds) != 0) return error.SocketPairFailed;
+    defer posix.close(fds[0]);
+    defer posix.close(fds[1]);
+
+    var scratch: [4]posix.Kevent = undefined;
+    var batch = ChangeList.init(&scratch);
+    var events: [4]posix.Kevent = undefined;
+    const nowait: posix.timespec = .{ .sec = 0, .nsec = 0 };
+
+    // The accept-time registration: a write knote that auto-disables on
+    // delivery, so every later flush re-arms it with a bare enable.
+    try batch.addWriteDisabled(fds[0], 77);
+    try std.testing.expectEqual(@as(usize, 0), try posix.kevent(kq, batch.slice(), &events, &nowait));
+
+    batch.reset();
+    try batch.enableWrite(fds[0], 77);
+    const n = try posix.kevent(kq, batch.slice(), &events, &nowait);
+    try std.testing.expectEqual(@as(usize, 1), n);
+    try std.testing.expectEqual(std.c.EVFILT.WRITE, events[0].filter);
+    try std.testing.expectEqual(@as(usize, 77), events[0].udata);
+}
+
 test "EventLoop: modifyFd disable and enable" {
     var loop = try EventLoop.init(std.testing.allocator, 16);
     defer loop.deinit();
@@ -1544,19 +1618,20 @@ test "EventLoop: modifyFd disable and enable" {
     defer posix.close(pipe_fds[1]);
 
     // Add and immediately disable
-    try loop.addFd(pipe_fds[0], .read, 0);
-    try loop.modifyFd(pipe_fds[0], .read, false);
+    try loop.addFd(pipe_fds[0], .read, 0x5E55);
+    try loop.modifyFd(pipe_fds[0], .read, false, 0x5E55);
 
     // Write data — should NOT trigger (disabled)
     _ = try posix.write(pipe_fds[1], "test");
     const events1 = try loop.poll(50);
     try std.testing.expectEqual(@as(usize, 0), events1.len);
 
-    // Re-enable — should now fire
-    try loop.modifyFd(pipe_fds[0], .read, true);
+    // Re-enable: it fires again, still tagged for its registration
+    try loop.modifyFd(pipe_fds[0], .read, true, 0x5E55);
     const events2 = try loop.poll(50);
     try std.testing.expectEqual(@as(usize, 1), events2.len);
     try std.testing.expect(events2[0] == .fd_readable);
+    try std.testing.expectEqual(@as(usize, 0x5E55), events2[0].fd_readable.udata);
 }
 
 test "S10: removeWrite after the backlog drains lets kevent block again" {
@@ -1630,10 +1705,10 @@ test "S28: staging a closed fd (-1) is a no-op, never a panic" {
     try batch.addWriteOnce(-1, 0xA);
     try batch.removeRead(-1);
     try batch.removeWrite(-1);
-    try batch.enableRead(-1);
-    try batch.disableRead(-1);
-    try batch.enableWrite(-1);
-    try batch.disableWrite(-1);
+    try batch.enableRead(-1, 0xA);
+    try batch.disableRead(-1, 0xA);
+    try batch.enableWrite(-1, 0xA);
+    try batch.disableWrite(-1, 0xA);
     batch.purgeFd(-1);
 
     try std.testing.expectEqual(@as(usize, 0), batch.slice().len);
