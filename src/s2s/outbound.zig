@@ -2153,6 +2153,46 @@ test "S2sDaemon: an RRset with no usable record arms PKIX, not DANE" {
     try std.testing.expectEqual(ssl.DaneMode.pkix, conn.dane_state.?.mode());
 }
 
+test "S2sDaemon: an all-malformed RRset arms PKIX, not DANE" {
+    const alloc = std.testing.allocator;
+    var daemon = try S2sDaemon.init(alloc, "us.example");
+    defer daemon.deinit();
+
+    const conn = try daemon.pool.getOrCreate("us.example", "them.example");
+    // The resolver's malformed placeholder: usage 255 survives transport
+    // but never the module's usability filter, so the set modes .pkix and
+    // the target takes the fallback rather than a lookup-failure retry.
+    const records = [_]ssl.DaneRecord{.{
+        .usage = 255,
+        .selector = 255,
+        .matching_type = 255,
+        .data = "",
+    }};
+    try adoptTestTarget(conn, &records);
+
+    try std.testing.expectEqual(OutboundDaneArm.pkix, armOutboundDane(&daemon, conn));
+    try std.testing.expectEqual(ssl.DaneMode.pkix, conn.dane_state.?.mode());
+}
+
+test "S2sDaemon: a malformed placeholder never blocks the parseable record's DANE arm" {
+    const alloc = std.testing.allocator;
+    var daemon = try S2sDaemon.init(alloc, "us.example");
+    defer daemon.deinit();
+
+    const conn = try daemon.pool.getOrCreate("us.example", "them.example");
+    var digest: [32]u8 = undefined;
+    std.crypto.hash.sha2.Sha256.hash("peer-cert", &digest, .{});
+    const records = [_]ssl.DaneRecord{
+        .{ .usage = 3, .selector = 0, .matching_type = 1, .data = &digest },
+        .{ .usage = 255, .selector = 255, .matching_type = 255, .data = "" },
+    };
+    try adoptTestTarget(conn, &records);
+
+    // The good record survives filtering and decides: DANE is armed.
+    try std.testing.expectEqual(OutboundDaneArm.armed, armOutboundDane(&daemon, conn));
+    try std.testing.expectEqual(ssl.DaneMode.dane, conn.dane_state.?.mode());
+}
+
 test "S2sDaemon: a matching record past the 64-record cap is never truncated" {
     const alloc = std.testing.allocator;
     var daemon = try S2sDaemon.init(alloc, "us.example");

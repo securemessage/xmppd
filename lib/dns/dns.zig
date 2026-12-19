@@ -108,6 +108,32 @@ pub fn parseTlsaRdata(rdata: []const u8, alloc: std.mem.Allocator) !TlsaRecord {
     };
 }
 
+/// Parse one TLSA RR's RDATA like parseTlsaRdata, except that wire bytes
+/// the record grammar rejects come back as the malformed placeholder
+/// rather than an error: the record was published, and the verifier's
+/// record set must count it even though nothing in it is usable. The
+/// placeholder carries the module's Record.malformed field values, which
+/// its usability filter rejects, so the record can never take part in a
+/// match. Only allocation failure is an error.
+pub fn parseTlsaRdataOrMalformed(rdata: []const u8, alloc: std.mem.Allocator) error{OutOfMemory}!TlsaRecord {
+    const parsed = dane.parseRdata(rdata) catch {
+        return .{
+            .usage = @intFromEnum(dane.Record.malformed.usage),
+            .selector = @intFromEnum(dane.Record.malformed.selector),
+            .matching_type = @intFromEnum(dane.Record.malformed.matching_type),
+            .association_data = try alloc.dupe(u8, dane.Record.malformed.data),
+        };
+    };
+    const association_data = try alloc.dupe(u8, parsed.data);
+
+    return TlsaRecord{
+        .usage = @intFromEnum(parsed.usage),
+        .selector = @intFromEnum(parsed.selector),
+        .matching_type = @intFromEnum(parsed.matching_type),
+        .association_data = association_data,
+    };
+}
+
 /// Parse a DNS name from label format into a dotted string.
 /// Label format: len byte + label bytes, terminated by 0x00.
 /// The input is peer-controlled wire data, so the RFC 1035 2.3.4 bounds

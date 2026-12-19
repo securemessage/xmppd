@@ -2587,7 +2587,7 @@ pub const Resolver = struct {
                 for (msg.rrs) |rr| {
                     if (rr.rtype != KIND_TLSA) continue;
                     saw = true;
-                    const rec = dns.parseTlsaRdata(rr.rdata, self.alloc) catch continue;
+                    const rec = dns.parseTlsaRdataOrMalformed(rr.rdata, self.alloc) catch continue;
                     tlsa_recs.append(self.alloc, rec) catch {
                         // The association data was allocated before the append: free it
                         // rather than leaking one record per refused answer.
@@ -2595,10 +2595,12 @@ pub const Resolver = struct {
                         continue;
                     };
                 }
-                // Parsed records are .present; an answer whose TLSA
-                // records all failed to parse is lookup_failed (the
-                // lookup produced nothing usable), and a NOERROR
-                // answer with no TLSA records at all is .absent.
+                // Any TLSA RR the answer carried is .present: wire
+                // bytes the record grammar rejects arrive as malformed
+                // placeholders, and the verifier's record set decides
+                // what is usable. lookup_failed means the lookup
+                // produced nothing at all (allocation failure), and a
+                // NOERROR answer with no TLSA records is .absent.
                 const status: TlsaStatus = if (tlsa_recs.items.len > 0) .present else if (saw) .lookup_failed else .absent;
                 self.emitAndAdvance(job, tlsa_recs.items, status);
             },
@@ -2612,7 +2614,7 @@ pub const Resolver = struct {
                 for (msg.rrs) |rr| {
                     if (rr.rtype != KIND_TLSA) continue;
                     saw = true;
-                    const rec = dns.parseTlsaRdata(rr.rdata, self.alloc) catch continue;
+                    const rec = dns.parseTlsaRdataOrMalformed(rr.rdata, self.alloc) catch continue;
                     tlsa_recs.append(self.alloc, rec) catch {
                         // The association data was allocated before the append: free it
                         // rather than leaking one record per refused answer.
@@ -2621,9 +2623,10 @@ pub const Resolver = struct {
                     };
                 }
                 // The fallback targets share one host: the same TLSA
-                // owner name covers every emitted address. As above:
-                // parsed records .present, all-unparsable
-                // lookup_failed, no records .absent.
+                // owner name covers every emitted address. The status
+                // rule is the .tlsa branch's: carried records (malformed
+                // ones as placeholders) are .present, nothing carried
+                // is lookup_failed, no records is .absent.
                 const status: TlsaStatus = if (tlsa_recs.items.len > 0) .present else if (saw) .lookup_failed else .absent;
                 self.emitFallbackTargets(job, tlsa_recs.items, status) catch return self.dropJob(job, .failed);
                 self.complete(job);
@@ -3181,6 +3184,9 @@ const FakeDns = struct {
     tlsa_nxdomain: std.atomic.Value(bool) = std.atomic.Value(bool).init(false),
     /// When set, the TLSA answer carries a record too short to parse.
     tlsa_garbage: std.atomic.Value(bool) = std.atomic.Value(bool).init(false),
+    /// When set, the TLSA answer carries a parseable record followed by
+    /// a truncated one, so the RRset mixes usable and malformed data.
+    tlsa_mixed: std.atomic.Value(bool) = std.atomic.Value(bool).init(false),
     /// When set, AAAA queries are answered with ::1 so dual-stack
     /// paths have real data.
     a_aaaa: std.atomic.Value(bool) = std.atomic.Value(bool).init(false),
@@ -3417,6 +3423,11 @@ const FakeDns = struct {
                 } else {
                     appendAnswerHdr(alloc, &answers, wire.TYPE_TLSA, 60, 7);
                     answers.appendSlice(alloc, &.{ 3, 0, 1, 0xDE, 0xAD, 0xBE, 0xEF }) catch {};
+                }
+                if (self.tlsa_mixed.load(.monotonic)) {
+                    ancount = 2;
+                    appendAnswerHdr(alloc, &answers, wire.TYPE_TLSA, 60, 2);
+                    answers.appendSlice(alloc, &.{ 3, 0 }) catch {};
                 }
             }
         }
@@ -9074,7 +9085,7 @@ test "dns-async: a fallback TLSA answer marks the targets present" {
     try std.testing.expect(res.targets[0].tlsa.len >= 1);
 }
 
-test "dns-async: a fallback unparsable TLSA answer is lookup_failed" {
+test "dns-async: a fallback unparsable TLSA answer is present with a malformed placeholder" {
     const srv = try startFakeDns(false, "");
     defer stopFakeDns(srv);
     srv.empty_srv.store(true, .monotonic);
@@ -9090,14 +9101,21 @@ test "dns-async: a fallback unparsable TLSA answer is lookup_failed" {
     var spins: usize = 0;
     while (ctx.status == null and spins < 200) : (spins += 1) r.step(50);
 
+    // The record was published: it carries as the malformed placeholder
+    // and the answer is .present, so the verifier's record set counts it
+    // and the unusable-only set takes the PKIX fallback rather than a
+    // lookup-failure retry.
     try std.testing.expectEqual(Status.resolved, ctx.status.?);
     var res = ctx.res.?;
     defer res.deinitOn(std.testing.allocator);
     try std.testing.expectEqual(@as(usize, 1), res.targets.len);
-    try std.testing.expectEqual(TlsaStatus.lookup_failed, res.targets[0].tlsa_status);
+    try std.testing.expectEqual(TlsaStatus.present, res.targets[0].tlsa_status);
+    try std.testing.expectEqual(@as(usize, 1), res.targets[0].tlsa.len);
+    try std.testing.expectEqual(@as(u8, 255), res.targets[0].tlsa[0].usage);
+    try std.testing.expectEqual(@as(usize, 0), res.targets[0].tlsa[0].association_data.len);
 }
 
-test "dns-async: an unparsable TLSA answer is lookup_failed, not absent" {
+test "dns-async: an unparsable TLSA answer is present with a malformed placeholder" {
     const srv = try startFakeDns(false, "");
     defer stopFakeDns(srv);
     srv.srv_many = 1;
@@ -9113,13 +9131,44 @@ test "dns-async: an unparsable TLSA answer is lookup_failed, not absent" {
     var spins: usize = 0;
     while (ctx.status == null and spins < 200) : (spins += 1) r.step(50);
 
-    // A TLSA RRset that cannot be parsed gave the lookup nothing
-    // usable: temporary failure, never PKIX.
+    // Same carriage as the fallback path: the truncated record arrives
+    // as the usage-255 placeholder under .present, never lookup_failed.
     try std.testing.expectEqual(Status.resolved, ctx.status.?);
     var res = ctx.res.?;
     defer res.deinitOn(std.testing.allocator);
     try std.testing.expectEqual(@as(usize, 1), res.targets.len);
-    try std.testing.expectEqual(TlsaStatus.lookup_failed, res.targets[0].tlsa_status);
+    try std.testing.expectEqual(TlsaStatus.present, res.targets[0].tlsa_status);
+    try std.testing.expectEqual(@as(usize, 1), res.targets[0].tlsa.len);
+    try std.testing.expectEqual(@as(u8, 255), res.targets[0].tlsa[0].usage);
+}
+
+test "dns-async: a mixed TLSA answer carries the parseable record and the malformed placeholder" {
+    const srv = try startFakeDns(false, "");
+    defer stopFakeDns(srv);
+    srv.srv_many = 1;
+    srv.tlsa_mixed.store(true, .monotonic);
+
+    var r = Resolver.init(std.testing.allocator);
+    defer r.deinit();
+    r.setServer(try net.Address.parseIp("127.0.0.1", srv.port));
+    var ctx = TestCtx{};
+    r.setCallback(.{ .ctx = &ctx, .fun = TestCtx.onResolve });
+
+    try r.resolve("svc.test", .client, 5222, 3, true);
+    var spins: usize = 0;
+    while (ctx.status == null and spins < 200) : (spins += 1) r.step(50);
+
+    // Wire order is kept: the parseable usage-3 record first, then the
+    // truncated one as the placeholder. The verifier can still match
+    // the good record while the set counts both as published.
+    try std.testing.expectEqual(Status.resolved, ctx.status.?);
+    var res = ctx.res.?;
+    defer res.deinitOn(std.testing.allocator);
+    try std.testing.expectEqual(@as(usize, 1), res.targets.len);
+    try std.testing.expectEqual(TlsaStatus.present, res.targets[0].tlsa_status);
+    try std.testing.expectEqual(@as(usize, 2), res.targets[0].tlsa.len);
+    try std.testing.expectEqual(@as(u8, 3), res.targets[0].tlsa[0].usage);
+    try std.testing.expectEqual(@as(u8, 255), res.targets[0].tlsa[1].usage);
 }
 
 test "dns-async: a real TLSA send failure in finishTarget is lookup_failed" {

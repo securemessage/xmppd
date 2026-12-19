@@ -1464,15 +1464,17 @@ pub fn applyInboundDaneResult(self: *S2sDaemon, session: *S2sSession, status: dn
                 for (recs.items) |r| self.allocator.free(r.association_data);
                 recs.deinit(self.allocator);
             }
-            // The resolver's own rule (lib/dns/async.zig): parsed records
-            // are .present; an answer whose TLSA records all failed to
-            // parse or append is .lookup_failed (a temporary failure,
-            // never proof of absence); no TLSA records at all is .absent.
+            // The resolver's own rule (lib/dns/async.zig): any TLSA RR
+            // the answer carried is .present, with wire bytes the record
+            // grammar rejects arriving as malformed placeholders the
+            // verifier's record set counts but never matches;
+            // .lookup_failed means nothing carried (allocation failure)
+            // and no TLSA records at all is .absent.
             var saw = false;
             for (res.?.rrs) |rr| {
                 if (rr.rtype != @intFromEnum(dns_async.RType.tlsa)) continue;
                 saw = true;
-                const rec = dns.parseTlsaRdata(rr.rdata, self.allocator) catch continue;
+                const rec = dns.parseTlsaRdataOrMalformed(rr.rdata, self.allocator) catch continue;
                 recs.append(self.allocator, rec) catch {
                     self.allocator.free(rec.association_data);
                     continue;
