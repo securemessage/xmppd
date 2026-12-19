@@ -50,11 +50,34 @@
 #   A7 respin on df52d5c: the final -Dcpu=baseline measurement is 1314920.
 #     The growth is in long-lived startup state for the two inline Server
 #     instances, not per-connection stack use; further growth is still flagged.
+#   T-0E3F8970 at master 1adb3a4 (2026-12-19), corrected per zed review 1259:
+#     the lane went red with #109 and stayed red. Bisected over merge commits
+#     on -Dcpu=baseline builds, cross-checked against the runner's job logs.
+#     main.main +1984, main.workerThread +16 from #109 (merge 0d4cc3e,
+#       "core: move TLS handshakes off worker loops"): main owns an inline
+#       handshake_pool.Pool, and Server gained the pool and shared-shutdown
+#       pointers.
+#     main.workerThread +40960 from #116 (merge 580e00f, commit 80ce7e8):
+#       SubscriptionCache.Entry stores the owner bare JID (key[320]) and a
+#       hit requires it to match, because the FNV-1a slot hash alone served
+#       one account's subscriber list to another. Two tables of 64 entries
+#       add 40960 B per Server. Necessary state; the worker cap moves to the
+#       measured 402976.
+#     main.main +81920 from the same #116 counted that state TWICE: the
+#       single-fd branch returns, and only the multi-fd branch can reach the
+#       other Server, so the second inline Server reservation was never two
+#       live workers' state. src/core/main.zig now shares one Server stack
+#       slot between the mutually exclusive branches (cache ownership
+#       unchanged), dropping main.main to the measured 983144, below the
+#       prior cap. The cap is pinned DOWN to the measurement; the earlier
+#       "two inline Server instances" framing in this log is superseded.
+#       T-DA9FFF1C restructures the daemon main() functions into command
+#       tables and shrinks the frame further; lower the cap when it lands.
 archive_queue.ArchiveWriteQueue.init	186000
 c2s.lifecycle.acceptConnections	17312
 listener.Listener.accept	25952
-main.main	1314920
-main.workerThread	362000
+main.main	983144
+main.workerThread	402976
 muc.fanout.longestEncodedRealJid	212224
 muc.handler.handleMucDiscoItems	179040
 muc.handler.handleMucGroupchat	17048
