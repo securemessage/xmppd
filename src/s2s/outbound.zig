@@ -2111,6 +2111,33 @@ test "S2sDaemon: outbound DANE refuses a PKIX-EE record over the wrong certifica
     try std.testing.expectEqual(ssl.Failure.no_match, result.verdict.?.failure.?);
 }
 
+test "S2sDaemon: outbound DANE verifies through the good record when a malformed one rides along" {
+    const alloc = std.testing.allocator;
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    try test_support.genSelfSigned(alloc, tmp.dir);
+
+    const leaf_der = try test_support.readCertDer(alloc, tmp.dir, "cert.pem");
+    defer alloc.free(leaf_der);
+
+    var daemon = try S2sDaemon.init(alloc, "us.example");
+    defer daemon.deinit();
+
+    // The resolver carries wire garbage as the usage-255 placeholder. The
+    // verifier's record set counts it toward the published total but never
+    // matches it, so the handshake authenticates through the real record
+    // exactly as if the garbage had never been on the wire.
+    const tlsa = [_]ssl.DaneRecord{
+        .{ .usage = 255, .selector = 255, .matching_type = 255, .data = "" },
+        .{ .usage = 3, .selector = 0, .matching_type = 0, .data = leaf_der },
+    };
+    const result = try runTestDaneHandshakeNamed(&daemon, tmp.dir, &.{"localhost"}, &tlsa);
+    try std.testing.expect(result.completed);
+    try std.testing.expectEqual(ssl.Outcome.verified, result.verdict.?.outcome);
+    try std.testing.expectEqual(ssl.Usage.dane_ee, result.verdict.?.matched.?.usage);
+    try std.testing.expectEqual(@as(u16, 1), result.verdict.?.matched.?.record_index);
+}
+
 test "S2sDaemon: outbound DANE refuses a forged anchor (case 6)" {
     const alloc = std.testing.allocator;
     var tmp = std.testing.tmpDir(.{});
