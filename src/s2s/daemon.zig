@@ -53,6 +53,7 @@ const handleOutboundReadable = @import("outbound.zig").handleOutboundReadable;
 const fabricateResolution = @import("outbound.zig").fabricateResolution;
 const handleOutboundWritable = @import("outbound.zig").handleOutboundWritable;
 const drainTlsPeer = @import("testrig.zig").drainTlsPeer;
+const ensureTestTlsContexts = @import("testrig.zig").ensureTestTlsContexts;
 const latchPeerReset = @import("testrig.zig").latchPeerReset;
 const makeTestTlsLink = @import("testrig.zig").makeTestTlsLink;
 const nsFixtureSocket = @import("testrig.zig").nsFixtureSocket;
@@ -2650,12 +2651,16 @@ test "S2sDaemon: a deadline on the last target backs the conn off" {
     try std.testing.expect(conn.retry_ident != 0);
 }
 
-test "S2sDaemon: a TLSA answer with only unparsable records is lookup_failed" {
+test "S2sDaemon: a TLSA answer with only unparsable records is present as malformed placeholders" {
     const alloc = std.testing.allocator;
     const wire = @import("wire");
     var daemon = try S2sDaemon.init(alloc, "us.example");
     defer daemon.deinit();
     daemon.bindResolver();
+    // A present answer enters inbound verification, which needs the
+    // verifier context built; the session has no TLS link, so the verify
+    // itself bows out and dialback decides, exactly as in production.
+    try ensureTestTlsContexts(&daemon);
 
     const dead = try nsFixtureSocket();
     defer posix.close(dead.fd);
@@ -2670,8 +2675,9 @@ test "S2sDaemon: a TLSA answer with only unparsable records is lookup_failed" {
     // Skip the SRV hops: the rule under test is the TLSA hop's.
     in1.session.dane_phase = .tlsa;
 
-    // One TLSA RR whose rdata is too short to parse: the resolver's rule
-    // makes this lookup_failed (temporary), never proof of absence.
+    // One TLSA RR whose rdata is too short to parse: the record still
+    // arrived, so the answer is .present, with the wire bytes carried as
+    // the malformed placeholder the verifier counts but never matches.
     const rrs = try alloc.alloc(wire.Rr, 1);
     rrs[0] = .{
         .name = try alloc.dupe(u8, "_5269._tcp.them.example"),
@@ -2681,7 +2687,10 @@ test "S2sDaemon: a TLSA answer with only unparsable records is lookup_failed" {
         .rdata = try alloc.dupe(u8, &.{ 0x03, 0x01 }),
     };
     applyInboundDaneResult(&daemon, in1.session, .resolved, .{ .rrs = rrs, .ttl = 300 });
-    try std.testing.expectEqual(dns_async.TlsaStatus.lookup_failed, in1.session.dane_tlsa_status);
+    try std.testing.expectEqual(dns_async.TlsaStatus.present, in1.session.dane_tlsa_status);
+    try std.testing.expectEqual(@as(usize, 1), in1.session.dane_tlsa_records.len);
+    try std.testing.expectEqual(@as(u8, 255), in1.session.dane_tlsa_records[0].usage);
+    try std.testing.expectEqual(@as(usize, 0), in1.session.dane_tlsa_records[0].association_data.len);
 }
 
 test "S2sDaemon: a TLSA adoption that cannot allocate is lookup_failed" {

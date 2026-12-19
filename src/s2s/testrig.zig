@@ -106,6 +106,36 @@ pub fn initTestTlsContextsFrom(daemon: *S2sDaemon, cert_dir: std.fs.Dir) !void {
     }
 }
 
+/// Pre-seed one of the daemon's DANE contexts with `pem_file` (inside
+/// `cert_dir`) as its trust anchor. `initTestTlsContextsFrom` fills null
+/// slots only, so the harness then runs with this store-loaded context,
+/// which is what a PKIX usage (0 or 1) needs to verify at all. Tests that
+/// do not call this keep the store empty, the missing-store state.
+pub fn installTrustFileCtx(
+    daemon: *S2sDaemon,
+    cert_dir: std.fs.Dir,
+    pem_file: []const u8,
+    kind: enum { client_dane, verifier },
+) !void {
+    const alloc = std.testing.allocator;
+    const base = try cert_dir.realpathAlloc(alloc, ".");
+    defer alloc.free(base);
+    const pem_path = try std.fmt.allocPrint(alloc, "{s}/{s}", .{ base, pem_file });
+    defer alloc.free(pem_path);
+
+    var ctx = switch (kind) {
+        .client_dane => try SslContext.initClientDaneWithCert(null, null),
+        .verifier => try SslContext.initDaneVerifier(),
+    };
+    errdefer ctx.deinit();
+    ctx.disableKtls();
+    try ctx.loadVerifyFile(pem_path);
+    switch (kind) {
+        .client_dane => daemon.tls_client_ctx_dane = ctx,
+        .verifier => daemon.dane_verify_ctx = ctx,
+    }
+}
+
 /// A client context for the test peer: it presents `cert_dir`'s certificate,
 /// which the inbound side requests (SSL_VERIFY_PEER in initServer).
 pub fn initTestPeerCtx(alloc: std.mem.Allocator, cert_dir: std.fs.Dir) !SslContext {

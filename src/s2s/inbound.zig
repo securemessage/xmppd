@@ -48,6 +48,7 @@ const drainTlsPeer = @import("testrig.zig").drainTlsPeer;
 const ensureTestTlsContexts = @import("testrig.zig").ensureTestTlsContexts;
 const initTestPeerCtx = @import("testrig.zig").initTestPeerCtx;
 const initTestTlsContextsFrom = @import("testrig.zig").initTestTlsContextsFrom;
+const installTrustFileCtx = @import("testrig.zig").installTrustFileCtx;
 const makeS2sTestTcpPair = @import("testrig.zig").makeS2sTestTcpPair;
 const moveRawTlsFlight = @import("testrig.zig").moveRawTlsFlight;
 const nsFixtureSocket = @import("testrig.zig").nsFixtureSocket;
@@ -3106,6 +3107,55 @@ test "S2sDaemon: inbound DANE admits a chain anchored at the TLSA DANE-TA" {
     const verdict = (try runTestInboundDane(&daemon, tmp.dir, "localhost", &tlsa)).?;
     try std.testing.expectEqual(ssl.Outcome.verified, verdict.outcome);
     try std.testing.expectEqual(ssl.Usage.dane_ta, verdict.matched.?.usage);
+}
+
+test "S2sDaemon: inbound DANE admits a PKIX-TA record when the store anchors the chain" {
+    const alloc = std.testing.allocator;
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    try test_support.genDaneTaRig(alloc, tmp.dir);
+
+    const ca_der = try test_support.readCertDer(alloc, tmp.dir, "ca.pem");
+    defer alloc.free(ca_der);
+
+    var daemon = try S2sDaemon.init(alloc, "us.example");
+    defer daemon.deinit();
+    try installTrustFileCtx(&daemon, tmp.dir, "ca.pem", .verifier);
+
+    const tlsa = [_]dns.TlsaRecord{.{
+        .usage = 0,
+        .selector = 0,
+        .matching_type = 0,
+        .association_data = ca_der,
+    }};
+    const verdict = (try runTestInboundDane(&daemon, tmp.dir, "localhost", &tlsa)).?;
+    try std.testing.expectEqual(ssl.Outcome.verified, verdict.outcome);
+    try std.testing.expectEqual(ssl.Usage.pkix_ta, verdict.matched.?.usage);
+}
+
+test "S2sDaemon: inbound DANE refuses a PKIX usage no store can anchor" {
+    const alloc = std.testing.allocator;
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    try test_support.genDaneTaRig(alloc, tmp.dir);
+
+    const ca_der = try test_support.readCertDer(alloc, tmp.dir, "ca.pem");
+    defer alloc.free(ca_der);
+
+    var daemon = try S2sDaemon.init(alloc, "us.example");
+    defer daemon.deinit();
+    // The verifier context keeps its store empty. Inbound verification runs
+    // after the handshake, so the connection exists either way and the
+    // verdict is the rejection.
+    const tlsa = [_]dns.TlsaRecord{.{
+        .usage = 0,
+        .selector = 0,
+        .matching_type = 0,
+        .association_data = ca_der,
+    }};
+    const verdict = (try runTestInboundDane(&daemon, tmp.dir, "localhost", &tlsa)).?;
+    try std.testing.expectEqual(ssl.Outcome.failed, verdict.outcome);
+    try std.testing.expectEqual(ssl.Failure.pkix_failed, verdict.failure.?);
 }
 
 test "S2sDaemon: inbound DANE refuses a forged anchor (case 6)" {

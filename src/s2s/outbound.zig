@@ -37,6 +37,7 @@ const drainPeer = @import("inbound.zig").drainPeer;
 const TestTlsLink = @import("testrig.zig").TestTlsLink;
 const drainTlsPeer = @import("testrig.zig").drainTlsPeer;
 const initTestTlsContextsFrom = @import("testrig.zig").initTestTlsContextsFrom;
+const installTrustFileCtx = @import("testrig.zig").installTrustFileCtx;
 const makeS2sTestTcpPair = @import("testrig.zig").makeS2sTestTcpPair;
 const makeTestServerRoleTlsLink = @import("testrig.zig").makeTestServerRoleTlsLink;
 const makeTestTlsLink = @import("testrig.zig").makeTestTlsLink;
@@ -1967,6 +1968,116 @@ test "S2sDaemon: outbound DANE admits a DANE-TA record for the issuing CA" {
     try std.testing.expect(result.completed);
     try std.testing.expectEqual(ssl.Outcome.verified, result.verdict.?.outcome);
     try std.testing.expectEqual(ssl.Usage.dane_ta, result.verdict.?.matched.?.usage);
+}
+
+test "S2sDaemon: outbound DANE admits a PKIX-TA record when the store anchors the chain" {
+    const alloc = std.testing.allocator;
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    try test_support.genDaneTaRig(alloc, tmp.dir);
+
+    const ca_der = try test_support.readCertDer(alloc, tmp.dir, "ca.pem");
+    defer alloc.free(ca_der);
+
+    var daemon = try S2sDaemon.init(alloc, "us.example");
+    defer daemon.deinit();
+    // Usage 0 constrains a public trust anchor: the chain must also validate
+    // to the context's store, so the fixture CA is loaded into it. Like
+    // DANE-TA, a PKIX-TA match still runs the name check.
+    try installTrustFileCtx(&daemon, tmp.dir, "ca.pem", .client_dane);
+
+    const tlsa = [_]ssl.DaneRecord{.{
+        .usage = 0,
+        .selector = 0,
+        .matching_type = 0,
+        .data = ca_der,
+    }};
+    const result = try runTestDaneHandshakeNamed(&daemon, tmp.dir, &.{"localhost"}, &tlsa);
+    try std.testing.expect(result.completed);
+    try std.testing.expectEqual(ssl.Outcome.verified, result.verdict.?.outcome);
+    try std.testing.expectEqual(ssl.Usage.pkix_ta, result.verdict.?.matched.?.usage);
+}
+
+test "S2sDaemon: outbound DANE admits a PKIX-EE record when the store anchors the chain" {
+    const alloc = std.testing.allocator;
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    try test_support.genDaneTaRig(alloc, tmp.dir);
+
+    const leaf_der = try test_support.readCertDer(alloc, tmp.dir, "leaf.pem");
+    defer alloc.free(leaf_der);
+
+    var daemon = try S2sDaemon.init(alloc, "us.example");
+    defer daemon.deinit();
+    try installTrustFileCtx(&daemon, tmp.dir, "ca.pem", .client_dane);
+
+    // Usage 1 pins the end-entity certificate itself; the chain above it
+    // must still validate to the store.
+    const tlsa = [_]ssl.DaneRecord{.{
+        .usage = 1,
+        .selector = 0,
+        .matching_type = 0,
+        .data = leaf_der,
+    }};
+    const result = try runTestDaneHandshakeNamed(&daemon, tmp.dir, &.{"localhost"}, &tlsa);
+    try std.testing.expect(result.completed);
+    try std.testing.expectEqual(ssl.Outcome.verified, result.verdict.?.outcome);
+    try std.testing.expectEqual(ssl.Usage.pkix_ee, result.verdict.?.matched.?.usage);
+}
+
+test "S2sDaemon: outbound DANE refuses a PKIX usage no store can anchor" {
+    const alloc = std.testing.allocator;
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    try test_support.genDaneTaRig(alloc, tmp.dir);
+
+    const ca_der = try test_support.readCertDer(alloc, tmp.dir, "ca.pem");
+    defer alloc.free(ca_der);
+
+    var daemon = try S2sDaemon.init(alloc, "us.example");
+    defer daemon.deinit();
+    // No installTrustFileCtx: the DANE context's store is empty, the state a
+    // host without CA certificates is in. The record itself is correct, yet
+    // the chain cannot validate to a store that holds nothing, so the
+    // handshake fails closed instead of passing on the TLSA bytes alone.
+    const tlsa = [_]ssl.DaneRecord{.{
+        .usage = 0,
+        .selector = 0,
+        .matching_type = 0,
+        .data = ca_der,
+    }};
+    const result = try runTestDaneHandshakeNamed(&daemon, tmp.dir, &.{"localhost"}, &tlsa);
+    try std.testing.expect(!result.completed);
+    try std.testing.expectEqual(ssl.Outcome.failed, result.verdict.?.outcome);
+    try std.testing.expectEqual(ssl.Failure.pkix_failed, result.verdict.?.failure.?);
+}
+
+test "S2sDaemon: outbound DANE refuses a PKIX-EE record over the wrong certificate" {
+    const alloc = std.testing.allocator;
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    try test_support.genDaneTaRig(alloc, tmp.dir);
+
+    const ca_der = try test_support.readCertDer(alloc, tmp.dir, "ca.pem");
+    defer alloc.free(ca_der);
+
+    var daemon = try S2sDaemon.init(alloc, "us.example");
+    defer daemon.deinit();
+    try installTrustFileCtx(&daemon, tmp.dir, "ca.pem", .client_dane);
+
+    // The chain validates to the store, but usage 1 pins the leaf and the
+    // association data is the CA's certificate: nothing about the leaf can
+    // satisfy it.
+    const tlsa = [_]ssl.DaneRecord{.{
+        .usage = 1,
+        .selector = 0,
+        .matching_type = 0,
+        .data = ca_der,
+    }};
+    const result = try runTestDaneHandshakeNamed(&daemon, tmp.dir, &.{"localhost"}, &tlsa);
+    try std.testing.expect(!result.completed);
+    try std.testing.expectEqual(ssl.Outcome.failed, result.verdict.?.outcome);
+    try std.testing.expectEqual(ssl.Failure.no_match, result.verdict.?.failure.?);
 }
 
 test "S2sDaemon: outbound DANE refuses a forged anchor (case 6)" {
