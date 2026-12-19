@@ -19,7 +19,7 @@
 //! arm it on the connection with `prepareDane()` before `doHandshake()`, and
 //! read the outcome with `daneVerdict()` afterwards. The records, the
 //! usability filter, digest agility and the verdict all come from the shared
-//! `pacyworld/dane-zig` module; this file only bridges it to `SSL_CTX`/`SSL`.
+//! `buenapp/dane-zig` module; this file only bridges it to `SSL_CTX`/`SSL`.
 //!
 //! Inbound S2S learns the peer domain only after TLS, so it cannot arm the
 //! handshake. `verifyPeerDane()` verifies the presented chain afterwards on a
