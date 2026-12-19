@@ -186,9 +186,14 @@ A head function is matched to its baseline by the first channel that fires:
    same number of code lines pair first, so an unchanged multiset of
    lengths is unchanged debt wherever the copies sit, and what remains
    pairs in length order on both sides. Among interchangeable copies the
-   ones a relocation can still use are consumed last, so which concrete
-   copy pairs here never decides whether channel 3 fires. Keys play no
-   part, so this is the one channel that reaches unproven declarations.
+   ones a relocation can still use are consumed last: where the content
+   claims and the relocation claims together fit in the pool, no copy
+   consumed here can block channel 3. Where they genuinely outnumber the
+   pool, continuity is contested and some claim must go unanswered; which
+   one is decided by the base key order, deterministic in the tree content
+   but otherwise arbitrary, and the losing relocation is new. Keys play no
+   part in the pairing itself, so this is the one channel that reaches
+   unproven declarations.
 3. **Relocation by unique name**: proven on both sides, the name occurs
    once in each tree, the source was not claimed and its key is gone from
    the head tree, and the source's exact bytes do not survive in more than
@@ -216,7 +221,10 @@ What the hard gate guarantees:
   [122], the pairing cannot say which copy changed: growth plus deletion
   and shrink plus deletion read the same, so the shortest-prefix pairing
   is conservative but arbitrary about attribution and does not minimize
-  displacement. What it never does is depend on declaration order.
+  displacement. Declaration order in either tree decides nothing the
+  verdict can observe: ties that measurement and relocation need leave
+  open break on the base key, which is tree content, and copies identical
+  in every structural property are interchangeable by construction.
 
 What it does not guarantee; each case errs loud:
 

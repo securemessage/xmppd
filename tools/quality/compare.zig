@@ -295,9 +295,13 @@ fn matchIdentities(arena: Allocator, m: *Matching) !void {
 /// function shares their unique name, the source key is vacant in the
 /// head and the source bytes do not survive in more than one head copy.
 /// The set mirrors matchNames' criteria except the claimed check, computed
-/// once before content pairing; content pairing avoids these copies while
-/// an interchangeable alternative remains, so which concrete baseline a
-/// tie consumes never decides whether a relocation can happen.
+/// once before content pairing. Content pairing avoids these copies while
+/// an interchangeable alternative remains: where the content claims and
+/// the relocation claims together fit in the pool, no copy consumed here
+/// can block a relocation. Where they genuinely outnumber the pool,
+/// continuity is contested and some claim must go unanswered; which one
+/// is then decided by the base key order, deterministic in the tree
+/// content but otherwise arbitrary, and the losing relocation is new.
 fn markRelocationNeeded(arena: Allocator, m: *Matching) !void {
     var open_names: std.StringHashMapUnmanaged(void) = .empty;
     for (m.head.fns, m.head.proven, 0..) |hf, hproven, i| {
@@ -369,9 +373,10 @@ fn pairExactLengths(m: *Matching, heads: []const usize, pool: *std.ArrayList(usi
         for (pool.items, 0..) |j, at| {
             if (m.base.fns[j].lines != lines) continue;
             // Copies a relocation can still use yield to interchangeable
-            // ones first: the copy consumed here is byte-identical either
-            // way, but consuming the relocation source would decide the
-            // verdict on nothing more than tie order.
+            // ones first, and what then remains tied is broken on the base
+            // key, which is tree content rather than scan order: where the
+            // claims outnumber the copies, which relocation loses is still
+            // deterministic however the base orders its declarations.
             const needed = m.needed[j];
             // Measurements are identical either way; the score only keeps
             // the reported baseline next to the code it came from.
@@ -381,9 +386,13 @@ fn pairExactLengths(m: *Matching, heads: []const usize, pool: *std.ArrayList(usi
             } else if (std.mem.eql(u8, m.base.fns[j].path, m.head.fns[i].path)) {
                 score = 2;
             }
-            const better = best == null or
+            var better = best == null or
                 (best_needed and !needed) or
                 (best_needed == needed and score > best_score);
+            if (!better and best_needed == needed and score == best_score) {
+                const incumbent = m.base.keys[pool.items[best.?]];
+                better = std.mem.lessThan(u8, m.base.keys[j], incumbent);
+            }
             if (better) {
                 best = at;
                 best_score = score;
@@ -427,6 +436,8 @@ fn pairRestByRank(
             const y = mm.base.fns[b].lines;
             if (x != y) return x < y;
             if (mm.needed[a] != mm.needed[b]) return mm.needed[b];
+            if (!std.mem.eql(u8, mm.base.keys[a], mm.base.keys[b]))
+                return std.mem.lessThan(u8, mm.base.keys[a], mm.base.keys[b]);
             return a < b;
         }
     };
@@ -1811,6 +1822,31 @@ test "contract: reformat growth of one copy attributes to the leftover baseline"
 
 const TieTrees = struct { base: analyze.Tree, head: analyze.Tree };
 
+/// Trees for a base f.zig against head f.zig plus g.zig sources.
+fn analyzeTieTrees(
+    arena: Allocator,
+    base_src: []const u8,
+    head_f_src: []const u8,
+    head_g_src: []const u8,
+) !TieTrees {
+    var base_fns: std.ArrayList(analyze.FnStat) = .empty;
+    var head_fns: std.ArrayList(analyze.FnStat) = .empty;
+    const base_file = try analyze.analyzeSource(arena, "f.zig", try toSentinel(arena, base_src), &base_fns, .{});
+    const head_f_file = try analyze.analyzeSource(arena, "f.zig", try toSentinel(arena, head_f_src), &head_fns, .{});
+    const head_g_file = try analyze.analyzeSource(arena, "g.zig", try toSentinel(arena, head_g_src), &head_fns, .{});
+    try testing.expectEqual(@as(u32, 0), base_file.parse_errors + head_f_file.parse_errors + head_g_file.parse_errors);
+    return .{
+        .base = .{
+            .files = try arena.dupe(analyze.FileStat, &.{base_file}),
+            .fns = base_fns.items,
+        },
+        .head = .{
+            .files = try arena.dupe(analyze.FileStat, &.{ head_f_file, head_g_file }),
+            .fns = head_fns.items,
+        },
+    };
+}
+
 /// zed's review 1260 fixture: base f.zig declares proven A.step and
 /// B.step, both 112 lines over one token stream, in switchable order.
 /// In the head one copy survives token-identical inside a conditional
@@ -1830,22 +1866,26 @@ fn relocationTieTrees(arena: Allocator, a_first: bool, second_opaque: bool) !Tie
         break :blk try std.fmt.allocPrint(arena, "{s}{s}", .{ survivor, second });
     } else survivor;
     const moved = try plainContainer(arena, "A", "struct", 109, 1);
-    var base_fns: std.ArrayList(analyze.FnStat) = .empty;
-    var head_fns: std.ArrayList(analyze.FnStat) = .empty;
-    const base_file = try analyze.analyzeSource(arena, "f.zig", try toSentinel(arena, base_src), &base_fns, .{});
-    const head_f_file = try analyze.analyzeSource(arena, "f.zig", try toSentinel(arena, head_f_src), &head_fns, .{});
-    const head_g_file = try analyze.analyzeSource(arena, "g.zig", try toSentinel(arena, moved), &head_fns, .{});
-    try testing.expectEqual(@as(u32, 0), base_file.parse_errors + head_f_file.parse_errors + head_g_file.parse_errors);
-    return .{
-        .base = .{
-            .files = try arena.dupe(analyze.FileStat, &.{base_file}),
-            .fns = base_fns.items,
-        },
-        .head = .{
-            .files = try arena.dupe(analyze.FileStat, &.{ head_f_file, head_g_file }),
-            .fns = head_fns.items,
-        },
-    };
+    return analyzeTieTrees(arena, base_src, head_f_src, moved);
+}
+
+/// The review-1272 competing-relocations construction: the same base as
+/// relocationTieTrees, but the head moves both names to g.zig with token
+/// edits, A.step shrunk to 111 lines (over the hard limit) and B.step to
+/// 75 (over the soft limit only). Two relocation claims and one content
+/// claim compete for two copies: continuity is genuinely contested.
+fn competingRelocationTrees(arena: Allocator, a_first: bool) !TieTrees {
+    const a_part = try plainContainer(arena, "A", "struct", 110, 0);
+    const b_part = try plainContainer(arena, "B", "struct", 110, 0);
+    const base_src = if (a_first)
+        try std.fmt.allocPrint(arena, "{s}{s}", .{ a_part, b_part })
+    else
+        try std.fmt.allocPrint(arena, "{s}{s}", .{ b_part, a_part });
+    const survivor = try conditionalContainer(arena, "C", 110, 0);
+    const moved_a = try plainContainer(arena, "A", "struct", 109, 1);
+    const moved_b = try plainContainer(arena, "B", "struct", 73, 1);
+    const g_src = try std.fmt.allocPrint(arena, "{s}{s}", .{ moved_a, moved_b });
+    return analyzeTieTrees(arena, base_src, survivor, g_src);
 }
 
 test "contract: an interchangeable copy never consumes the baseline a relocation needs, both orders" {
@@ -1891,5 +1931,39 @@ test "contract: contested continuity still blocks the relocation, both orders" {
         try testing.expectEqual(@as(u32, 1), t.hard_new);
         try testing.expectEqual(@as(u32, 111), t.new_values[0]);
         try testing.expectEqual(@as(u32, 1), verdict(findings).hard);
+    }
+}
+
+test "contract: competing relocations lose deterministically on the base key, both orders" {
+    // The review 1272 construction: two relocation claims and one content
+    // claim for two copies cannot all be satisfied, so one relocation must
+    // lose. The loser is decided on the base key, not declaration order:
+    // A.step sorts before B.step, its copy is consumed, and it is the one
+    // hard new finding however the base orders its declarations.
+    for ([2]bool{ true, false }) |a_first| {
+        var arena_state = std.heap.ArenaAllocator.init(testing.allocator);
+        defer arena_state.deinit();
+        const arena = arena_state.allocator();
+        const trees = try competingRelocationTrees(arena, a_first);
+        const findings = try compare(arena, trees.head, trees.base, .{}, &.{});
+        var hard_new: u32 = 0;
+        var relocated_b: ?Finding = null;
+        for (findings) |f| {
+            if (f.metric != .fn_lines) continue;
+            if (f.status == .new) {
+                try testing.expectEqual(Level.hard, f.level);
+                try testing.expectEqual(@as(u32, 111), f.value);
+                hard_new += 1;
+            }
+            if (f.status == .existing and f.value == 75) relocated_b = f;
+        }
+        try testing.expectEqual(@as(u32, 1), hard_new);
+        // B.step's relocation is the one that survives: existing against
+        // its own baseline, shrunk past the soft limit only.
+        const hit = relocated_b orelse return error.TestUnexpectedResult;
+        try testing.expectEqual(@as(?u32, 112), hit.base_value);
+        // One hard trigger for the sacrificed relocation, one soft trigger
+        // for the new unproven identity, in both declaration orders.
+        try testing.expectEqual(Verdict{ .hard = 1, .soft = 1 }, verdict(findings));
     }
 }
