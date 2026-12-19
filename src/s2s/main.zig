@@ -83,6 +83,16 @@ fn resolveHandshakeThreads(v: *const schema.Sections) usize {
     }
 }
 
+/// Load the system PKIX trust store onto one shared context at startup.
+/// Never fatal: a host without CA certificates loses TLSA usages 0/1 and
+/// the PKIX fallback for the connections involved, while usages 2 and 3
+/// verify exactly as before, so the warning says precisely what degrades.
+fn loadSystemTrustWarn(ctx: *SslContext, what: []const u8) void {
+    ctx.loadSystemTrust() catch |err| {
+        log.warn("no CA trust store for the {s} context ({}): TLSA usages 0/1 and the PKIX fallback will fail; usages 2/3 are unaffected", .{ what, err });
+    };
+}
+
 pub fn main() !void {
     var root = root_allocator.Root.init();
     defer root.deinit();
@@ -158,6 +168,13 @@ pub fn main() !void {
         std.fmt.bufPrint(&muc_host_buf, "conference.{s}", .{host}) catch null;
 
     try configureDaemonTls(&daemon, cert_path, key_path);
+    // TLSA usages 0 and 1 and the PKIX fallback verify against the trust
+    // store; usages 2 and 3 never consult it. A host without CA
+    // certificates keeps the daemon up with a loud warning rather than
+    // failing startup: its usage 2/3 federation is unaffected.
+    loadSystemTrustWarn(&daemon.tls_client_ctx_dane.?, "outbound DANE client");
+    loadSystemTrustWarn(&daemon.tls_client_ctx_ca.?, "outbound PKIX client");
+    loadSystemTrustWarn(&daemon.dane_verify_ctx.?, "inbound DANE verifier");
 
     try openDaemonSockets(&daemon, listen_fd, port, address, core_socket);
 

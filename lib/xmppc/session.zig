@@ -604,9 +604,10 @@ pub const Session = struct {
             return null;
         };
         // The RRset survived the module's filtering but OpenSSL accepted none
-        // of it, so no TLSA assertion was checked. The context's store is
-        // empty, so this cannot be a traditional-anchor success; refuse rather
-        // than report a peer we proved nothing about.
+        // of it, so no TLSA assertion was checked. With zero records loaded
+        // OpenSSL verifies against traditional anchors instead, which this
+        // path must never report as a DANE peer; refuse rather than report
+        // a peer we proved nothing about.
         if (self.dane_prepared == .no_usable_records) {
             log.warn("fd={d} tls: TLSA for {s} held no usable record — refusing", .{ self.fd, self.domain });
             self.fail("tls-dane-mismatch");

@@ -50,6 +50,15 @@ fn kev(ident: usize, filter: i16, flags: u16, udata: usize) Kevent {
     return .{ .ident = ident, .filter = filter, .flags = flags, .fflags = 0, .data = 0, .udata = udata };
 }
 
+/// Load the system PKIX trust store onto a shared context. Never fatal: a
+/// host without CA certificates loses TLSA usages 0/1 and the PKIX
+/// fallback, while usages 2 and 3 verify exactly as before.
+fn loadSystemTrustWarn(ctx: *ssl.SslContext, what: []const u8) void {
+    ctx.loadSystemTrust() catch |err| {
+        log.warn("no CA trust store for the {s} context ({}): TLSA usages 0/1 and the PKIX fallback will fail; usages 2/3 are unaffected", .{ what, err });
+    };
+}
+
 /// A generationally-tagged session slot. Stale handles fail `Engine.get`
 /// and late kqueue events fail the same check — the slot was reused.
 pub const Handle = packed struct {
@@ -355,8 +364,9 @@ pub const Engine = struct {
     /// PKIX-verifying client context (lazy): system CA store, per-connection
     /// hostname check. Fallback when DANE brought no TLSA records (T202).
     tls_ctx_ca: ?ssl.SslContext = null,
-    /// DANE-verifying client context (lazy): SSL_VERIFY_PEER with an empty
-    /// store, so only a matched TLSA record can authenticate the peer.
+    /// DANE-verifying client context (lazy): SSL_VERIFY_PEER. The store
+    /// authenticates only TLSA usages 0 and 1; usages 2 and 3 anchor on
+    /// TLSA-matched certificates only.
     tls_ctx_dane: ?ssl.SslContext = null,
     /// Server-authentication policy seeded into each new session
     /// (dane_first default; lab rigs set .none — see xmppc.zig).
@@ -864,16 +874,19 @@ pub const Engine = struct {
     pub fn clientCaTlsContext(self: *Engine) !ssl.SslContext {
         if (self.tls_ctx_ca == null) {
             self.tls_ctx_ca = ssl.SslContext.initClientVerified() catch return error.TlsInit;
+            loadSystemTrustWarn(&self.tls_ctx_ca.?, "PKIX client");
         }
         return self.tls_ctx_ca.?;
     }
 
     /// DANE-verifying client context (lazy). Sessions use it whenever the
-    /// resolution brought usable TLSA records for the target; the TLSA match
-    /// is then the only accepted anchor (T202).
+    /// resolution brought usable TLSA records for the target. The trust
+    /// store is loaded for TLSA usages 0 and 1; usages 2 and 3 never take
+    /// an anchor from it (T202).
     pub fn clientDaneTlsContext(self: *Engine) !ssl.SslContext {
         if (self.tls_ctx_dane == null) {
             self.tls_ctx_dane = ssl.SslContext.initClientDane() catch return error.TlsInit;
+            loadSystemTrustWarn(&self.tls_ctx_dane.?, "DANE client");
         }
         return self.tls_ctx_dane.?;
     }

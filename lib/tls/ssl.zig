@@ -285,28 +285,31 @@ pub const SslContext = struct {
     }
 
     /// Initialize a client-side TLS context with standard PKIX verification:
-    /// the system CA trust store, chain validation, and per-connection
-    /// hostname checking (SslConn.setHostname). This is the fallback path
-    /// when no DANE TLSA records exist for the target.
+    /// chain validation and per-connection hostname checking
+    /// (SslConn.setHostname). This is the fallback path when no DANE TLSA
+    /// records exist for the target. The caller loads the trust store
+    /// explicitly with `loadSystemTrust`: SSL_CTX_set_default_verify_paths
+    /// reports success even when nothing loaded, so it is not used here.
     pub fn initClientVerified() SslError!SslContext {
         const method = c.TLS_client_method() orelse return SslError.SslInitFailed;
         const ctx = c.SSL_CTX_new(method) orelse return SslError.SslInitFailed;
         errdefer c.SSL_CTX_free(ctx);
 
         c.SSL_CTX_set_verify(ctx, c.SSL_VERIFY_PEER, null);
-        if (c.SSL_CTX_set_default_verify_paths(ctx) != 1) {
-            return SslError.SslInitFailed;
-        }
         return .{ .ctx = ctx };
     }
 
     /// Initialize a client-side TLS context that verifies through DANE.
     ///
-    /// SSL_VERIFY_PEER makes the handshake fail unless a TLSA record matches,
-    /// and the store is left empty so no traditional anchor can satisfy it
-    /// (the TLSA match is the only possible anchor). No verify callback is
-    /// installed: nothing may override the result. Kernel TLS is armed as in
-    /// `initClient`; callers disable it when the peer may also offload.
+    /// SSL_VERIFY_PEER makes the handshake fail unless a TLSA record matches.
+    /// No verify callback is installed: nothing may override the result.
+    /// Kernel TLS is armed as in `initClient`; callers disable it when the
+    /// peer may also offload.
+    ///
+    /// TLSA usages 0 and 1 (PKIX-TA/PKIX-EE) additionally require the PKIX
+    /// trust store: call `loadSystemTrust` once after creation. Usages 2 and
+    /// 3 never take an anchor from the store (OpenSSL matches them against
+    /// TLSA records only), so they verify with or without it.
     pub fn initClientDane() SslError!SslContext {
         return initClientDaneWithCert(null, null);
     }
@@ -315,10 +318,10 @@ pub const SslContext = struct {
     /// presents our certificate (SASL EXTERNAL needs it).
     ///
     /// `SSL_VERIFY_PEER` makes the handshake fail unless a TLSA record
-    /// matches, and the store is left empty so no traditional anchor can
-    /// satisfy it. No verify callback is installed: nothing may override the
+    /// matches. No verify callback is installed: nothing may override the
     /// result. Kernel TLS is armed as in `initClient`; callers disable it when
-    /// the peer may also offload.
+    /// the peer may also offload. TLSA usages 0 and 1 need the PKIX trust
+    /// store; see `initClientDane`.
     pub fn initClientDaneWithCert(cert_path: ?[*:0]const u8, key_path: ?[*:0]const u8) SslError!SslContext {
         const method = c.TLS_client_method() orelse return SslError.SslInitFailed;
         const ctx = c.SSL_CTX_new(method) orelse return SslError.SslInitFailed;
@@ -347,7 +350,9 @@ pub const SslContext = struct {
 
     /// Initialize a context used only to verify a peer chain after the
     /// handshake (`SslConn.verifyPeerDane`). It carries the DANE settings and
-    /// an empty store; it is never used for a connection.
+    /// is never used for a connection. Its cert store is the PKIX trust
+    /// store for TLSA usages 0 and 1: call `loadSystemTrust` once after
+    /// creation. Usages 2 and 3 verify with or without it.
     pub fn initDaneVerifier() SslError!SslContext {
         const method = c.TLS_client_method() orelse return SslError.SslInitFailed;
         const ctx = c.SSL_CTX_new(method) orelse return SslError.SslInitFailed;
@@ -390,6 +395,30 @@ pub const SslContext = struct {
         _ = c.SSL_CTX_set_options(ctx, 0x8);
 
         return SslContext{ .ctx = ctx };
+    }
+
+    /// Load the system PKIX trust store into this context, once, at setup.
+    /// Needed to verify TLSA usages 0 and 1 and for the PKIX fallback when
+    /// a peer publishes no usable records; usages 2 and 3 never consult it.
+    /// The module resolves the store location: the linked OpenSSL's
+    /// defaults or SSL_CERT_FILE/SSL_CERT_DIR, falling back to the FreeBSD
+    /// base system store in /etc/ssl. Returns error.NoTrustAnchors when no
+    /// location holds a CA certificate, in which case nothing was loaded.
+    pub fn loadSystemTrust(self: *SslContext) dane_openssl.TrustStoreError!void {
+        return dane_openssl.pkixFallbackContext(@ptrCast(self.ctx));
+    }
+
+    /// Add every CA certificate of one PEM bundle file to this context's
+    /// store, on top of anything already loaded. Usages 2 and 3 never take
+    /// an anchor from the store, so this can only widen what usages 0 and 1
+    /// and the PKIX fallback accept.
+    pub fn loadVerifyFile(self: *SslContext, path: []const u8) error{VerifyFileLoadFailed}!void {
+        var buf: [1024]u8 = undefined;
+        if (path.len == 0 or path.len >= buf.len) return error.VerifyFileLoadFailed;
+        @memcpy(buf[0..path.len], path);
+        buf[path.len] = 0;
+        if (c.SSL_CTX_load_verify_file(self.ctx, buf[0..path.len :0]) != 1)
+            return error.VerifyFileLoadFailed;
     }
 
     /// Disarm kernel-TLS offload on this context (clears the
@@ -578,8 +607,9 @@ pub const SslConn = struct {
     /// Verify this connection's peer chain against DANE records after the
     /// handshake (inbound S2S: the peer domain arrives after TLS, so the
     /// handshake could not be armed). `verify_ctx` must be a dedicated
-    /// context from `initDaneVerifier`; it carries the DANE settings and an
-    /// empty store, so nothing but a TLSA record can anchor the chain.
+    /// context from `initDaneVerifier`. Its store is consulted only for
+    /// TLSA usages 0 and 1; usages 2 and 3 anchor on TLSA-matched
+    /// certificates only, never on a store anchor.
     ///
     /// Chain building and the signature checks run on the calling thread.
     /// ADR-11/F7 moves that work to the handshake pool; until then this runs

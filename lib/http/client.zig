@@ -205,9 +205,11 @@ const PathLog = struct {
 /// daemon, parsing the CA bundle once instead of per request (T357/S8).
 pub const Client = struct {
     ssl_ctx: *c.SSL_CTX,
-    /// Empty-store verification context armed per request with the
-    /// target's TLSA records; kept separate from ssl_ctx so a present
-    /// RRset can never be satisfied by a PKIX anchor (fail closed).
+    /// Verification context armed per request with the target's TLSA
+    /// records; kept separate from ssl_ctx so which store a request
+    /// verifies against is never ambiguous. Its store authenticates only
+    /// TLSA usages 0 and 1: usages 2 and 3 anchor on TLSA-matched
+    /// certificates only, never on a store anchor.
     dane_ctx: ssl.SslContext,
     /// Which (host, port) last logged which verification path at info;
     /// mutated under its own mutex.
@@ -232,6 +234,18 @@ pub const Client = struct {
         // initClientDane arms kernel TLS like every shared initializer;
         // this client stays userland (module header).
         dane_ctx.disableKtls();
+        // TLSA usages 0 and 1 verify against the trust store: the
+        // configured CA bundle when one is set, the system store
+        // otherwise. Never fatal: usages 2 and 3 verify either way.
+        if (ca_file) |path| {
+            dane_ctx.loadVerifyFile(path) catch |err| {
+                log.warn("https: CA bundle {s} not loaded onto the DANE context ({}): TLSA usages 0/1 will fail; usages 2/3 are unaffected", .{ path, err });
+            };
+        } else {
+            dane_ctx.loadSystemTrust() catch |err| {
+                log.warn("https: no CA trust store for the DANE context ({}): TLSA usages 0/1 will fail; usages 2/3 are unaffected", .{err});
+            };
+        }
         return .{ .ssl_ctx = ctx, .dane_ctx = dane_ctx, .path_log = .{} };
     }
 
