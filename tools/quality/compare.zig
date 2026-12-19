@@ -432,10 +432,10 @@ fn pairRestByRank(
         }
 
         fn baseLess(mm: *Matching, a: usize, b: usize) bool {
+            if (mm.needed[a] != mm.needed[b]) return mm.needed[b];
             const x = mm.base.fns[a].lines;
             const y = mm.base.fns[b].lines;
             if (x != y) return x < y;
-            if (mm.needed[a] != mm.needed[b]) return mm.needed[b];
             if (!std.mem.eql(u8, mm.base.keys[a], mm.base.keys[b]))
                 return std.mem.lessThan(u8, mm.base.keys[a], mm.base.keys[b]);
             return a < b;
@@ -1965,5 +1965,124 @@ test "contract: competing relocations lose deterministically on the base key, bo
         // One hard trigger for the sacrificed relocation, one soft trigger
         // for the new unproven identity, in both declaration orders.
         try testing.expectEqual(Verdict{ .hard = 1, .soft = 1 }, verdict(findings));
+    }
+}
+
+/// `pub fn step` over `filler` filler statements of one token stream, the
+/// first `splits` of them broken across two physical lines: the tokens do
+/// not change but the measured length is filler + splits + 2.
+fn stepMethodLayout(arena: Allocator, filler: usize, splits: usize, mark: usize) ![]const u8 {
+    var out: std.Io.Writer.Allocating = .init(arena);
+    try out.writer.writeAll("    pub fn step() void {\n");
+    for (0..filler) |at| {
+        if (at < splits) {
+            try out.writer.print("        _ = @as(u32,\n            {d});\n", .{mark});
+        } else {
+            try out.writer.print("        _ = @as(u32, {d});\n", .{mark});
+        }
+    }
+    try out.writer.writeAll("    }\n");
+    return out.written();
+}
+
+fn plainContainerLayout(arena: Allocator, name: []const u8, filler: usize, splits: usize, mark: usize) ![]const u8 {
+    const step = try stepMethodLayout(arena, filler, splits, mark);
+    return std.fmt.allocPrint(arena, "const {s} = struct {{\n    a: u8,\n{s}}};\n", .{ name, step });
+}
+
+fn conditionalContainerLayout(arena: Allocator, name: []const u8, filler: usize, splits: usize, mark: usize) ![]const u8 {
+    const step = try stepMethodLayout(arena, filler, splits, mark);
+    return std.fmt.allocPrint(arena, "pub const {s} = if (true) struct {{\n{s}}} else void;\n", .{ name, step });
+}
+
+/// The review-1273 residue-pass construction: base f.zig declares proven
+/// A.step (112 lines) and B.step (120 lines) over one token stream, in
+/// switchable order. The head keeps one token-identical copy inside a
+/// conditional container, measured to `head_splits`-dependent length, and
+/// relocates A.step to g.zig with a token edit at 111 lines. The content
+/// claim matches no pool copy length exactly unless head_splits is 8, so
+/// the residue pass decides what it consumes.
+fn residueRelocationTrees(arena: Allocator, a_first: bool, head_splits: usize) !TieTrees {
+    const a_part = try plainContainerLayout(arena, "A", 110, 0, 0);
+    const b_part = try plainContainerLayout(arena, "B", 110, 8, 0);
+    const base_src = if (a_first)
+        try std.fmt.allocPrint(arena, "{s}{s}", .{ a_part, b_part })
+    else
+        try std.fmt.allocPrint(arena, "{s}{s}", .{ b_part, a_part });
+    const survivor = try conditionalContainerLayout(arena, "C", 110, head_splits, 0);
+    const moved = try plainContainerLayout(arena, "A", 109, 0, 1);
+    return analyzeTieTrees(arena, base_src, survivor, moved);
+}
+
+test "contract: an exact-length content claim never blocks the relocation, both orders" {
+    // The control: the survivor measures exactly B.step's 120 lines, so
+    // the exact pass consumes the copy no relocation needs and the move
+    // answers to its own baseline.
+    for ([2]bool{ true, false }) |a_first| {
+        var arena_state = std.heap.ArenaAllocator.init(testing.allocator);
+        defer arena_state.deinit();
+        const arena = arena_state.allocator();
+        const trees = try residueRelocationTrees(arena, a_first, 8);
+        const findings = try compare(arena, trees.head, trees.base, .{}, &.{});
+        var relocated: ?Finding = null;
+        for (findings) |f| {
+            if (f.metric != .fn_lines) continue;
+            try testing.expect(f.status != .new);
+            if (std.mem.eql(u8, f.path, "g.zig")) relocated = f;
+        }
+        const hit = relocated orelse return error.TestUnexpectedResult;
+        try testing.expectEqual(Status.existing, hit.status);
+        try testing.expectEqual(@as(?u32, 112), hit.base_value);
+        try testing.expectEqual(@as(u32, 0), verdict(findings).hard);
+    }
+}
+
+test "contract: a longer residue claim cannot consume the relocation source, both orders" {
+    // The survivor measures 125 lines over the same token stream, matching
+    // no pool copy. The residue pass must leave the 112-line relocation
+    // source alone; the reformat growth is real debt and reports grown
+    // against the 120-line copy, but the relocation survives.
+    for ([2]bool{ true, false }) |a_first| {
+        var arena_state = std.heap.ArenaAllocator.init(testing.allocator);
+        defer arena_state.deinit();
+        const arena = arena_state.allocator();
+        const trees = try residueRelocationTrees(arena, a_first, 13);
+        const findings = try compare(arena, trees.head, trees.base, .{}, &.{});
+        var relocated: ?Finding = null;
+        var grown: u32 = 0;
+        for (findings) |f| {
+            if (f.metric != .fn_lines) continue;
+            try testing.expect(f.status != .new);
+            if (f.status == .grown) grown += 1;
+            if (std.mem.eql(u8, f.path, "g.zig")) relocated = f;
+        }
+        const hit = relocated orelse return error.TestUnexpectedResult;
+        try testing.expectEqual(Status.existing, hit.status);
+        try testing.expectEqual(@as(?u32, 112), hit.base_value);
+        try testing.expectEqual(@as(u32, 1), grown);
+        try testing.expectEqual(@as(u32, 1), verdict(findings).hard);
+    }
+}
+
+test "contract: a shorter residue claim cannot consume the relocation source, both orders" {
+    // The survivor measures 116 lines over the same token stream. Again
+    // the residue pass must not touch the relocation source; attributing
+    // the claim to the longer copy reads as a shrink, so nothing triggers.
+    for ([2]bool{ true, false }) |a_first| {
+        var arena_state = std.heap.ArenaAllocator.init(testing.allocator);
+        defer arena_state.deinit();
+        const arena = arena_state.allocator();
+        const trees = try residueRelocationTrees(arena, a_first, 4);
+        const findings = try compare(arena, trees.head, trees.base, .{}, &.{});
+        var relocated: ?Finding = null;
+        for (findings) |f| {
+            if (f.metric != .fn_lines) continue;
+            try testing.expect(f.status != .new);
+            if (std.mem.eql(u8, f.path, "g.zig")) relocated = f;
+        }
+        const hit = relocated orelse return error.TestUnexpectedResult;
+        try testing.expectEqual(Status.existing, hit.status);
+        try testing.expectEqual(@as(?u32, 112), hit.base_value);
+        try testing.expectEqual(@as(u32, 0), verdict(findings).hard);
     }
 }

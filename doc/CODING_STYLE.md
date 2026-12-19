@@ -185,15 +185,17 @@ A head function is matched to its baseline by the first channel that fires:
    body the pairing is by measurement, never by position: copies over the
    same number of code lines pair first, so an unchanged multiset of
    lengths is unchanged debt wherever the copies sit, and what remains
-   pairs in length order on both sides. Among interchangeable copies the
-   ones a relocation can still use are consumed last: where the content
-   claims and the relocation claims together fit in the pool, no copy
-   consumed here can block channel 3. Where they genuinely outnumber the
-   pool, continuity is contested and some claim must go unanswered; which
-   one is decided by the base key order, deterministic in the tree content
-   but otherwise arbitrary, and the losing relocation is new. Keys play no
-   part in the pairing itself, so this is the one channel that reaches
-   unproven declarations.
+   pairs in length order on both sides. The copies a relocation can still
+   use are consumed last, within one length in the exact pairing and
+   across all lengths in the residue pairing: where the content claims
+   and the relocation claims together fit in the pool, no copy consumed
+   here can block channel 3. Where they genuinely outnumber the pool,
+   continuity is contested and some claim must go unanswered; which one
+   is decided by the pass that consumes the copy, ordering by relocation
+   need, then affinity to the head copy or measured length, then the base
+   key, deterministic in the tree content but otherwise arbitrary, and
+   the losing relocation is new. Keys play no part in the pairing itself,
+   so this is the one channel that reaches unproven declarations.
 3. **Relocation by unique name**: proven on both sides, the name occurs
    once in each tree, the source was not claimed and its key is gone from
    the head tree, and the source's exact bytes do not survive in more than
