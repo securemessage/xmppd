@@ -185,8 +185,10 @@ A head function is matched to its baseline by the first channel that fires:
    body the pairing is by measurement, never by position: copies over the
    same number of code lines pair first, so an unchanged multiset of
    lengths is unchanged debt wherever the copies sit, and what remains
-   pairs in length order on both sides. Keys play no part, so this is the
-   one channel that reaches unproven declarations.
+   pairs in length order on both sides. Among interchangeable copies the
+   ones a relocation can still use are consumed last, so which concrete
+   copy pairs here never decides whether channel 3 fires. Keys play no
+   part, so this is the one channel that reaches unproven declarations.
 3. **Relocation by unique name**: proven on both sides, the name occurs
    once in each tree, the source was not claimed and its key is gone from
    the head tree, and the source's exact bytes do not survive in more than
@@ -209,8 +211,12 @@ What the hard gate guarantees:
   moves, inserted siblings, reordering, renumbered ordinals and duplicated
   bodies included. It is not grown by reordering either, even when copies
   of one body measure different lengths: pairing is by measured length, so
-  only a change in the length multiset itself can report growth, and it
-  reports exactly the copies the multiset difference accounts for.
+  only a change in the length multiset itself can report growth. When the
+  lengths do not line up one to one, say base [112, 132] against head
+  [122], the pairing cannot say which copy changed: growth plus deletion
+  and shrink plus deletion read the same, so the shortest-prefix pairing
+  is conservative but arbitrary about attribution and does not minimize
+  displacement. What it never does is depend on declaration order.
 
 What it does not guarantee; each case errs loud:
 

@@ -236,6 +236,9 @@ const Matching = struct {
     partner: []?usize,
     /// Base functions already paired.
     claimed: []bool,
+    /// Base functions a relocation could still use; content pairing
+    /// avoids them while an interchangeable copy remains.
+    needed: []bool,
 
     fn pair(m: *Matching, head_index: usize, base_index: usize) void {
         m.partner[head_index] = base_index;
@@ -263,10 +266,13 @@ fn matchHead(
         .eligible = eligible,
         .partner = try arena.alloc(?usize, head.fns.len),
         .claimed = try arena.alloc(bool, base.fns.len),
+        .needed = try arena.alloc(bool, base.fns.len),
     };
     @memset(m.partner, null);
     @memset(m.claimed, false);
+    @memset(m.needed, false);
     try matchIdentities(arena, &m);
+    try markRelocationNeeded(arena, &m);
     try matchContent(arena, &m);
     try matchNames(arena, &m);
     for (m.partner, baselines) |p, *b| b.* = if (p) |j| base.fns[j] else null;
@@ -282,6 +288,29 @@ fn matchIdentities(arena: Allocator, m: *Matching) !void {
     for (m.head.keys, m.head.proven, 0..) |key, proven, i| {
         if (!m.open(i) or !proven) continue;
         if (by_key.get(key)) |j| m.pair(i, j);
+    }
+}
+
+/// Marks base functions a relocation can still use: an open proven head
+/// function shares their unique name, the source key is vacant in the
+/// head and the source bytes do not survive in more than one head copy.
+/// The set mirrors matchNames' criteria except the claimed check, computed
+/// once before content pairing; content pairing avoids these copies while
+/// an interchangeable alternative remains, so which concrete baseline a
+/// tie consumes never decides whether a relocation can happen.
+fn markRelocationNeeded(arena: Allocator, m: *Matching) !void {
+    var open_names: std.StringHashMapUnmanaged(void) = .empty;
+    for (m.head.fns, m.head.proven, 0..) |hf, hproven, i| {
+        if (!m.open(i) or !hproven) continue;
+        if (m.head.name_count.get(hf.name).? != 1) continue;
+        try open_names.put(arena, hf.name, {});
+    }
+    for (m.base.fns, m.base.proven, 0..) |bf, bproven, j| {
+        if (!bproven or m.base.name_count.get(bf.name).? != 1) continue;
+        if (!open_names.contains(bf.name)) continue;
+        if (m.head.key_count.contains(m.base.keys[j])) continue;
+        if ((m.head.body_count.get(bf.body_hash) orelse 0) > 1) continue;
+        m.needed[j] = true;
     }
 }
 
@@ -336,8 +365,14 @@ fn pairExactLengths(m: *Matching, heads: []const usize, pool: *std.ArrayList(usi
         const lines = m.head.fns[i].lines;
         var best: ?usize = null;
         var best_score: u32 = 0;
+        var best_needed = true;
         for (pool.items, 0..) |j, at| {
             if (m.base.fns[j].lines != lines) continue;
+            // Copies a relocation can still use yield to interchangeable
+            // ones first: the copy consumed here is byte-identical either
+            // way, but consuming the relocation source would decide the
+            // verdict on nothing more than tie order.
+            const needed = m.needed[j];
             // Measurements are identical either way; the score only keeps
             // the reported baseline next to the code it came from.
             var score: u32 = 1;
@@ -346,9 +381,13 @@ fn pairExactLengths(m: *Matching, heads: []const usize, pool: *std.ArrayList(usi
             } else if (std.mem.eql(u8, m.base.fns[j].path, m.head.fns[i].path)) {
                 score = 2;
             }
-            if (score > best_score) {
+            const better = best == null or
+                (best_needed and !needed) or
+                (best_needed == needed and score > best_score);
+            if (better) {
                 best = at;
                 best_score = score;
+                best_needed = needed;
             }
         }
         if (best) |at| m.pair(i, pool.swapRemove(at));
@@ -357,8 +396,15 @@ fn pairExactLengths(m: *Matching, heads: []const usize, pool: *std.ArrayList(usi
 
 /// What exact pairing left, paired in length order on both sides. The
 /// reading depends only on the multiset of lengths, never on positions
-/// or display keys, and it is the attribution with the least displacement:
-/// a change that grew one copy of several answers for exactly one.
+/// or display keys. When the lengths do not line up one to one the
+/// shortest-prefix pairing is conservative but arbitrary about which copy
+/// changed: base lengths [112, 132] against head [122] pair 122 with 112,
+/// and the multiset cannot say whether that is one copy grown plus the
+/// other deleted or one copy shrunk plus the other deleted. It does not
+/// identify the changed copy and does not minimize displacement; it only
+/// keeps the outcome independent of declaration order, which is the
+/// property the gate relies on. Within one length, copies a relocation
+/// can still use sort last, for the same reason as in pairExactLengths.
 fn pairRestByRank(
     arena: Allocator,
     m: *Matching,
@@ -379,7 +425,9 @@ fn pairRestByRank(
         fn baseLess(mm: *Matching, a: usize, b: usize) bool {
             const x = mm.base.fns[a].lines;
             const y = mm.base.fns[b].lines;
-            return if (x != y) x < y else a < b;
+            if (x != y) return x < y;
+            if (mm.needed[a] != mm.needed[b]) return mm.needed[b];
+            return a < b;
         }
     };
     std.mem.sort(usize, rest.items, m, cmps.headLess);
@@ -1759,4 +1807,89 @@ test "contract: reformat growth of one copy attributes to the leftover baseline"
     try testing.expectEqual(@as(u32, 1), grown);
     try testing.expectEqual(@as(u32, 1), existing_thin);
     try testing.expectEqual(@as(u32, 1), verdict(findings).hard);
+}
+
+const TieTrees = struct { base: analyze.Tree, head: analyze.Tree };
+
+/// zed's review 1260 fixture: base f.zig declares proven A.step and
+/// B.step, both 112 lines over one token stream, in switchable order.
+/// In the head one copy survives token-identical inside a conditional
+/// container while A.step moves to g.zig, shrunk to 111 lines with a
+/// token edit. `second_opaque` adds a second surviving copy, contesting
+/// continuity so the relocation must fail.
+fn relocationTieTrees(arena: Allocator, a_first: bool, second_opaque: bool) !TieTrees {
+    const a_part = try plainContainer(arena, "A", "struct", 110, 0);
+    const b_part = try plainContainer(arena, "B", "struct", 110, 0);
+    const base_src = if (a_first)
+        try std.fmt.allocPrint(arena, "{s}{s}", .{ a_part, b_part })
+    else
+        try std.fmt.allocPrint(arena, "{s}{s}", .{ b_part, a_part });
+    const survivor = try conditionalContainer(arena, "C", 110, 0);
+    const head_f_src = if (second_opaque) blk: {
+        const second = try conditionalContainer(arena, "D", 110, 0);
+        break :blk try std.fmt.allocPrint(arena, "{s}{s}", .{ survivor, second });
+    } else survivor;
+    const moved = try plainContainer(arena, "A", "struct", 109, 1);
+    var base_fns: std.ArrayList(analyze.FnStat) = .empty;
+    var head_fns: std.ArrayList(analyze.FnStat) = .empty;
+    const base_file = try analyze.analyzeSource(arena, "f.zig", try toSentinel(arena, base_src), &base_fns, .{});
+    const head_f_file = try analyze.analyzeSource(arena, "f.zig", try toSentinel(arena, head_f_src), &head_fns, .{});
+    const head_g_file = try analyze.analyzeSource(arena, "g.zig", try toSentinel(arena, moved), &head_fns, .{});
+    try testing.expectEqual(@as(u32, 0), base_file.parse_errors + head_f_file.parse_errors + head_g_file.parse_errors);
+    return .{
+        .base = .{
+            .files = try arena.dupe(analyze.FileStat, &.{base_file}),
+            .fns = base_fns.items,
+        },
+        .head = .{
+            .files = try arena.dupe(analyze.FileStat, &.{ head_f_file, head_g_file }),
+            .fns = head_fns.items,
+        },
+    };
+}
+
+test "contract: an interchangeable copy never consumes the baseline a relocation needs, both orders" {
+    // zed's review 1260 probe: the opaque survivor and the relocation
+    // both have valid claims, and satisfiable claims never interfere,
+    // so the verdict is green however the base orders its declarations.
+    for ([2]bool{ true, false }) |a_first| {
+        var arena_state = std.heap.ArenaAllocator.init(testing.allocator);
+        defer arena_state.deinit();
+        const arena = arena_state.allocator();
+        const trees = try relocationTieTrees(arena, a_first, false);
+        const findings = try compare(arena, trees.head, trees.base, .{}, &.{});
+        var relocated: ?Finding = null;
+        var existing_fat: u32 = 0;
+        for (findings) |f| {
+            if (f.metric != .fn_lines) continue;
+            try testing.expect(f.status != .new);
+            if (f.status == .existing and f.value == 112) existing_fat += 1;
+            if (std.mem.eql(u8, f.path, "g.zig")) relocated = f;
+        }
+        // The moved method answers to its own baseline through the move.
+        const hit = relocated orelse return error.TestUnexpectedResult;
+        try testing.expectEqual(Status.existing, hit.status);
+        try testing.expectEqual(@as(u32, 111), hit.value);
+        try testing.expectEqual(@as(?u32, 112), hit.base_value);
+        // The token-identical survivor pairs by content, not the source.
+        try testing.expectEqual(@as(u32, 1), existing_fat);
+        try testing.expectEqual(@as(u32, 0), verdict(findings).hard);
+    }
+}
+
+test "contract: contested continuity still blocks the relocation, both orders" {
+    // The inverse control: with the source bytes surviving in two head
+    // copies there are more claims than copies, so the relocation cannot
+    // hold and the moved method is new however the base is ordered.
+    for ([2]bool{ true, false }) |a_first| {
+        var arena_state = std.heap.ArenaAllocator.init(testing.allocator);
+        defer arena_state.deinit();
+        const arena = arena_state.allocator();
+        const trees = try relocationTieTrees(arena, a_first, true);
+        const findings = try compare(arena, trees.head, trees.base, .{}, &.{});
+        const t = outcomes(findings);
+        try testing.expectEqual(@as(u32, 1), t.hard_new);
+        try testing.expectEqual(@as(u32, 111), t.new_values[0]);
+        try testing.expectEqual(@as(u32, 1), verdict(findings).hard);
+    }
 }
