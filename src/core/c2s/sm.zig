@@ -1,8 +1,8 @@
 //! # c2s stream management: XEP-0198 state machine
 //!
 //! SM enable/resume, cross-worker resume handoff, session kicks, the SM-ID
-//! map and redirect breadcrumbs moved out of server.zig (ADR-12). Functions
-//! take the worker as `self: *Server`.
+//! map and redirect breadcrumbs. Functions take the worker as
+//! `self: *Server`.
 
 const std = @import("std");
 const posix = std.posix;
@@ -315,6 +315,8 @@ pub fn handleSmResume(self: *Server, session: *Session, elem: xml.Element, chang
     session.stream.state = .active;
     session.roster_interested = detached.roster_interested;
     session.carbons_enabled = detached.carbons_enabled;
+    session.csi_active = detached.csi_active;
+    session.sm_r_outstanding = detached.sm_r_outstanding;
     session.offline_pending = detached.offline_pending;
     session.offline_last_sent_sequence = detached.offline_last_sent_sequence;
     @memcpy(

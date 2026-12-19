@@ -85,8 +85,10 @@ pub const Event = union(enum) {
 /// Event payload lifetime: `element_start`, `element_end` and `text` payloads
 /// are borrowed from the stanza arena and stay valid until the next root or
 /// top-level `element_open` resets it. Consumers must copy anything retained
-/// across items. The stream root name and namespace context live in `ns_arena`
-/// and survive stanza resets until `reset()`.
+/// across items; that includes the `stream_open` element, whose name and
+/// attributes come from the same arena. Only the namespace context (the
+/// tracked root element name and the prefix bindings) lives in `ns_arena`
+/// and survives stanza resets until `reset()`.
 /// Maximum number of namespace prefix bindings (XMPP uses very few)
 pub const max_ns_bindings = 16;
 
@@ -142,10 +144,11 @@ pub fn isResourceLimit(err: anyerror) bool {
 pub const max_item_bytes_pre_auth = 16 * 1024;
 
 /// Largest item an authenticated peer (c2s client or federated server) may
-/// send. Every consumer accumulates a stanza into a 16 KiB buffer before it is
+/// send. The c2s path accumulates a stanza into a 16 KiB buffer before it is
 /// relayed or stored, and the serialization banks are 20 KiB, so a larger item
 /// could never be delivered: accepting it would only spend memory on a stanza
-/// that is dropped later. Sized just above the accumulator so a stanza that
+/// that is dropped later. Inbound s2s forwards raw bytes and needs no
+/// accumulator. Sized just above the accumulator so a stanza that
 /// fits today keeps fitting, while the item's memory stays bounded at
 /// `memoryBudgetFor(20 KiB)` (H6).
 pub const max_item_bytes_authenticated = 20 * 1024;

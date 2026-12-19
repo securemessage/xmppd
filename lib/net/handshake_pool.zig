@@ -570,8 +570,10 @@ fn promoteQueued(lane: *Lane) void {
             }
         }
         const i = idx orelse {
+            // No free slot: the worker still owns a terminal result for this
+            // job, so post one instead of destroying it silently.
             releaseActivationCredit(lane);
-            destroyAcceptedJob(lane, job);
+            completeQueuedJob(lane, job, .local_failed);
             continue;
         };
         var a = &lane.active[i];
@@ -580,7 +582,16 @@ fn promoteQueued(lane: *Lane) void {
         a.timer = null;
         const ctx = laneToken(i, a.gen);
         a.handle = lane.loop.attach(job.fd, ctx, .{ .read = true, .write = true }) catch {
-            finishActive(lane, i, .local_failed);
+            // The slot's handle still names the previous job's token, so
+            // finishActive's detach would fail and its error path closes a
+            // descriptor this job still owns. Release the slot without
+            // touching the handle and post a terminal completion: the worker
+            // closes the fd and the TLS object exactly once.
+            a.used = false;
+            a.gen +%= 1;
+            if (a.gen == 0) a.gen = 1;
+            releaseActivationCredit(lane);
+            completeQueuedJob(lane, job, .local_failed);
             continue;
         };
         a.timer = lane.loop.scheduleAt(job.deadline_ms, ctx) catch {
@@ -621,6 +632,8 @@ fn finishActive(lane: *Lane, idx: usize, outcome: ?CompletionStatus) void {
     var fd: posix.fd_t = -1;
     var detached = false;
     if (outcome != null) {
+        // detach() closes the descriptor itself when an EV_DELETE fails and
+        // then returns the error, so fd = -1 here means "already closed".
         fd = lane.loop.detach(a.handle) catch -1;
         detached = fd >= 0;
     } else {

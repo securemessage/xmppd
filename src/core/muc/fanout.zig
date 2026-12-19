@@ -241,7 +241,7 @@ pub fn exceedsWriteBuffer(prefix_len: usize, suffix_len: usize, encoded_recipien
 /// client acknowledgment windows stay aligned with the replay queue.
 ///
 /// `session` is a `*Session`, taken as `anytype` because `Session` lives in
-/// server.zig, which imports this module. A queued append self-links the
+/// worker/worker.zig, which imports this module. A queued append self-links the
 /// conn for the worker's end-of-iteration flush, so there is no write
 /// interest to arm here (ADR-2).
 pub fn deliverToSession(
@@ -250,8 +250,8 @@ pub fn deliverToSession(
     session_id: usize,
 ) void {
     if (session.stanza(data) == .failed_closed) {
-        // A dead conn needs no classification (the old ConnectionClosed
-        // path was silent). On a live conn a full outbox is two cases
+        // A dead conn needs no classification. On a live conn a full
+        // outbox is two cases
         // (noteQueueOverflow): a stanza that can never fit is an oversize
         // drop, not a slow reader.
         if (session.conn.isClosed()) return;

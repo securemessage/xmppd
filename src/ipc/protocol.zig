@@ -58,8 +58,7 @@ pub const MAX_FRAME_SIZE: usize = MAX_PAYLOAD_SIZE + HEADER_SIZE;
 
 /// Message tags for the IPC protocol.
 pub const Tag = enum(u8) {
-    // Auth IPC (0x01-0x04); 0x02/0x05 were the two-step SCRAM exchange
-    // and stay retired under protocol v2 (ADR-6).
+    // Auth IPC (0x01-0x04); 0x02 and 0x05 are unassigned.
     auth_request = 0x01,
     auth_success = 0x03,
     auth_failure = 0x04,
@@ -91,6 +90,16 @@ pub const Tag = enum(u8) {
     s2s_delivery_failed = 0x12,
     s2s_worker_hello = 0x15,
 };
+
+/// True when a decoded message carries a credential in its payload, so the
+/// receive buffer must be wiped before the next read parses over it. The
+/// core-to-auth direction is the only one that does.
+pub fn carriesCredential(msg: Message) bool {
+    return switch (msg) {
+        .auth_request, .register_request, .password_change_request, .scram_verify => true,
+        else => false,
+    };
+}
 
 /// SASL mechanism identifier byte.
 pub const MechanismId = enum(u8) {

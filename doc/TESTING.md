@@ -40,7 +40,7 @@ zig build
 #   key = /tmp/xmppd-test-key.pem
 #   [auth]
 #   rate_limit = false   # e2e suites make many connects per account/IP; the
-#                        # default policy (5/account, 20/IP per 120s) trips
+#                        # default policy (60/account, 200/IP per 120s) trips
 #                        # mid-suite. Same knob for benchmark/load runs.
 
 # self-signed cert (suites use CERT_NONE contexts):

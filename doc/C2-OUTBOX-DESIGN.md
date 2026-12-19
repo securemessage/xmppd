@@ -1,5 +1,8 @@
 # C2 design: core Outbox (ADR-2, plan 5.5)
 
+Status: design record. Both stages have shipped; doc/ARCHITECTURE.md carries
+the current behavior.
+
 C2 puts the ADR-2 outbox behind every core c2s send. It subsumes S13, S15,
 S23, T313 and the T215/T250 STARTTLS upgrade rules, and it is the
 structural fix for the R1/S1 loss measured in Phorge T430 (24 percent of

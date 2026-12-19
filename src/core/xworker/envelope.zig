@@ -98,6 +98,10 @@ pub const AdminAction = struct {
     actor_jid: []const u8,
     target_nick: []const u8,
     new_role: []const u8,
+    /// The `affiliation` attribute of the admin <item>, when it carried one.
+    /// No affiliation change is implemented, so the owning worker refuses the
+    /// whole item once it has checked the room and the requester.
+    affiliation: []const u8 = "",
     iq_id: []const u8,
     reply_to_worker: u16,
     /// Generational token of the requesting session, captured on the

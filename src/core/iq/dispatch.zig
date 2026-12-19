@@ -10,11 +10,11 @@
 //! - Legacy session establishment
 //! - MAM queries (XEP-0313: urn:xmpp:mam:2)
 //!
-//! Extracted from server.zig to reduce monolith size and enable
-//! MAM query parsing without further bloating the main event loop.
+//! MAM query parsing lives here so it does not grow the main event loop.
 //!
-//! This file is imported directly by server.zig via @import("iq/dispatch.zig")
-//! and shares the same named module imports (xml, xmpp, roster_store, etc.).
+//! This file is imported directly by worker/worker.zig via
+//! @import("iq/dispatch.zig") and shares the same named module imports
+//! (xml, xmpp, roster_store, etc.).
 
 const std = @import("std");
 const xml = @import("xml");
@@ -53,6 +53,18 @@ noinline fn noteCrossWorkerDrop(comptime fmt: []const u8, args: anytype) void {
     log.warn(fmt, args);
 }
 
+/// PEP notifications skipped because the subscriber lives on a remote
+/// domain: the notification is not routed over s2s yet, so the count is the
+/// only trace of the missed delivery. The SIGUSR1 dump exports it.
+pub var pep_remote_skips = std.atomic.Value(u64).init(0);
+
+/// Record one skipped remote PEP notification on the cold path.
+noinline fn notePepRemoteSkip(comptime fmt: []const u8, args: anytype) void {
+    @branchHint(.cold);
+    _ = pep_remote_skips.fetchAdd(1, .monotonic);
+    log.warn(fmt, args);
+}
+
 /// Queue a built stanza to a session. A refused send lands on the cold
 /// path: it is logged, and a full write buffer flags the session for
 /// overflow teardown (R1), the same classification dispatchStanza uses.
@@ -62,7 +74,7 @@ fn queueStanzaOrDrop(session: *Session, stanza: []const u8, comptime what: []con
     }
 }
 
-// Types from server.zig — imported via the parent module's compilation unit.
+// Types from worker/worker.zig, imported via the parent module's compilation unit.
 const server_mod = @import("../worker/worker.zig");
 const c2s_session = @import("../c2s/session.zig");
 const precis = @import("precis_username");
@@ -139,6 +151,7 @@ pub fn handleIq(session: *Session, elem: xml.Element, server_host: []const u8) v
     session.iq_roster_item_jid = "";
     session.iq_roster_item_name = "";
     session.iq_roster_item_sub = "";
+    session.iq_muc_item_affiliation = "";
     session.iq_type = type_str;
     session.iq_id = id_str;
 }
@@ -252,10 +265,12 @@ pub fn handleIqChild(session: *Session, elem: xml.Element) void {
             session.iq_roster_has_empty_group = true;
         }
     } else if (std.mem.eql(u8, elem.local_name, "item") and std.mem.eql(u8, ns, xml.ns.muc_admin)) {
-        // MUC admin item: reuse roster item fields (nick→jid, role→sub)
+        // MUC admin item: reuse roster item fields (nick→jid, role→sub) and
+        // keep the affiliation, which no code path implements (XEP-0045 9.1).
         for (elem.attributes) |attr| {
             if (std.mem.eql(u8, attr.local_name, "nick")) session.iq_roster_item_jid = attr.value;
             if (std.mem.eql(u8, attr.local_name, "role")) session.iq_roster_item_sub = attr.value;
+            if (std.mem.eql(u8, attr.local_name, "affiliation")) session.iq_muc_item_affiliation = attr.value;
         }
     } else if (std.mem.eql(u8, elem.local_name, "ping") and std.mem.eql(u8, ns, xml.ns.ping)) {
         session.iq_child_ns = ns;
@@ -416,6 +431,7 @@ pub fn dispatchIq(server: *Server, session: *Session, changes: *ChangeList) void
         session.iq_roster_item_jid = "";
         session.iq_roster_item_name = "";
         session.iq_roster_item_sub = "";
+        session.iq_muc_item_affiliation = "";
         session.iq_roster_item_count = 0;
         session.iq_roster_group_count = 0;
         session.iq_roster_has_empty_group = false;
@@ -1364,11 +1380,8 @@ fn handleMamQuery(server: *Server, session: *Session, iq_id: []const u8, changes
     // Build bare JID for archive lookup
     const bare_jid = session.stream.boundBare();
 
-    // Parse max from text (default 50)
-    const max: u32 = if (session.mam_max.len > 0)
-        std.fmt.parseInt(u32, session.mam_max, 10) catch 50
-    else
-        50;
+    // Parse max from text (default 50, clamped to the page bound)
+    const max: u32 = mam_handler.parseMax(session.mam_max);
 
     // Parse timestamps from ISO 8601 if provided
     const start_ts = if (session.mam_start.len > 0) parseTimestamp(session.mam_start) else null;
@@ -1475,11 +1488,8 @@ fn handleMucMamQuery(server: *Server, session: *Session, room_local: []const u8,
         return;
     };
 
-    // Parse max from text (default 50)
-    const max: u32 = if (session.mam_max.len > 0)
-        std.fmt.parseInt(u32, session.mam_max, 10) catch 50
-    else
-        50;
+    // Parse max from text (default 50, clamped to the page bound)
+    const max: u32 = mam_handler.parseMax(session.mam_max);
 
     // Parse timestamps from ISO 8601 if provided
     const start_ts = if (session.mam_start.len > 0) parseTimestamp(session.mam_start) else null;
@@ -2188,8 +2198,12 @@ fn sendPepNotification(
         const sub_local = sub_bare_jid[0..at_pos];
         const sub_domain = sub_bare_jid[at_pos + 1 ..];
 
-        // Only deliver to local users for now (S2S PEP notifications are post-V1)
-        if (!std.mem.eql(u8, sub_domain, server.server_host)) continue;
+        // Remote subscribers are not notified: the notification is not routed
+        // over s2s yet, so the skip is counted rather than silent.
+        if (!std.mem.eql(u8, sub_domain, server.server_host)) {
+            notePepRemoteSkip("PEP notification from '{s}' skipped for remote subscriber '{s}'", .{ publisher_bare, sub_bare_jid });
+            continue;
+        }
 
         const SubCtx = struct {
             server: *Server,

@@ -37,9 +37,24 @@ pub const MamQuery = struct {
     after_id: ?[]const u8 = null,
     /// RSM: before this stanza_id.
     before_id: ?[]const u8 = null,
-    /// RSM: max results.
-    max: u32 = 50,
+    /// RSM: max results. Ingress parses it with `parseMax`, which clamps it.
+    max: u32 = default_max,
 };
+
+/// Page size used when an RSM `<max/>` is absent or malformed.
+pub const default_max: u32 = 50;
+
+/// Upper bound on an RSM `<max/>` request. XEP-0313 lets the server clamp the
+/// requested page size, and the whole page is materialized in memory on the
+/// worker loop, so an unbounded request is a memory and latency amplifier.
+pub const max_results: u32 = 500;
+
+/// Parse an RSM `<max/>` request, clamped to `max_results`. An absent or
+/// malformed value uses `default_max`.
+pub fn parseMax(text: []const u8) u32 {
+    const parsed: u32 = std.fmt.parseInt(u32, text, 10) catch default_max;
+    return @min(parsed, max_results);
+}
 
 /// A single result message to send to the client.
 pub const MamResultMessage = struct {
@@ -319,4 +334,12 @@ test "writeTimestamp: formats correctly" {
     var fbs = std.io.fixedBufferStream(&buf);
     try writeTimestamp(fbs.writer(), 1700000000);
     try std.testing.expectEqualStrings("2023-11-14T22:13:20Z", fbs.getWritten());
+}
+
+test "parseMax: absent, malformed and oversized requests" {
+    try std.testing.expectEqual(default_max, parseMax(""));
+    try std.testing.expectEqual(default_max, parseMax("many"));
+    try std.testing.expectEqual(default_max, parseMax("-1"));
+    try std.testing.expectEqual(@as(u32, 10), parseMax("10"));
+    try std.testing.expectEqual(max_results, parseMax("4294967295"));
 }

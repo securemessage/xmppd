@@ -1,6 +1,5 @@
 //! Stanza serialization helpers: XML escaping, element open/close tag writers,
 //! base64 for SASL payloads, and the S2S/cross-worker error-stanza writers.
-//! Extracted from server.zig (ADR-12).
 
 const std = @import("std");
 const xml = @import("xml");

@@ -26,11 +26,24 @@ const SslContext = ssl.SslContext;
 const dialback_mod = @import("dialback.zig");
 const net = @import("net");
 
+/// The error type that goes with a stanza error condition (RFC 6120 8.3.3).
+/// Only the conditions this daemon bounces with are listed; anything else is
+/// a wait-type failure.
+fn bounceErrorType(condition: []const u8) []const u8 {
+    if (std.mem.eql(u8, condition, "service-unavailable")) return "cancel";
+    return "wait";
+}
+
 const log = std.log.scoped(.s2s_session);
 
 /// s2s is a single-loop daemon; the counter block is threadlocal so unit
 /// tests on other threads cannot race the production loop's counters.
-threadlocal var inbound_outbox_counters: net.Counters = .{};
+pub threadlocal var inbound_outbox_counters: net.Counters = .{};
+
+/// The loop thread's outbox counter block, for the SIGUSR1 dump.
+pub fn inboundCounters() *const net.Counters {
+    return &inbound_outbox_counters;
+}
 
 /// Phase of the async inbound DANE chain (X2b): which record query the
 /// pending dane_key refers to.
@@ -56,6 +69,9 @@ pub const FlushWriteResult = enum {
     want_read,
     want_write,
     budget_left,
+    /// A TLS read that needs output progress owns the next writable pass:
+    /// the outbox was left untouched for it.
+    read_retry,
 };
 
 /// Event direction needed to make write progress.
@@ -64,6 +80,12 @@ pub const WriteRetryState = enum {
     read,
     write,
     budget,
+};
+
+/// Event direction needed before a transport read can make progress.
+pub const ReadRetryState = enum {
+    none,
+    write,
 };
 
 /// An inbound S2S federation session.
@@ -82,10 +104,14 @@ pub const S2sSession = struct {
     /// lib/net owns the data-path wrapper so TLS writes share its exact-pin
     /// rules; the embedded SslConn remains the handshake/DANE object.
     tls_conn: ?net.Tls = null,
-    /// Read buffer.
-    read_buf: [READ_BUF_SIZE]u8 = undefined,
-    read_start: usize = 0,
-    read_end: usize = 0,
+    /// Read byte storage. The inbox slice is allocated once at init; lib/net
+    /// owns deferred compaction and the transport read result contract.
+    inbox_buf: []u8,
+    inbox: net.Inbox,
+    /// A TLS read that needed writable progress first. Writable dispatch
+    /// re-drives the read once instead of confusing it with outbox work,
+    /// and no outbox byte reaches the transport until that pass.
+    read_retry: ReadRetryState = .none,
     /// Write byte storage. The ring is one heap slice allocated at init;
     /// lib/net Outbox pins TLS retries only in that stable memory and uses
     /// its bounded spill behind the ring.
@@ -107,7 +133,7 @@ pub const S2sSession = struct {
     remote_domain_buf: [256]u8 = undefined,
     remote_domain_len: usize = 0,
     /// Stream ID we assign to this session.
-    stream_id_buf: [32]u8 = undefined,
+    stream_id_buf: [64]u8 = undefined,
     stream_id_len: usize = 0,
     /// Pending db:verify tracking for dialback callback verification.
     db_verify_from_buf: [256]u8 = undefined,
@@ -281,17 +307,23 @@ pub const S2sSession = struct {
     }
 
     pub fn init(fd: posix.fd_t, id: usize, local_domain: []const u8, alloc: std.mem.Allocator) !S2sSession {
+        const inbox_buf = try alloc.alloc(u8, READ_BUF_SIZE);
+        errdefer alloc.free(inbox_buf);
         const ring = try alloc.alloc(u8, OUTBOX_RING_SIZE);
         var session = S2sSession{
             .fd = fd,
             .id = id,
             .stream = S2sStream.init(.receiving, local_domain),
+            .inbox_buf = inbox_buf,
+            .inbox = net.Inbox.init(inbox_buf),
             .alloc = alloc,
             .outbox_ring = ring,
             .outbox = net.Outbox.init(ring, alloc, OUTBOX_MAX_BYTES, &inbound_outbox_counters),
         };
         // Generate a simple stream ID
-        const id_str = std.fmt.bufPrint(&session.stream_id_buf, "s2s-{d}-{d}", .{ id, std.time.milliTimestamp() }) catch "s2s-0";
+        // The stream id correlates a dialback exchange, so a truncated or
+        // shared id would break db:verify correlation: fail the session.
+        const id_str = try std.fmt.bufPrint(&session.stream_id_buf, "s2s-{d}-{d}", .{ id, std.time.milliTimestamp() });
         session.stream_id_len = id_str.len;
         return session;
     }
@@ -305,6 +337,13 @@ pub const S2sSession = struct {
         self.outbox.deinit();
         self.alloc.free(self.outbox_ring);
         self.outbox_ring = &.{};
+    }
+
+    fn releaseInbox(self: *S2sSession) void {
+        if (self.inbox_buf.len == 0) return;
+        self.alloc.free(self.inbox_buf);
+        self.inbox_buf = &.{};
+        self.inbox = net.Inbox.init(self.inbox_buf);
     }
 
     /// Get the stream ID string.
@@ -404,59 +443,50 @@ pub const S2sSession = struct {
         return false;
     }
 
-    /// Receive data from the socket into the read buffer.
-    /// Returns number of bytes read, 0 for EOF.
+    /// Receive one bounded transport read into the lib/net inbox. Returns the
+    /// number of bytes newly buffered, 0 for EOF. TLS input never leaves the
+    /// `SSL_read` path, and a read that needs writable progress is distinct
+    /// from ordinary read starvation so dispatch can arm the correct edge.
     pub fn recv(self: *S2sSession) !usize {
         if (self.closed) return error.ConnectionClosed;
-        // Compact if needed
-        if (self.read_start > 0) {
-            const remaining = self.read_end - self.read_start;
-            if (remaining > 0) {
-                std.mem.copyForwards(u8, self.read_buf[0..remaining], self.read_buf[self.read_start..self.read_end]);
-            }
-            self.read_end = remaining;
-            self.read_start = 0;
-        }
-        if (self.read_end >= self.read_buf.len) return error.BufferFull;
+        self.inbox.compact();
+        if (self.inbox.len >= self.inbox.buf.len) return error.BufferFull;
 
-        const buf = self.read_buf[self.read_end..];
-
-        if (self.tls_conn) |*tls| {
-            const result = tls.conn.read(buf) catch |err| {
-                return switch (err) {
-                    ssl.SslError.ConnectionClosed => @as(usize, 0),
-                    else => error.ConnectionReset,
-                };
-            };
-            return switch (result) {
-                .ok => |n| blk: {
-                    self.read_end += n;
-                    break :blk n;
-                },
-                .want_read => error.WouldBlock,
-                .want_write => error.WouldBlock,
-            };
-        }
-
-        const n = posix.read(self.fd, buf) catch |err| {
-            return switch (err) {
-                error.WouldBlock => error.WouldBlock,
-                else => error.ConnectionReset,
-            };
+        var transport: net.Transport = .{ .plain = self.fd };
+        if (self.tls_conn) |*tls| transport = .{ .tls = tls };
+        const before = self.inbox.len;
+        var budget = net.ReadBudget{
+            .bytes = self.inbox.buf.len - self.inbox.len,
+            .reads = 1,
         };
-        if (n == 0) return 0; // EOF
-        self.read_end += n;
-        return n;
+        const result = self.inbox.drain(&transport, &budget);
+        const n = self.inbox.len - before;
+        return switch (result) {
+            .drained => if (n > 0) n else error.WouldBlock,
+            .budget_left => n,
+            .full => if (n > 0) n else error.BufferFull,
+            .want_write => error.ReadWantWrite,
+            .eof => if (n > 0) n else @as(usize, 0),
+            .err => error.ConnectionReset,
+        };
     }
 
-    /// Get the readable portion of the read buffer.
+    /// Get the readable portion of the inbox.
     pub fn readableSlice(self: *const S2sSession) []const u8 {
-        return self.read_buf[self.read_start..self.read_end];
+        return self.inbox.unread();
     }
 
-    /// Mark bytes as consumed from the read buffer.
+    /// Mark bytes as consumed from the inbox. Compaction stays deferred to
+    /// the next transport drain, so parser slices remain stable through the
+    /// whole dispatch pass.
     pub fn consume(self: *S2sSession, n: usize) void {
-        self.read_start += n;
+        self.inbox.consume(n);
+    }
+
+    /// Drop buffered input at a stream restart boundary.
+    pub fn resetReadBuffer(self: *S2sSession) void {
+        self.inbox.len = 0;
+        self.inbox.consumed = 0;
     }
 
     /// Queue data to the lib/net outbox. The outbox copies immediately, so
@@ -476,6 +506,9 @@ pub const S2sSession = struct {
     /// Returns the readiness needed by an incomplete flush. A retry already
     /// blocked on input reports want_read without touching the transport;
     /// only readable dispatch resumes it through resumeReadBlockedWrite.
+    /// A read waiting on output progress reports read_retry for the same
+    /// reason: the writable pass re-drives that read before any outbox
+    /// byte may reach the transport.
     pub fn flushWrite(self: *S2sSession) !FlushWriteResult {
         if (self.closed) return error.ConnectionClosed;
         if (!self.hasPendingWrite()) {
@@ -487,7 +520,8 @@ pub const S2sSession = struct {
     }
 
     /// Retry a read-blocked write after readable dispatch. This is the only
-    /// path that lifts the inbound flush driver's read gate.
+    /// path that lifts the inbound flush driver's read gate; the read-side
+    /// gate in flushWriteNow still holds.
     pub fn resumeReadBlockedWrite(self: *S2sSession) !FlushWriteResult {
         if (self.closed) return error.ConnectionClosed;
         if (self.write_retry != .read) return self.flushWrite();
@@ -495,7 +529,12 @@ pub const S2sSession = struct {
         return self.flushWriteNow();
     }
 
+    /// The one path that puts outbox bytes on the transport, so both retry
+    /// gates hold for every producer: an asynchronous answer (a dialback
+    /// verdict) reaches the socket through here and never ahead of the
+    /// pending read's retry.
     fn flushWriteNow(self: *S2sSession) !FlushWriteResult {
+        if (self.read_retry == .write) return .read_retry;
         var transport: net.Transport = .{ .plain = self.fd };
         if (self.tls_conn) |*tls| transport = .{ .tls = tls };
         self.write_flush_attempts += 1;
@@ -512,6 +551,8 @@ pub const S2sSession = struct {
             .want_read => .read,
             .want_write => .write,
             .budget_left => .budget,
+            // The gate above returns before an attempt; nothing changed.
+            .read_retry => self.write_retry,
         };
         return outcome;
     }
@@ -564,6 +605,7 @@ pub const S2sSession = struct {
             self.closed = true;
         }
         self.releaseOutbox();
+        self.releaseInbox();
     }
 
     /// Build the stream open response XML for an inbound connection.
@@ -640,6 +682,38 @@ pub const S2sSession = struct {
         try writer.writeAll("<stream:error><");
         try writer.writeAll(error_name);
         try writer.writeAll(" xmlns='urn:ietf:params:xml:ns:xmpp-streams'/></stream:error></stream:stream>");
+        return fbs.getWritten();
+    }
+
+    /// Build the bounce for an inbound stanza this daemon cannot hand to a
+    /// core lane: the original tag with the addresses reversed, `type='error'`
+    /// and the condition's own error type (RFC 6120 8.3.3). The payload is
+    /// not reflected, so the peer learns the stanza was refused without
+    /// receiving its body back.
+    pub fn buildStanzaBounce(self: *const S2sSession, buf: []u8, condition: []const u8) ![]const u8 {
+        const tag = self.getStanzaTag();
+        var fbs = std.io.fixedBufferStream(buf);
+        const w = fbs.writer();
+        try w.writeAll("<");
+        try w.writeAll(tag);
+        try w.writeAll(" from='");
+        try xml.escapeWrite(w, self.getStanzaTo());
+        try w.writeAll("' to='");
+        try xml.escapeWrite(w, self.getStanzaFrom());
+        try w.writeAll("' type='error'");
+        const id = self.getStanzaId();
+        if (id.len > 0) {
+            try w.writeAll(" id='");
+            try xml.escapeWrite(w, id);
+            try w.writeAll("'");
+        }
+        try w.writeAll("><error type='");
+        try w.writeAll(bounceErrorType(condition));
+        try w.writeAll("'><");
+        try w.writeAll(condition);
+        try w.writeAll(" xmlns='urn:ietf:params:xml:ns:xmpp-stanzas'/></error></");
+        try w.writeAll(tag);
+        try w.writeAll(">");
         return fbs.getWritten();
     }
 
@@ -970,6 +1044,92 @@ test "S2sSession: recv into read buffer" {
     const data = session.readableSlice();
     try std.testing.expectEqualStrings("test data", data[0..9]);
     session.consume(9);
+}
+
+test "S2sSession: a TLS read that needs writable progress is not hidden as WouldBlock" {
+    const fds = try makeTestTcpPair();
+    defer posix.close(fds[1]);
+
+    // SSL_read on a connect-state object first owes the peer a ClientHello.
+    // Fill the kernel send queue so that write cannot even start; the read
+    // must report writable progress as its dependency, not read starvation.
+    const sndbuf: c_int = 256;
+    try posix.setsockopt(fds[0], posix.SOL.SOCKET, posix.SO.SNDBUF, std.mem.asBytes(&sndbuf));
+    var filler: [4096]u8 = undefined;
+    @memset(&filler, 'x');
+    var blocked_rounds: u8 = 0;
+    while (blocked_rounds < 4) {
+        _ = posix.write(fds[0], &filler) catch |err| switch (err) {
+            error.WouldBlock => {
+                blocked_rounds += 1;
+                std.Thread.sleep(2 * std.time.ns_per_ms);
+                continue;
+            },
+            else => return error.FillFailed,
+        };
+        blocked_rounds = 0;
+    }
+
+    var client_ctx = try SslContext.initClient();
+    defer client_ctx.deinit();
+    client_ctx.disableKtls();
+
+    var session = try S2sSession.init(fds[0], 1, "a.example", std.testing.allocator);
+    defer session.deinit();
+    session.tls_conn = .{ .conn = try SslConn.initClient(client_ctx, fds[0], null) };
+    session.tls_state = .established;
+
+    try std.testing.expectError(error.ReadWantWrite, session.recv());
+}
+
+test "S2sSession: a pending TLS read retry keeps every producer off the transport" {
+    const fds = try makeTestTcpPair();
+    defer posix.close(fds[1]);
+
+    // Same connect-state rig: the read owes a ClientHello that cannot leave,
+    // so the session records a read that needs writable progress.
+    const sndbuf: c_int = 256;
+    try posix.setsockopt(fds[0], posix.SOL.SOCKET, posix.SO.SNDBUF, std.mem.asBytes(&sndbuf));
+    var filler: [4096]u8 = undefined;
+    @memset(&filler, 'x');
+    var blocked_rounds: u8 = 0;
+    while (blocked_rounds < 4) {
+        _ = posix.write(fds[0], &filler) catch |err| switch (err) {
+            error.WouldBlock => {
+                blocked_rounds += 1;
+                std.Thread.sleep(2 * std.time.ns_per_ms);
+                continue;
+            },
+            else => return error.FillFailed,
+        };
+        blocked_rounds = 0;
+    }
+
+    var client_ctx = try SslContext.initClient();
+    defer client_ctx.deinit();
+    client_ctx.disableKtls();
+
+    var session = try S2sSession.init(fds[0], 1, "a.example", std.testing.allocator);
+    defer session.deinit();
+    session.tls_conn = .{ .conn = try SslConn.initClient(client_ctx, fds[0], null) };
+    session.tls_state = .established;
+
+    try std.testing.expectError(error.ReadWantWrite, session.recv());
+    session.read_retry = .write;
+
+    // A producer flush and the readable-dispatch resume both report the read
+    // retry without putting a byte on the transport.
+    try session.queueWrite("behind-the-read-retry");
+    try std.testing.expectEqual(FlushWriteResult.read_retry, try session.flushWrite());
+    try std.testing.expectEqual(FlushWriteResult.read_retry, try session.resumeReadBlockedWrite());
+    try std.testing.expectEqual(@as(u64, 0), session.write_flush_attempts);
+    try std.testing.expect(session.hasPendingWrite());
+
+    // Writable dispatch clears the state before it re-drives the read, so
+    // the same flush reaches the transport afterwards.
+    session.read_retry = .none;
+    _ = try session.flushWrite();
+    try std.testing.expectEqual(@as(u64, 1), session.write_flush_attempts);
 }
 
 // --- S23: pinned TLS write retry under backpressure -----------------------

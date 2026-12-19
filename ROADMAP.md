@@ -918,8 +918,8 @@ one process). The hybrid model is where large servers converge.
 - **Admin Web UI** - monitoring dashboard
 - **Prometheus metrics** - observability
 - **S2S dialback error recovery** - retry/backoff on callback connection failure
-- **S2S async DNS + probe throttling** - blocking DNS stalls event loop; batch probes (T65)
-- **Sharded SessionMap** - reduce RwLock contention at 64+ cores (T56)
+- **S2S async DNS + probe throttling** - shipped (ADR-13, lib/dns/async.zig)
+- **Sharded SessionMap** - shipped (C6, src/core/session_map.zig)
 
 ---
 

@@ -1,10 +1,9 @@
 //! # iq/carbons: XEP-0280 carbon-copy fan-out tests
 //!
-//! Tests moved out of server.zig (ADR-12). They exercise the cross-worker
-//! received-carbon path through router.dispatchStanza and
-//! routing/deliver.zig's drainDeliveryQueue; carbons has no production
-//! decls yet, so server.zig force-references this file from its
-//! sibling-analysis test block.
+//! Tests exercise the cross-worker received-carbon path through
+//! router.dispatchStanza and routing/deliver.zig's drainDeliveryQueue;
+//! carbons has no production decls yet, so worker/worker.zig force-references
+//! this file from its sibling-analysis test block.
 
 const std = @import("std");
 const posix = std.posix;

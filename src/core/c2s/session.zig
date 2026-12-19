@@ -1,10 +1,9 @@
 //! # c2s session: client connection state machine
 //!
-//! The per-connection Session and the c2s read/write path moved out of
-//! server.zig (ADR-12): stream open, pre-bind policy, SASL, stanza
-//! accumulation and dispatch, backpressure, STARTTLS and stream errors.
-//! Functions take the worker as `self: *Server`; Session methods stay on the
-//! struct.
+//! The per-connection Session and the c2s read/write path: stream open,
+//! pre-bind policy, SASL, stanza accumulation and dispatch, backpressure,
+//! STARTTLS and stream errors. Functions take the worker as `self: *Server`;
+//! Session methods stay on the struct.
 
 const std = @import("std");
 const posix = std.posix;
@@ -361,6 +360,9 @@ pub const Session = struct {
     iq_roster_item_jid: []const u8 = "",
     iq_roster_item_name: []const u8 = "",
     iq_roster_item_sub: []const u8 = "",
+    /// The `affiliation` attribute of a MUC admin <item> (XEP-0045 9.1). No
+    /// affiliation change is implemented, so its presence answers the IQ.
+    iq_muc_item_affiliation: []const u8 = "",
     /// Number of <item> elements seen inside a roster set IQ (for multi-item rejection).
     iq_roster_item_count: u8 = 0,
     /// Number of <group> elements seen inside the current roster <item>.
@@ -790,7 +792,7 @@ pub fn continueTlsHandshake(self: *Server, id: usize, session: *Session, changes
         if (session.conn.tls_state) |state| {
             const armed = switch (state) {
                 .handshake_want_read => changes.addRead(session.conn.fd, self.sessionToken(id).toUdata()),
-                .handshake_want_write => changes.enableWrite(session.conn.fd),
+                .handshake_want_write => changes.enableWrite(session.conn.fd, self.sessionToken(id).toUdata()),
                 .established => {},
             };
             armed catch |err| {
@@ -2280,7 +2282,7 @@ pub fn flushSessionOutbox(self: *Server, session: *Session, changes: *ChangeList
             // A budget_left flush proved the socket writable, so the
             // level-triggered arm also covers the spill-continuation
             // case; want_write is the real EAGAIN.
-            changes.enableWrite(conn.fd) catch {
+            changes.enableWrite(conn.fd, self.sessionToken(conn.id).toUdata()) catch {
                 // The staged arm is lost; re-link so the dirty walk
                 // re-drives the flush instead of stranding the outbox.
                 conn.linkDirty();
@@ -2407,17 +2409,16 @@ pub fn startTlsUpgrade(self: *Server, session: *Session, changes: *ChangeList) b
 /// threshold, and keeps running until the buffer is fully drained (which
 /// is below the low-water mark — suppression always lifts).
 pub fn applyReadBackpressure(self: *Server, session: *Session, changes: *ChangeList) void {
-    _ = self;
     const conn = &session.conn;
     if (conn.closed or conn.fd < 0) return;
     const pending = conn.pendingWriteBytes();
     if (!conn.read_suppressed and pending >= connection_mod.WRITE_SUPPRESS_HIGH) {
         // The flag follows the staged change: a refused change leaves it
         // clear, so the next flush tries again.
-        changes.disableRead(conn.fd) catch return;
+        changes.disableRead(conn.fd, self.sessionToken(conn.id).toUdata()) catch return;
         conn.read_suppressed = true;
     } else if (conn.read_suppressed and pending <= connection_mod.WRITE_SUPPRESS_LOW) {
-        changes.enableRead(conn.fd) catch {
+        changes.enableRead(conn.fd, self.sessionToken(conn.id).toUdata()) catch {
             // The staged resume is lost. Keep the flag and re-link the
             // conn so the dirty walk retries: clearing the flag here would
             // leave the kernel filter disabled with nothing to re-enable it.

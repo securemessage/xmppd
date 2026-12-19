@@ -1,5 +1,4 @@
 //! Stanza fact extraction: XML-aware tag/kind/attribute parsing for serialized stanzas.
-//! Extracted from server.zig (ADR-12).
 
 const std = @import("std");
 const xml = @import("xml");

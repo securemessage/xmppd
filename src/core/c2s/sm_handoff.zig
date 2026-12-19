@@ -106,6 +106,7 @@ pub fn put(previd: []const u8, bundle: *ResumeBundle) !void {
     if (bundles.fetchRemove(previd)) |old| {
         old.value.deinit();
         allocator.destroy(old.value);
+        allocator.free(old.key);
     }
 
     if (bundles.count() >= MAX_BUNDLES) {
@@ -114,6 +115,7 @@ pub fn put(previd: []const u8, bundle: *ResumeBundle) !void {
     }
 
     const key = try allocator.dupe(u8, previd);
+    errdefer allocator.free(key);
     try bundles.put(allocator, key, bundle);
 }
 

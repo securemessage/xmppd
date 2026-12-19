@@ -1,9 +1,9 @@
 //! # routing/deliver: cross-worker delivery drain, holds and bounces
 //!
 //! The MPSC delivery-queue drain, the offline-tail hold and the bounce
-//! paths moved out of server.zig (ADR-12). Functions take the worker as
-//! `self: *Server`; tests exercise the drain and hold semantics through
-//! both the c2s dispatchStanza and the S2S dispatchS2sResponse entries.
+//! paths. Functions take the worker as `self: *Server`; tests exercise the
+//! drain and hold semantics through both the c2s dispatchStanza and the S2S
+//! dispatchS2sResponse entries.
 
 const std = @import("std");
 const builtin = @import("builtin");
@@ -247,6 +247,7 @@ pub fn drainDeliveryQueue(self: *Server, changes: *ChangeList) void {
                 const aux = slot_blob.auxBytes();
                 if (aux.len != 0) {
                     routed = routed_payload_mod.decodeAux(aux) orelse {
+                        _ = delivery_queue_mod.cross_worker_drops.fetchAdd(1, .monotonic);
                         log.warn("cross-worker delivery has malformed routed-facts auxiliary data; dropping", .{});
                         return;
                     };
@@ -266,6 +267,7 @@ pub fn drainDeliveryQueue(self: *Server, changes: *ChangeList) void {
                 msg_id = r.stanza_id;
             } else {
                 parsed_parts = stanza_facts.extractStanzaParts(c.server.allocator, stanza_payload) catch |err| {
+                    _ = delivery_queue_mod.cross_worker_drops.fetchAdd(1, .monotonic);
                     log.warn("cross-worker stanza to session {d} dropped: stanza facts unavailable ({s})", .{ local_session_id, @errorName(err) });
                     return;
                 };
@@ -310,6 +312,7 @@ pub fn drainDeliveryQueue(self: *Server, changes: *ChangeList) void {
                     from_jid = r.from_jid;
                 } else {
                     from_attr = stanza_facts.extractAttrValue(c.server.allocator, stanza_payload, "from") catch |err| {
+                        _ = delivery_queue_mod.cross_worker_drops.fetchAdd(1, .monotonic);
                         log.warn("cross-worker message to session {d} dropped: sender unavailable for its offline hold ({s})", .{ local_session_id, @errorName(err) });
                         return;
                     };
@@ -1225,10 +1228,9 @@ test "Server: E2b an inbound S2S stanza for an offline user holds its payload" {
     defer tmp.cleanup();
     try tmp.dir.makePath("op");
     try tmp.dir.makePath("archive");
-    var dir_path: [std.fs.max_path_bytes]u8 = undefined;
-    const dir = try tmp.dir.realpath(".", &dir_path);
+    // Cwd-relative so the path fits sun_path however deep the checkout is.
     var sock_buf: [std.fs.max_path_bytes]u8 = undefined;
-    const sock_path = try std.fmt.bufPrint(&sock_buf, "{s}/s2s.sock", .{dir});
+    const sock_path = try std.fmt.bufPrint(&sock_buf, ".zig-cache/tmp/{s}/s2s.sock", .{&tmp.sub_path});
 
     const op_path = try tmp.dir.realpathAlloc(allocator, "op");
     defer allocator.free(op_path);
@@ -1321,10 +1323,9 @@ test "Server: valid non-canonical inbound S2S message is held offline" {
     var tmp = std.testing.tmpDir(.{});
     defer tmp.cleanup();
     try tmp.dir.makePath("op");
-    var dir_path: [std.fs.max_path_bytes]u8 = undefined;
-    const dir = try tmp.dir.realpath(".", &dir_path);
+    // Cwd-relative so the path fits sun_path however deep the checkout is.
     var sock_buf: [std.fs.max_path_bytes]u8 = undefined;
-    const sock_path = try std.fmt.bufPrint(&sock_buf, "{s}/s2s.sock", .{dir});
+    const sock_path = try std.fmt.bufPrint(&sock_buf, ".zig-cache/tmp/{s}/s2s.sock", .{&tmp.sub_path});
 
     const op_path = try tmp.dir.realpathAlloc(allocator, "op");
     defer allocator.free(op_path);
@@ -1384,10 +1385,9 @@ test "Server: attribute-limit S2S message with a materialized binding is held of
     var tmp = std.testing.tmpDir(.{});
     defer tmp.cleanup();
     try tmp.dir.makePath("op");
-    var dir_path: [std.fs.max_path_bytes]u8 = undefined;
-    const dir = try tmp.dir.realpath(".", &dir_path);
+    // Cwd-relative so the path fits sun_path however deep the checkout is.
     var sock_buf: [std.fs.max_path_bytes]u8 = undefined;
-    const sock_path = try std.fmt.bufPrint(&sock_buf, "{s}/s2s.sock", .{dir});
+    const sock_path = try std.fmt.bufPrint(&sock_buf, ".zig-cache/tmp/{s}/s2s.sock", .{&tmp.sub_path});
 
     const op_path = try tmp.dir.realpathAlloc(allocator, "op");
     defer allocator.free(op_path);
@@ -1891,10 +1891,9 @@ test "Server: H2 an unstorable S2S hold behind a draining tail bounces" {
     var tmp = std.testing.tmpDir(.{});
     defer tmp.cleanup();
     try tmp.dir.makePath("op");
-    var dir_path: [std.fs.max_path_bytes]u8 = undefined;
-    const dir = try tmp.dir.realpath(".", &dir_path);
+    // Cwd-relative so the path fits sun_path however deep the checkout is.
     var sock_buf: [std.fs.max_path_bytes]u8 = undefined;
-    const sock_path = try std.fmt.bufPrint(&sock_buf, "{s}/s2s.sock", .{dir});
+    const sock_path = try std.fmt.bufPrint(&sock_buf, ".zig-cache/tmp/{s}/s2s.sock", .{&tmp.sub_path});
 
     const op_path = try tmp.dir.realpathAlloc(allocator, "op");
     defer allocator.free(op_path);
@@ -1985,10 +1984,9 @@ test "Server: E2b a full offline queue bounces the inbound S2S stanza" {
     defer tmp.cleanup();
     try tmp.dir.makePath("op");
     try tmp.dir.makePath("archive");
-    var dir_path: [std.fs.max_path_bytes]u8 = undefined;
-    const dir = try tmp.dir.realpath(".", &dir_path);
+    // Cwd-relative so the path fits sun_path however deep the checkout is.
     var sock_buf: [std.fs.max_path_bytes]u8 = undefined;
-    const sock_path = try std.fmt.bufPrint(&sock_buf, "{s}/s2s.sock", .{dir});
+    const sock_path = try std.fmt.bufPrint(&sock_buf, ".zig-cache/tmp/{s}/s2s.sock", .{&tmp.sub_path});
 
     const op_path = try tmp.dir.realpathAlloc(allocator, "op");
     defer allocator.free(op_path);
@@ -2073,10 +2071,9 @@ test "Server: E2b an unstorable inbound S2S stanza bounces but an error stanza d
 
     var tmp = std.testing.tmpDir(.{});
     defer tmp.cleanup();
-    var dir_path: [std.fs.max_path_bytes]u8 = undefined;
-    const dir = try tmp.dir.realpath(".", &dir_path);
+    // Cwd-relative so the path fits sun_path however deep the checkout is.
     var sock_buf: [std.fs.max_path_bytes]u8 = undefined;
-    const sock_path = try std.fmt.bufPrint(&sock_buf, "{s}/s2s.sock", .{dir});
+    const sock_path = try std.fmt.bufPrint(&sock_buf, ".zig-cache/tmp/{s}/s2s.sock", .{&tmp.sub_path});
 
     var sm = try SessionMap.init(allocator, 2, 0);
     defer sm.deinit();
@@ -2171,10 +2168,9 @@ test "Server: G7 an inbound id with an entity is escaped once in the bounce" {
 
     var tmp = std.testing.tmpDir(.{});
     defer tmp.cleanup();
-    var dir_path: [std.fs.max_path_bytes]u8 = undefined;
-    const dir = try tmp.dir.realpath(".", &dir_path);
+    // Cwd-relative so the path fits sun_path however deep the checkout is.
     var sock_buf: [std.fs.max_path_bytes]u8 = undefined;
-    const sock_path = try std.fmt.bufPrint(&sock_buf, "{s}/s2s.sock", .{dir});
+    const sock_path = try std.fmt.bufPrint(&sock_buf, ".zig-cache/tmp/{s}/s2s.sock", .{&tmp.sub_path});
 
     var sm = try SessionMap.init(allocator, 2, 0);
     defer sm.deinit();
@@ -2228,10 +2224,9 @@ test "Server: G7 a storage error on the offline hold still bounces" {
     var tmp = std.testing.tmpDir(.{});
     defer tmp.cleanup();
     try tmp.dir.makePath("op");
-    var dir_path: [std.fs.max_path_bytes]u8 = undefined;
-    const dir = try tmp.dir.realpath(".", &dir_path);
+    // Cwd-relative so the path fits sun_path however deep the checkout is.
     var sock_buf: [std.fs.max_path_bytes]u8 = undefined;
-    const sock_path = try std.fmt.bufPrint(&sock_buf, "{s}/s2s.sock", .{dir});
+    const sock_path = try std.fmt.bufPrint(&sock_buf, ".zig-cache/tmp/{s}/s2s.sock", .{&tmp.sub_path});
     const op_path = try tmp.dir.realpathAlloc(allocator, "op");
     defer allocator.free(op_path);
 

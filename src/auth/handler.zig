@@ -392,6 +392,17 @@ pub fn AuthHandler(comptime Store: type) type {
             if (entry.holds(hash, username)) entry.occupied = false;
         }
 
+        /// Drop every cached credential and move the generation, so an
+        /// in-flight miss cannot publish stale data afterwards. Used when an
+        /// out-of-process writer (xmppctl on the direct store path) signals
+        /// that the accounts may have changed.
+        pub fn cacheClear(self: *Self) void {
+            self.cred_cache_mutex.lock();
+            defer self.cred_cache_mutex.unlock();
+            _ = self.cred_generation.fetchAdd(1, .acq_rel);
+            for (&self.cred_cache) |*entry| entry.occupied = false;
+        }
+
         pub fn deinit(self: *Self) void {
             std.crypto.secureZero(u8, &self.scram_secret);
             if (self.replay_entries.len > 0) self.allocator.free(self.replay_entries);
@@ -835,4 +846,31 @@ test "AuthMetrics: crypto-pool completions move jobs, high-water and latency" {
     // A PBKDF2 derive cannot finish inside 2 us, so an all-bucket-0
     // histogram means the latency stamp was dropped, not measured.
     try std.testing.expect(counterValue(&c.pool_latency_us[0]) < 8);
+}
+
+test "credential cache: cacheClear drops every entry and moves the generation" {
+    const allocator = std.testing.allocator;
+    var db = try MemoryBackend.open("", .{});
+    defer db.close();
+    var store = TestUserStore.init(&db);
+    try store.addUser(allocator, "alice", "secret123");
+    var handler = try TestHandler.init(allocator, &store, .{});
+    defer handler.deinit();
+
+    const now: i64 = 1_700_000_000;
+    const creds = try sasl.StoredCredentials.derive("secret123", @splat(11), 4096);
+    handler.cacheStore("alice", now, creds);
+    try std.testing.expect(handler.cacheLookup("alice", now) != null);
+
+    // A fill that sampled the generation before the clear must not publish
+    // after it.
+    const generation_before = handler.cred_generation.load(.acquire);
+
+    // SIGHUP (an out-of-process writer changed accounts) must not leave the
+    // entry serving the old credentials.
+    handler.cacheClear();
+    try std.testing.expect(handler.cacheLookup("alice", now) == null);
+
+    handler.cacheStoreIfGenerationCurrent("alice", now, creds, generation_before);
+    try std.testing.expect(handler.cacheLookup("alice", now) == null);
 }

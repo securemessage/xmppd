@@ -2588,7 +2588,12 @@ pub const Resolver = struct {
                     if (rr.rtype != KIND_TLSA) continue;
                     saw = true;
                     const rec = dns.parseTlsaRdata(rr.rdata, self.alloc) catch continue;
-                    tlsa_recs.append(self.alloc, rec) catch continue;
+                    tlsa_recs.append(self.alloc, rec) catch {
+                        // The association data was allocated before the append: free it
+                        // rather than leaking one record per refused answer.
+                        self.alloc.free(rec.association_data);
+                        continue;
+                    };
                 }
                 // Parsed records are .present; an answer whose TLSA
                 // records all failed to parse is lookup_failed (the
@@ -2608,7 +2613,12 @@ pub const Resolver = struct {
                     if (rr.rtype != KIND_TLSA) continue;
                     saw = true;
                     const rec = dns.parseTlsaRdata(rr.rdata, self.alloc) catch continue;
-                    tlsa_recs.append(self.alloc, rec) catch continue;
+                    tlsa_recs.append(self.alloc, rec) catch {
+                        // The association data was allocated before the append: free it
+                        // rather than leaking one record per refused answer.
+                        self.alloc.free(rec.association_data);
+                        continue;
+                    };
                 }
                 // The fallback targets share one host: the same TLSA
                 // owner name covers every emitted address. As above:
@@ -2654,7 +2664,12 @@ pub const Resolver = struct {
                 .weight = parsed.weight,
                 .is_direct_tls = direct_tls,
                 .unavailable = std.mem.eql(u8, parsed.target, "."),
-            }) catch continue;
+            }) catch {
+                // The parsed target was allocated before the append: free it
+                // rather than leaking one host per refused record.
+                self.alloc.free(parsed.target);
+                continue;
+            };
         }
     }
 

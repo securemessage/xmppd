@@ -2,7 +2,7 @@ const std = @import("std");
 
 /// TLS configuration and STARTTLS negotiation for XMPP.
 ///
-/// This module wraps libressl/libcrypto for TLS operations.
+/// This module wraps the system OpenSSL (libssl/libcrypto) for TLS operations.
 /// It provides:
 /// - Certificate loading and validation
 /// - STARTTLS upgrade of an existing TCP connection

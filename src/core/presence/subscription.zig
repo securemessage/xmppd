@@ -1,8 +1,8 @@
 //! # presence/subscription: subscription-cache invalidation
 //!
-//! invalidateSubCache moved out of server.zig (ADR-12). The subscription
-//! cache is per-worker memory, so a roster or subscription change drops the
-//! entry locally and on every other worker through the room-actor mailbox.
+//! The subscription cache is per-worker memory, so a roster or subscription
+//! change drops the entry locally and on every other worker through the
+//! room-actor mailbox.
 
 const server_mod = @import("../worker/worker.zig");
 const Server = server_mod.Server;
