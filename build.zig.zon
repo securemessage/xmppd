@@ -6,10 +6,10 @@
     // Earliest Zig release this package builds with.
     .minimum_zig_version = "0.15.2",
     .dependencies = .{
-        // Public release archive on pacyworld.dev (tag v0.1.0).
+        // Public release archive on pacyworld.dev (tag v0.2.1).
         .dane = .{
-            .url = "https://pacyworld.dev/buenapp/dane-zig/archive/v0.1.0.tar.gz",
-            .hash = "dane-0.0.0-AzKYs79VCQBsm5nWz9grFEkalNhZwhqWZLRJx0DK8Sqb",
+            .url = "https://pacyworld.dev/buenapp/dane-zig/archive/v0.2.1.tar.gz",
+            .hash = "dane-0.2.1-AzKYs594CgAIctxszX-IYa-ChnsfmgotPqcVP5DlpsL4",
         },
         .lmdb = .{
             .url = "https://github.com/nDimensional/zig-lmdb/archive/refs/tags/v0.3.2.tar.gz",
