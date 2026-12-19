@@ -2052,6 +2052,37 @@ test "S2sDaemon: outbound DANE refuses a PKIX usage no store can anchor" {
     try std.testing.expectEqual(ssl.Failure.pkix_failed, result.verdict.?.failure.?);
 }
 
+test "S2sDaemon: outbound DANE refuses a PKIX usage the loaded store does not anchor" {
+    const alloc = std.testing.allocator;
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    try test_support.genDaneTaRig(alloc, tmp.dir);
+    var other = std.testing.tmpDir(.{});
+    defer other.cleanup();
+    try test_support.genDaneTaRig(alloc, other.dir);
+
+    const ca_der = try test_support.readCertDer(alloc, tmp.dir, "ca.pem");
+    defer alloc.free(ca_der);
+
+    var daemon = try S2sDaemon.init(alloc, "us.example");
+    defer daemon.deinit();
+    // The store is not empty: it holds a perfectly good CA, just not the
+    // one that signed this peer. The TLSA record is correct, yet the chain
+    // is untrusted under the public anchors the context actually has.
+    try installTrustFileCtx(&daemon, other.dir, "ca.pem", .client_dane);
+
+    const tlsa = [_]ssl.DaneRecord{.{
+        .usage = 0,
+        .selector = 0,
+        .matching_type = 0,
+        .data = ca_der,
+    }};
+    const result = try runTestDaneHandshakeNamed(&daemon, tmp.dir, &.{"localhost"}, &tlsa);
+    try std.testing.expect(!result.completed);
+    try std.testing.expectEqual(ssl.Outcome.failed, result.verdict.?.outcome);
+    try std.testing.expectEqual(ssl.Failure.pkix_failed, result.verdict.?.failure.?);
+}
+
 test "S2sDaemon: outbound DANE refuses a PKIX-EE record over the wrong certificate" {
     const alloc = std.testing.allocator;
     var tmp = std.testing.tmpDir(.{});
