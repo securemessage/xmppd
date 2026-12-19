@@ -3158,6 +3158,32 @@ test "S2sDaemon: inbound DANE refuses a PKIX usage no store can anchor" {
     try std.testing.expectEqual(ssl.Failure.pkix_failed, verdict.failure.?);
 }
 
+test "S2sDaemon: inbound verification never falls back to the store without a usable record" {
+    const alloc = std.testing.allocator;
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    try test_support.genDaneTaRig(alloc, tmp.dir);
+
+    var daemon = try S2sDaemon.init(alloc, "us.example");
+    defer daemon.deinit();
+    // The verifier trusts the fixture CA, so the peer chain validates to
+    // the store. The RRset carries nothing usable: one malformed
+    // placeholder and one parseable record whose SHA-256 is a byte short.
+    // PKIX validation of a present-but-unusable set is the outbound
+    // fallback; inbound it never runs, store or no store, so the peer
+    // keeps dialback. A change that lets the fallback fire here turns the
+    // null verdict into a verification.
+    try installTrustFileCtx(&daemon, tmp.dir, "ca.pem", .verifier);
+
+    var short_hash: [31]u8 = undefined;
+    @memset(&short_hash, 0x5a);
+    const tlsa = [_]dns.TlsaRecord{
+        .{ .usage = 255, .selector = 255, .matching_type = 255, .association_data = "" },
+        .{ .usage = 3, .selector = 0, .matching_type = 1, .association_data = &short_hash },
+    };
+    try std.testing.expect((try runTestInboundDane(&daemon, tmp.dir, "localhost", &tlsa)) == null);
+}
+
 test "S2sDaemon: inbound DANE refuses a forged anchor (case 6)" {
     const alloc = std.testing.allocator;
     var tmp = std.testing.tmpDir(.{});
