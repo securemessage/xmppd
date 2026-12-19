@@ -25,7 +25,7 @@ pub const SrvRecord = struct {
 };
 
 /// A parsed TLSA record (RFC 6698). Field values are raw wire bytes: this is
-/// the transport representation. `pacyworld/dane-zig` owns the semantics
+/// the transport representation. `buenapp/dane-zig` owns the semantics
 /// (usability, digest agility, matching).
 pub const TlsaRecord = struct {
     /// Certificate usage (0-3)
@@ -87,7 +87,7 @@ pub fn parseSrvRdata(rdata: []const u8, alloc: std.mem.Allocator) !SrvRecord {
 
 /// Parse a DNS TLSA record from wire format (RDATA section).
 ///
-/// Delegates the field parsing to `pacyworld/dane-zig` so the wire rules are
+/// Delegates the field parsing to `buenapp/dane-zig` so the wire rules are
 /// stated once; the association data is copied because the RDATA buffer is
 /// transient. A record whose fields are out of range is not a parse error:
 /// the module's `Record.isUsable` rejects it later.

@@ -8,7 +8,7 @@ const std = @import("std");
 /// - STARTTLS upgrade of an existing TCP connection
 /// - XMPP stream feature advertisement
 ///
-/// TLSA parsing and matching live in the shared `pacyworld/dane-zig` module
+/// TLSA parsing and matching live in the shared `buenapp/dane-zig` module
 /// (`dane`); `lib/tls/ssl.zig` is the only place that bridges it to OpenSSL.
 /// TLS verification mode.
 pub const VerifyMode = enum {
