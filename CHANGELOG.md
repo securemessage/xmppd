@@ -274,7 +274,13 @@
   and 1 (PKIX-EE) are now enforced: the peer chain must validate to
   the trust store in addition to satisfying the record, where before
   such records were treated as unusable and the PKIX fallback decided
-  alone. A TLSA answer whose records all fail to parse is now carried
+  alone. Inbound s2s is affected with them: a peer that publishes
+  usage 0 or 1 records now verifies when its presented chain satisfies
+  a record under the trust store, where before such a peer was offered
+  dialback unless a pure DANE usage matched. Inbound verification
+  still never falls back to plain CA validation on its own: an RRset
+  with no usable record means dialback, exactly as before. A TLSA
+  answer whose records all fail to parse is now carried
   to the verifier as published-but-unusable instead of classified as a
   lookup failure: outbound peers in that state take the PKIX fallback
   rather than being retried forever, and the inbound
