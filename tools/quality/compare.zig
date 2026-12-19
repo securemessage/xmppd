@@ -300,8 +300,10 @@ fn matchIdentities(arena: Allocator, m: *Matching) !void {
 /// the relocation claims together fit in the pool, no copy consumed here
 /// can block a relocation. Where they genuinely outnumber the pool,
 /// continuity is contested and some claim must go unanswered; which one
-/// is then decided by the base key order, deterministic in the tree
-/// content but otherwise arbitrary, and the losing relocation is new.
+/// is then decided by relocation need first, then affinity to the
+/// head copy or measured length, then the base key, deterministic in
+/// the tree content but otherwise arbitrary, and the losing relocation
+/// is new.
 fn markRelocationNeeded(arena: Allocator, m: *Matching) !void {
     var open_names: std.StringHashMapUnmanaged(void) = .empty;
     for (m.head.fns, m.head.proven, 0..) |hf, hproven, i| {
@@ -370,13 +372,17 @@ fn pairExactLengths(m: *Matching, heads: []const usize, pool: *std.ArrayList(usi
         var best: ?usize = null;
         var best_score: u32 = 0;
         var best_needed = true;
+        var pool_alternative = false;
         for (pool.items, 0..) |j, at| {
+            if (!m.needed[j]) pool_alternative = true;
             if (m.base.fns[j].lines != lines) continue;
             // Copies a relocation can still use yield to interchangeable
-            // ones first, and what then remains tied is broken on the base
-            // key, which is tree content rather than scan order: where the
-            // claims outnumber the copies, which relocation loses is still
-            // deterministic however the base orders its declarations.
+            // ones first, ties then break on affinity to the claiming
+            // copy (the same key first, then the same path) and finally
+            // on the base key, which is tree content rather than scan
+            // order: where the claims outnumber the copies, which
+            // relocation loses is still deterministic however the base
+            // orders its declarations.
             const needed = m.needed[j];
             // Measurements are identical either way; the score only keeps
             // the reported baseline next to the code it came from.
@@ -399,6 +405,14 @@ fn pairExactLengths(m: *Matching, heads: []const usize, pool: *std.ArrayList(usi
                 best_needed = needed;
             }
         }
+        // Every candidate at this length is a copy a relocation needs. When
+        // an interchangeable copy remains anywhere else in the pool the
+        // claim goes unanswered here and the residue pass pairs it, since
+        // that pass ranks needed copies last across lengths: consuming the
+        // relocation source now would report a relocated function as new
+        // debt although the claims fit. With no alternative anywhere the
+        // pool is genuinely contested and the claim pairs as before.
+        if (best != null and best_needed and pool_alternative) continue;
         if (best) |at| m.pair(i, pool.swapRemove(at));
     }
 }
@@ -412,8 +426,8 @@ fn pairExactLengths(m: *Matching, heads: []const usize, pool: *std.ArrayList(usi
 /// other deleted or one copy shrunk plus the other deleted. It does not
 /// identify the changed copy and does not minimize displacement; it only
 /// keeps the outcome independent of declaration order, which is the
-/// property the gate relies on. Within one length, copies a relocation
-/// can still use sort last, for the same reason as in pairExactLengths.
+/// property the gate relies on. Copies a relocation can still use sort
+/// last across lengths, for the same reason as in pairExactLengths.
 fn pairRestByRank(
     arena: Allocator,
     m: *Matching,
@@ -2014,7 +2028,7 @@ fn residueRelocationTrees(arena: Allocator, a_first: bool, head_splits: usize) !
     return analyzeTieTrees(arena, base_src, survivor, moved);
 }
 
-test "contract: an exact-length content claim never blocks the relocation, both orders" {
+test "contract: an exact-length claim on the interchangeable copy never blocks the relocation, both orders" {
     // The control: the survivor measures exactly B.step's 120 lines, so
     // the exact pass consumes the copy no relocation needs and the move
     // answers to its own baseline.
@@ -2084,5 +2098,94 @@ test "contract: a shorter residue claim cannot consume the relocation source, bo
         try testing.expectEqual(Status.existing, hit.status);
         try testing.expectEqual(@as(?u32, 112), hit.base_value);
         try testing.expectEqual(@as(u32, 0), verdict(findings).hard);
+    }
+}
+
+/// The review-1274 exact-length construction: base f.zig declares proven
+/// A.step (112 lines), D.step (116) and B.step (120) over one token
+/// stream, in switchable order. The head keeps one token-identical copy
+/// inside a conditional container measured to `head_splits`-dependent
+/// length and relocates names to g.zig with token edits: A.step at 111
+/// lines always, B.step at 119 as well when `two_moves` holds. A.step is
+/// the only pool copy at 112 lines, so a content claim measured there
+/// faces the exact-length pass with only the relocation source to consume.
+fn exactLengthClaimTrees(arena: Allocator, a_first: bool, two_moves: bool, head_splits: usize) !TieTrees {
+    const a_part = try plainContainerLayout(arena, "A", 110, 0, 0);
+    const d_part = try plainContainerLayout(arena, "D", 110, 4, 0);
+    const b_part = try plainContainerLayout(arena, "B", 110, 8, 0);
+    const base_src = if (a_first)
+        try std.fmt.allocPrint(arena, "{s}{s}{s}", .{ a_part, d_part, b_part })
+    else
+        try std.fmt.allocPrint(arena, "{s}{s}{s}", .{ b_part, d_part, a_part });
+    const survivor = try conditionalContainerLayout(arena, "C", 110, head_splits, 0);
+    const moved_a = try plainContainerLayout(arena, "A", 109, 0, 1);
+    const g_src = if (two_moves) blk: {
+        const moved_b = try plainContainerLayout(arena, "B", 117, 0, 2);
+        break :blk try std.fmt.allocPrint(arena, "{s}{s}", .{ moved_a, moved_b });
+    } else moved_a;
+    return analyzeTieTrees(arena, base_src, survivor, g_src);
+}
+
+test "contract: an exact-length claim on the relocation source yields to the move, both orders" {
+    // The survivor measures exactly A.step's 112 lines, and the needed
+    // copy is the only pool copy at that length. The claims fit the pool,
+    // so the exact pass must leave the claim unanswered and the residue
+    // pass pairs it against a copy no relocation needs; the move answers
+    // to its own baseline however the base orders its declarations.
+    for ([2]bool{ true, false }) |a_first| {
+        var arena_state = std.heap.ArenaAllocator.init(testing.allocator);
+        defer arena_state.deinit();
+        const arena = arena_state.allocator();
+        const trees = try exactLengthClaimTrees(arena, a_first, false, 0);
+        const findings = try compare(arena, trees.head, trees.base, .{}, &.{});
+        var relocated: ?Finding = null;
+        for (findings) |f| {
+            if (f.metric != .fn_lines) continue;
+            try testing.expect(f.status != .new);
+            if (std.mem.eql(u8, f.path, "g.zig")) relocated = f;
+        }
+        const hit = relocated orelse return error.TestUnexpectedResult;
+        try testing.expectEqual(Status.existing, hit.status);
+        try testing.expectEqual(@as(?u32, 112), hit.base_value);
+        try testing.expectEqual(@as(u32, 0), verdict(findings).hard);
+    }
+}
+
+test "contract: exact-length claims yield to two relocations over one pool, both orders" {
+    // Two relocation claims and one content claim compete for three
+    // copies. The claim measures exactly one needed copy's length: 112
+    // lines (head_splits 0) blocks A.step when the defect is present,
+    // 120 (head_splits 8) blocks B.step. Both relocations must survive in
+    // either variant however the base orders its declarations. At 112 the
+    // claim's residue pairing is a shrink and nothing triggers; at 120
+    // the only copy no relocation needs measures 116, so the claim reads
+    // grown against it: real debt the multiset cannot place, not a
+    // blocked relocation.
+    for ([2]bool{ true, false }) |a_first| {
+        for ([2]usize{ 0, 8 }) |head_splits| {
+            var arena_state = std.heap.ArenaAllocator.init(testing.allocator);
+            defer arena_state.deinit();
+            const arena = arena_state.allocator();
+            const trees = try exactLengthClaimTrees(arena, a_first, true, head_splits);
+            const findings = try compare(arena, trees.head, trees.base, .{}, &.{});
+            var moved: u32 = 0;
+            var grown: u32 = 0;
+            for (findings) |f| {
+                if (f.metric != .fn_lines) continue;
+                try testing.expect(f.status != .new);
+                if (f.status == .grown) {
+                    try testing.expectEqual(@as(usize, 8), head_splits);
+                    try testing.expectEqual(@as(u32, 120), f.value);
+                    try testing.expectEqual(@as(?u32, 116), f.base_value);
+                    grown += 1;
+                }
+                if (!std.mem.eql(u8, f.path, "g.zig")) continue;
+                try testing.expectEqual(Status.existing, f.status);
+                moved += 1;
+            }
+            try testing.expectEqual(@as(u32, 2), moved);
+            try testing.expectEqual(@as(u32, if (head_splits == 8) 1 else 0), grown);
+            try testing.expectEqual(@as(u32, if (head_splits == 8) 1 else 0), verdict(findings).hard);
+        }
     }
 }
