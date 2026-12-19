@@ -1233,7 +1233,12 @@ fn completeOutboundTls(daemon: *S2sDaemon, batch: *ChangeList, slot: usize, conn
 /// states are inconclusive and must stay on the retry path rather than bounce
 /// as a DANE mismatch.
 fn confirmedOutboundDaneRejection(conn: *const OutboundConnection, tls: *SslConn) bool {
-    if (conn.dane_state == null or conn.dane_prepared != .dane) return false;
+    // TLSA records decide the verdict whenever prepare() accepted any,
+    // whether pure DANE usages (.dane) or a set holding a PKIX usage
+    // (.dane_pkix). .no_usable_records means the handshake ran the PKIX
+    // fallback instead, where a rejection is not a DANE mismatch.
+    const tlsa_decides = conn.dane_prepared == .dane or conn.dane_prepared == .dane_pkix;
+    if (conn.dane_state == null or !tlsa_decides) return false;
     return tls.certificateVerification() == .peer_rejected;
 }
 
@@ -2935,6 +2940,64 @@ test "S2sDaemon: pooled DANE-armed peer verifier rejections bounce permanently" 
         conn.tls_conn.?.conn.setVerifyResultForTest(verify_code);
 
         const slot: usize = 17;
+        daemon.outbound[slot] = conn;
+        var scratch: [32]posix.Kevent = undefined;
+        var cl = ChangeList.init(&scratch);
+        submitOutboundTls(&daemon, &cl, slot, conn);
+        try std.testing.expect(conn.tls_pool_inflight);
+
+        posix.close(attempt.fds[1]);
+        try std.testing.expect(waitHandshakePoolCompletion(&pool, 2000));
+        handleOutboundHandshakeCompletions(&daemon, &cl);
+
+        try expectDaneVerifierBounce(&daemon, slot);
+    }
+}
+
+test "S2sDaemon: pooled PKIX-usage-armed peer verifier rejection bounces permanently" {
+    // A PKIX usage (0/1) in the RRset makes prepare() report .dane_pkix;
+    // TLSA records decide the verdict exactly as with pure DANE usages, so
+    // a positive verifier rejection is a permanent failure, never a retry.
+    const injected = [_]c_long{
+        ssl.x509_v_err_dane_no_match,
+        ssl.x509_v_err_unable_to_get_issuer_cert_locally,
+    };
+    for (injected) |verify_code| {
+        const alloc = std.testing.allocator;
+        var daemon = try S2sDaemon.init(alloc, "us.example");
+        defer daemon.deinit();
+
+        var pool: handshake_pool_mod.Pool = undefined;
+        try pool.init(alloc, .{
+            .workers = 1,
+            .threads = 1,
+            .active_per_thread = 1,
+            .queue_per_thread = 1,
+            .timeout_ms = 2000,
+        });
+        defer pool.deinit();
+        try pool.start();
+        daemon.handshake_pool = &pool;
+
+        var dane_ctx = try SslContext.initClientDane();
+        dane_ctx.disableKtls();
+        daemon.tls_client_ctx_dane = dane_ctx;
+        makeBufferOnlyClient(&daemon, alloc);
+
+        var wrong_digest: [32]u8 = undefined;
+        std.crypto.hash.sha2.Sha256.hash("not-the-peer-cert", &wrong_digest, .{});
+        const records = [_]ssl.DaneRecord{.{
+            .usage = 0,
+            .selector = 0,
+            .matching_type = 1,
+            .data = &wrong_digest,
+        }};
+        const attempt = try makePooledDaneAttempt(&daemon, &records, "<message><body>bounce-pooled-pkix-usage</body></message>");
+        const conn = attempt.conn;
+        try std.testing.expectEqual(ssl.DanePrepared.dane_pkix, conn.dane_prepared);
+        conn.tls_conn.?.conn.setVerifyResultForTest(verify_code);
+
+        const slot: usize = 18;
         daemon.outbound[slot] = conn;
         var scratch: [32]posix.Kevent = undefined;
         var cl = ChangeList.init(&scratch);
