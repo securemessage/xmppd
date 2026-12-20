@@ -146,7 +146,9 @@ branch (the merge base) and reacts only to what the change made worse:
 
 Findings that did not get worse are existing debt and never fail. Long lines
 are compared as a tree-wide total. The gate covers `src/`, `lib/` and
-`tools/`.
+`tools/`. A function within every limit produces no finding at all, so
+wherever the sections below state what a case reads, the reading presumes
+the copy measures over the limit the reading is graded at.
 
 A function's identity is its path plus its name qualified by its container
 chain (`Outer.Inner.step`). The identity is **proven** only when the
@@ -181,12 +183,14 @@ A head function is matched to its baseline by the first channel that fires:
    stream) pair one to one, as long as the unmatched measured head copies
    of a body do not outnumber the unclaimed base copies of it. When they
    outnumber, no copy of that body pairs. Files marked `//! quality:
-   exempt` weigh asymmetrically in that arithmetic: a head copy inside an
-   exempt file is not measured, so it neither counts nor pairs there,
-   while a base copy inside an exempt file stays in the pool and can lend
-   its baseline to a measured head copy. The exemption reaches no further
-   than the measurement: the copy still counts toward the head tree's
-   name, body and key multiplicities, and those multiplicities gate
+   exempt` weigh asymmetrically in the whole comparison, not just in the
+   measurement: a head copy inside an exempt file takes no part in any
+   channel, so it never claims a baseline by identity, never pairs by
+   content and never counts in the pool, while a base copy inside an
+   exempt file behaves like any other base copy and can lend its
+   baseline to a measured head copy. The one place an exempt head copy
+   still counts is the tree multiplicities: it adds to the head tree's
+   name, body and key counts, and those multiplicities gate
    channel 3's name test and the relocation-needed marking, so an exempt
    copy can block a relocation the measured tree alone would allow.
    Within one body the pairing is by measurement, never by position:
@@ -225,12 +229,17 @@ that declaration count in place of the source text. A change that raises
 the count is a soft trigger. Declarations inside exempt files are not
 listed, because they are not measured.
 
-The rule for this document: every normative sentence in it is backed by a
-regression test in the comparison tool or by a construction recorded
-against it. A sentence that cannot be backed either way is reworded as a
-description of the algorithm or moved out of the normative sections, and
-a sentence the tool contradicts is a defect here, never a behavior to
-rely on.
+The rule for this document's gate behaviour: every sentence in these
+enforcement sections that states what the gate measures, pairs or reports
+is backed by a regression test in the comparison tool, a construction
+recorded against it, a measurement, or a reference to the implementation,
+and a sentence the tool contradicts is a defect here, never a behavior to
+rely on. A claim about the environment the gate runs in is marked as one,
+with its verification state. The prescriptive rules in the style sections
+above are outside this rule: where they are measurable the gate itself
+enforces them, `test/quality/catch_ratchet.sh` and
+`test/quality/stack_frames.sh` enforce their own, and review enforces the
+rest.
 
 What the hard gate guarantees:
 
@@ -262,11 +271,16 @@ What the hard gate guarantees:
   interchangeable copy remains anywhere in the pool, the exact pairing
   leaves the claim unanswered entirely, so the residue pairing places it
   against a copy of another length and the relocation keeps its source.
-  What the report then shows depends on the copy the claim lands on,
-  although the base multiset still contains the claim's exact length:
-  shorter and over the limit the reading is graded at, the claim reads
-  grown; at or under that limit, it reads new, and at the hard level
-  that new blocks the merge; longer, it reads existing and stays silent.
+  What the report then shows depends on the copy the claim lands on and
+  on the claim's own measured length, although the base multiset still
+  contains the claim's exact length: shorter and over the limit the
+  reading is graded at, the claim reads grown; at or under it, new, and
+  at the hard level that new blocks the merge; longer, it reads existing
+  and stays silent. Each of these readings exists only when the claim
+  itself measures over the limit it is graded at: a claim within the
+  level's limit produces no finding at that level whatever copy it lands
+  on, so the same landing is a soft new when the claim crosses the soft
+  limit alone and nothing at all when it crosses none.
   Each is a reading of an unchanged body rather than new debt, and it is
   deliberate: the alternative would consume the relocation source and
   block the move although the claims fit the pool. When the claims
@@ -290,8 +304,9 @@ What the hard gate guarantees:
   waiver never accepts a hard breach, so the hard verdict is unaffected.
 
 What it does not guarantee; each bullet states the reading its case
-produces, and a case that pairs can read existing and stay out of the
-verdict entirely:
+produces for a copy over the limit the reading is graded at (within every
+limit there is no finding, as the introduction states), and a case that
+pairs can read existing and stay out of the verdict entirely:
 
 - An edited function with an unproven identity keeps no continuity of
   its own: nothing lends it a baseline by key or by name, so over a
@@ -318,21 +333,29 @@ verdict entirely:
   relocation reads against another interchangeable copy instead: grown
   when that copy is shorter and carries debt at the reading's level, new
   when it carries none, existing and silent when it is longer, although
-  the base multiset still contains the claim's exact length. The pairing
+  the base multiset still contains the claim's exact length. Each
+  reading exists only when the claim itself measures over the limit it
+  is graded at, so the same landing is a soft new when the claim crosses
+  the soft limit alone and nothing at all when it crosses none. The pairing
   keeps the move's continuity rather than the claim's exact baseline.
   All three are readings of an unchanged body, not new debt, and the new
   reading at the hard level blocks the merge.
 - Editing a proven function off a body other copies still share drains
-  the pool they pair from: channel 1 claims the base copy at that
-  identity whatever the edit makes of it, so the copies left to pair by
-  content can outnumber the copies the base still offers, and then none
-  of them pair: they read new with no baseline although the tree holds
-  as many copies of the body as before.
+  the pool they pair from when the edited function is measured: channel
+  1 claims the base copy at that identity whatever the edit makes of it,
+  so the copies left to pair by content can outnumber the copies the
+  base still offers, and then none of them pair: over a limit they read
+  new with no baseline although the tree holds as many copies of the
+  body as before. An edit that lands in an exempt file does not drain
+  the pool: the exempt copy never claims its baseline, the base copy
+  stays in the pool and the copies left behind pair against it.
 - Adding a copy of an over-limit body's token stream, in whatever
   layout, leaves every copy that would pair through the content channel
-  without a baseline when the addition pushes the unmatched measured
+  without a content baseline when the addition pushes the unmatched measured
   copies beyond what the unclaimed base copies offer, because nothing
-  says which one is the copy: all of them read new. A deletion of
+  says which one is the copy: over a limit all of them read new with no
+  baseline, except a copy that is itself a relocation, which reads
+  against the baseline channel 3 lends it instead. A deletion of
   another copy of the same body inside the same change compensates in
   the pool arithmetic, and the added copy then pairs, reading whatever
   the measured lengths of the paired copies make it: existing when they
@@ -344,7 +367,9 @@ verdict entirely:
   pool offers and they read new with it.
 
 In practice: a move without edits keeps the function's continuity through
-channel 2 wherever it lands; a move with edits keeps it through channel 3
+channel 2 wherever it lands, as long as the head holds no more copies of
+its body than the base offers it; when the copies outnumber the pool, the
+move reads new like any addition. A move with edits keeps it through channel 3
 under the conditions listed there, or through channel 2 when the edited
 body is one the pool can still place. Moving it into an occupied identity is
 instead an edit of that identity and is compared against it. The file the
@@ -360,11 +385,12 @@ comparing against a partial tree.
 | `readability-hard` | a hard limit crossed | required: blocks the merge | red check |
 | `readability-soft` | any limit crossed, soft or hard | not required | red check and one pull request comment, updated on every push |
 
-Forgejo renders neither warning annotations nor a "passed with warnings" state,
-so the red jobs and the comment are the signals. The comment is posted with the
-`READABILITY_BOT_TOKEN` Actions secret when it is set, otherwise with the job's
-automatic token. A clean run updates an existing comment to say the findings
-are resolved.
+Forgejo renders neither warning annotations nor a "passed with warnings" state
+(an observation about the environment, stated from usage and not verified
+against the tool), so the red jobs and the comment are the signals. The comment
+is posted with the `READABILITY_BOT_TOKEN` Actions secret when it is set,
+otherwise with the job's automatic token. A clean run updates an existing
+comment to say the findings are resolved.
 
 ### Waivers
 
@@ -386,14 +412,16 @@ split. Every run lists every waiver in force, so reviewers see them accumulate.
 One-off tooling that is not maintained as daemon code can be left out of the
 measurement with `//! quality: exempt <reason>` in its module header (today:
 `src/ctl/migrate_precis.zig`). Its `_test.zig` sibling is exempt with it.
-The exemption reaches the measurement only: nothing inside an exempt file
-is measured in the head tree, so its copies take no part in the content
-pool's count and its unproven declarations are not listed, while a copy
-inside an exempt file in the base tree still lends its baseline to a
-measured head copy, as channel 2 describes. The head copies still count
-toward the head tree's name, body and key multiplicities, and those
-multiplicities gate channel 3's relocation test, so an exempt copy can
-block a relocation the measured tree alone would allow. Every run lists
+The exemption reaches the whole comparison, not just the measurement:
+nothing inside an exempt file is measured in the head tree, so its
+copies never claim a baseline by identity, never pair by content, take
+no part in the content pool's count, and its unproven declarations are
+not listed, while a copy inside an exempt file in the base tree still
+lends its baseline to a measured head copy, as channel 2 describes. The
+head copies still count toward the head tree's name, body and key
+multiplicities, and those multiplicities gate channel 3's relocation
+test, so an exempt copy can block a relocation the measured tree alone
+would allow. Every run lists
 the exempt files, and making a file exempt is itself a soft finding: the
 soft job goes red and the comment names the file, so an exemption is a
 reviewed decision, never a quiet one.
