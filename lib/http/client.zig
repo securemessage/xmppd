@@ -892,7 +892,14 @@ fn handshakeTarget(
     const path_name: []const u8 = if (conn_wrap) |*cw| blk: {
         const v = cw.daneVerdict(dane_prepared, &dane_state.?);
         switch (v.outcome) {
-            .verified => break :blk danePathName(v.matched.?.usage),
+            // A fallback verdict (.verified with matched == null) means no
+            // TLSA record participated: OpenSSL accepted none of the set
+            // and validated against traditional anchors alone. That is the
+            // armed-handshake-proved-nothing case, not a DANE peer.
+            .verified => break :blk danePathName((v.matched orelse {
+                log.warn("https: {s}:{d} TLSA set held no usable record, refusing", .{ parsed.host, parsed.port });
+                return HttpError.TlsHandshakeFailed;
+            }).usage),
             // session.zig finishDane fails closed on both: a mismatch and
             // an armed handshake that proved nothing.
             .no_usable_records => {
@@ -3664,6 +3671,61 @@ test "TLS: a TLSA set that does not match is refused even when PKIX would accept
     const url = try std.fmt.bufPrint(&url_buf, "https://localhost:{d}/", .{p});
     // The CA bundle WOULD verify this cert: the refusal must come from
     // DANE failing closed, never from PKIX.
+    var client = try Client.init(cert_path);
+    defer client.deinit();
+    useFakeDns(&client, dns_srv);
+    try std.testing.expectError(
+        HttpError.TlsHandshakeFailed,
+        client.get(std.testing.allocator, url, testOptions(5000, 2000)),
+    );
+}
+
+test "TLS: a TLSA record OpenSSL cannot load fails closed instead of claiming a DANE peer" {
+    // The record's algorithm OID parses, so the module's usability filter
+    // keeps it, but its key material does not decode, so SSL_dane_tlsa_add
+    // rejects it: prepareDane then reports .no_usable_records and the
+    // handshake verifies against the CA bundle alone. That fallback verdict
+    // (.verified, no matched record) must be refused like the unusable-set
+    // case, never read as a DANE authentication.
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    genTestCert(tmp.dir) catch return error.SkipZigTest;
+    const base = try tmp.dir.realpathAlloc(std.testing.allocator, ".");
+    defer std.testing.allocator.free(base);
+    const cert_path = try std.fmt.allocPrintSentinel(std.testing.allocator, "{s}/cert.pem", .{base}, 0);
+    defer std.testing.allocator.free(cert_path);
+    const key_path = try std.fmt.allocPrintSentinel(std.testing.allocator, "{s}/key.pem", .{base}, 0);
+    defer std.testing.allocator.free(key_path);
+
+    // Wire format: usage 3 (DANE-EE), selector 1 (SPKI), matching type 0
+    // (full), then the undecodable SPKI.
+    const spki = [_]u8{
+        0x30, 0x14, 0x30, 0x0e, 0x06, 0x07, 0x2a, 0x86, 0x48, 0xce, 0x3d, 0x02, 0x01,
+        0x06, 0x03, 0x2a, 0x03, 0x04, 0x03, 0x02, 0x00, 0x04,
+    };
+    var tlsa_rdata: [3 + spki.len]u8 = undefined;
+    tlsa_rdata[0] = 3;
+    tlsa_rdata[1] = 1;
+    tlsa_rdata[2] = 0;
+    @memcpy(tlsa_rdata[3..], &spki);
+
+    var port = std.atomic.Value(usize).init(0);
+    const th = try std.Thread.spawn(.{}, serveTlsResponses, .{ cert_path.ptr, key_path.ptr, &port });
+    defer th.join();
+    const dl = std.time.milliTimestamp() + 3000;
+    while (port.load(.acquire) == 0 and std.time.milliTimestamp() < dl) {
+        std.Thread.sleep(std.time.ns_per_ms);
+    }
+    const p = port.load(.acquire);
+    try std.testing.expect(p != 0);
+
+    const dns_srv = try startFakeDns(.{ .tlsa_mode = .record, .tlsa_rdata = &tlsa_rdata });
+    defer stopFakeDns(dns_srv);
+
+    var url_buf: [128]u8 = undefined;
+    const url = try std.fmt.bufPrint(&url_buf, "https://localhost:{d}/", .{p});
+    // The CA bundle verifies this cert, so the handshake itself completes:
+    // the refusal must come from the verdict boundary, not a TLS alert.
     var client = try Client.init(cert_path);
     defer client.deinit();
     useFakeDns(&client, dns_srv);
