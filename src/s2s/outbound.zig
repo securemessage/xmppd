@@ -854,6 +854,21 @@ fn startOutboundTls(daemon: *S2sDaemon, batch: *ChangeList, slot: usize, conn: *
                 daemon.closeOutbound(batch, slot);
                 return;
             };
+            if (conn.dane_prepared == .no_usable_records) {
+                // The module's filter kept records OpenSSL then rejected
+                // (its full-data parse is stricter), so no TLSA assertion
+                // is armed and the handshake can only verify against
+                // traditional trust anchors: exactly the PKIX fallback the
+                // core-unusable path below applies. Treat it the same, or
+                // the plain-CA outcome would be recorded as a DANE peer.
+                tls.conn.applyPkixFallback(state) catch {
+                    log.err("outbound {s}: cannot apply the PKIX fallback", .{conn.remote_domain});
+                    conn.fail("dane-arm-failed");
+                    daemon.closeOutbound(batch, slot);
+                    return;
+                };
+                conn.dropDaneState();
+            }
         } else {
             // Published but unusable RRset: PKIX against the system store,
             // with the module's identifiers so a subject CN never matches.
@@ -1911,6 +1926,80 @@ test "S2sDaemon: startOutboundTls refuses a peer the TLSA record does not match"
     }
     try std.testing.expect(refused);
     try std.testing.expect(conn.tls_state != .established);
+}
+
+/// An SPKI the module's usability filter accepts (the algorithm OID parses)
+/// but SSL_dane_tlsa_add rejects (the EC key material does not decode): the
+/// mode()/Prepared divergence the arming path must survive.
+const openssl_rejected_spki = [_]u8{
+    0x30, 0x14, 0x30, 0x0e, 0x06, 0x07, 0x2a, 0x86, 0x48, 0xce, 0x3d, 0x02, 0x01,
+    0x06, 0x03, 0x2a, 0x03, 0x04, 0x03, 0x02, 0x00, 0x04,
+};
+
+test "S2sDaemon: a TLSA set OpenSSL cannot load records no-records, never a DANE peer" {
+    // Drives the real production entry point: armOutboundDane accepts the
+    // fixture record (mode .dane), prepareDane then accepts none of it, and
+    // the handshake completes against the fixture CA through traditional
+    // anchors alone. The completion is what makes the pin non-vacuous: had
+    // OpenSSL accepted the record, verification would fail no_match against
+    // the peer's real key, so `established` itself proves the divergence
+    // fired on this build.
+    const alloc = std.testing.allocator;
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    try test_support.genDaneTaRig(alloc, tmp.dir);
+
+    var daemon = try S2sDaemon.init(alloc, "us.example");
+    defer daemon.deinit();
+    // The store anchors the chain, so the PKIX fallback handshake completes:
+    // exactly the configuration where the plain-CA outcome must not be
+    // recorded as a DANE verification.
+    try installTrustFileCtx(&daemon, tmp.dir, "ca.pem", .client_dane);
+    try initTestTlsContextsFrom(&daemon, tmp.dir);
+
+    const fds = try makeS2sTestTcpPair();
+    defer posix.close(fds[1]);
+    var peer = try SslConn.init(daemon.tls_ctx.?, fds[1]);
+    defer {
+        peer.shutdown();
+        peer.deinit();
+    }
+
+    const conn = try daemon.pool.getOrCreate("us.example", "them.example");
+    conn.fd = fds[0];
+    conn.target_port = 5269;
+    const tlsa = [_]ssl.DaneRecord{.{
+        .usage = 3,
+        .selector = 1,
+        .matching_type = 0,
+        .data = &openssl_rejected_spki,
+    }};
+    try adoptTestTarget(conn, &tlsa);
+    daemon.outbound[0] = conn;
+
+    var scratch: [8]posix.Kevent = undefined;
+    var cl = ChangeList.init(&scratch);
+    startOutboundTls(&daemon, &cl, 0, conn);
+    try std.testing.expect(daemon.outbound[0] == conn);
+
+    var peer_done = false;
+    const deadline = std.time.milliTimestamp() + 5000;
+    while (!peer_done and conn.tls_state != .established and !conn.isFailed() and std.time.milliTimestamp() < deadline) {
+        if (!peer_done) {
+            peer_done = (peer.doHandshake() catch break) == .complete;
+        }
+        if (conn.tls_state != .established and !conn.isFailed()) {
+            cl.reset();
+            continueOutboundTls(&daemon, &cl, 0, conn);
+            try std.testing.expect(daemon.outbound[0] == conn);
+        }
+    }
+    if (conn.isFailed()) std.debug.print("no-usable-records rig failed: {s}\n", .{conn.error_msg});
+    try std.testing.expect(conn.tls_state == .established);
+    // The pin: dialback still decides this peer. `.verified` here would mean
+    // SASL EXTERNAL offered and dialback disabled on a plain-CA handshake.
+    try std.testing.expectEqual(connector_mod.DaneStatus.no_records, conn.dane_status);
+    try std.testing.expect(conn.dane_state == null);
 }
 
 test "S2sDaemon: outbound DANE refuses a TLSA digest that fits no certificate" {
