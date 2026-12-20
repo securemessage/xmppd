@@ -30,7 +30,7 @@ line-count rule of thumb:
 |---|---|
 | [TigerStyle](https://github.com/tigerbeetle/tigerbeetle/blob/main/docs/TIGER_STYLE.md) (TigerBeetle, Zig) | Hard limit of 70 lines per function and 100 columns per line; no file-size limit. Keep control flow and state changes in the parent function ("push ifs up and fors down"); declare variables in the smallest scope; put the important things first in a file |
 | [NASA/JPL Power of Ten](http://spinroot.com/p10/rule4.html), rule 4 | About 60 lines per function (50 to 100), counted after stripping comments and blank lines |
-| [Linux kernel coding style](https://www.kernel.org/doc/html/latest/process/coding-style.html), sections 1, 2 and 6 | Functions of one or two screens that do one thing; a long but simple `switch` is acceptable; 5 to 10 local variables; more than 3 levels of indentation means the function needs restructuring; user-visible strings are never split |
+| [Linux kernel coding style](https://www.kernel.org/doc/html/latest/process/coding-style.html), sections 1, 2 and 6 | Functions of one or two screens that do one thing; 5 to 10 local variables; more than 3 levels of indentation means the function needs restructuring; user-visible strings are never split. (Its "a long but simple `switch` is acceptable" is not adopted here: the gate measures every function alike) |
 | [matklad, "Size Matters"](https://matklad.github.io/2025/11/28/size-matters.html) (2025-11-28) | File size is not the measure. Split by cohesion: a module should be large relative to its interface. Function length is bounded by what fits on one screen, about 60 to 70 lines |
 | [Zig style guide](https://ziglang.org/documentation/master/#Style-Guide) | Naming: no `Value`, `Data`, `Context`, `Manager`, `State`, `utils` or `misc` in names; no redundant segments in fully qualified names |
 
@@ -146,9 +146,11 @@ branch (the merge base) and reacts only to what the change made worse:
 
 Findings that did not get worse are existing debt and never fail. Long lines
 are compared as a tree-wide total. The gate covers `src/`, `lib/` and
-`tools/`. A function within every limit produces no finding at all, so
-wherever the sections below state what a case reads, the reading presumes
-the copy measures over the limit the reading is graded at.
+`tools/`. A function within every limit produces no length, depth or locals
+finding at all, so wherever the sections below state what a case reads, the
+reading presumes the copy measures over the limit the reading is graded at.
+The unproven listing below reports every unproven declaration whatever it
+measures.
 
 A function's identity is its path plus its name qualified by its container
 chain (`Outer.Inner.step`). The identity is **proven** only when the
@@ -190,9 +192,11 @@ A head function is matched to its baseline by the first channel that fires:
    exempt file behaves like any other base copy and can lend its
    baseline to a measured head copy. The one place an exempt head copy
    still counts is the tree multiplicities: it adds to the head tree's
-   name, body and key counts, and those multiplicities gate
-   channel 3's name test and the relocation-needed marking, so an exempt
-   copy can block a relocation the measured tree alone would allow.
+   name, body and key counts, and those multiplicities gate channel 3's
+   tests at every step (the name occurring once in each tree, the source
+   key being gone from the head tree and the source's bytes surviving in
+   no more than one head copy) and the relocation-needed marking, so an
+   exempt copy can block a relocation the measured tree alone would allow.
    Within one body the pairing is by measurement, never by position:
    copies over the
    same number of code lines pair first, so an unchanged multiset of
@@ -236,10 +240,10 @@ recorded against it, a measurement, or a reference to the implementation,
 and a sentence the tool contradicts is a defect here, never a behavior to
 rely on. A claim about the environment the gate runs in is marked as one,
 with its verification state. The prescriptive rules in the style sections
-above are outside this rule: where they are measurable the gate itself
-enforces them, `test/quality/catch_ratchet.sh` and
-`test/quality/stack_frames.sh` enforce their own, and review enforces the
-rest.
+above are outside this rule: the limits they state are the gate's own
+measurements, `test/quality/catch_ratchet.sh` and
+`test/quality/stack_frames.sh` enforce their own rules, and review
+enforces the rest, including the measurable rules no tool checks.
 
 What the hard gate guarantees:
 
@@ -305,8 +309,9 @@ What the hard gate guarantees:
 
 What it does not guarantee; each bullet states the reading its case
 produces for a copy over the limit the reading is graded at (within every
-limit there is no finding, as the introduction states), and a case that
-pairs can read existing and stay out of the verdict entirely:
+limit there is no length, depth or locals finding, as the introduction
+states), and a case that pairs can read existing and stay out of the
+verdict entirely:
 
 - An edited function with an unproven identity keeps no continuity of
   its own: nothing lends it a baseline by key or by name, so over a
@@ -347,15 +352,20 @@ pairs can read existing and stay out of the verdict entirely:
   base still offers, and then none of them pair: over a limit they read
   new with no baseline although the tree holds as many copies of the
   body as before. An edit that lands in an exempt file does not drain
-  the pool: the exempt copy never claims its baseline, the base copy
-  stays in the pool and the copies left behind pair against it.
+  the pool: the exempt copy never claims its baseline, so the base copy
+  stays in the pool and still offers its baseline, and the copies left
+  behind pair against it as long as they still fit the pool; copies the
+  same change adds count against that fit like any other.
 - Adding a copy of an over-limit body's token stream, in whatever
   layout, leaves every copy that would pair through the content channel
   without a content baseline when the addition pushes the unmatched measured
   copies beyond what the unclaimed base copies offer, because nothing
   says which one is the copy: over a limit all of them read new with no
-  baseline, except a copy that is itself a relocation, which reads
-  against the baseline channel 3 lends it instead. A deletion of
+  baseline, except a copy that is itself a relocation channel 3 can
+  still place under the conditions its entry lists, which reads against
+  the baseline channel 3 lends it instead; when they fail, as they do
+  when the source's bytes survive in more than one head copy, the copy
+  reads new with the rest. A deletion of
   another copy of the same body inside the same change compensates in
   the pool arithmetic, and the added copy then pairs, reading whatever
   the measured lengths of the paired copies make it: existing when they
@@ -367,9 +377,11 @@ pairs can read existing and stay out of the verdict entirely:
   pool offers and they read new with it.
 
 In practice: a move without edits keeps the function's continuity through
-channel 2 wherever it lands, as long as the head holds no more copies of
-its body than the base offers it; when the copies outnumber the pool, the
-move reads new like any addition. A move with edits keeps it through channel 3
+channel 2 wherever it lands, as long as the unmatched measured copies of
+its body do not outnumber the unclaimed base copies; when they outnumber,
+because a measured edit claimed base copies of the body or an addition
+swelled them, the move reads new like any addition. A move with edits
+keeps it through channel 3
 under the conditions listed there, or through channel 2 when the edited
 body is one the pool can still place. Moving it into an occupied identity is
 instead an edit of that identity and is compared against it. The file the
