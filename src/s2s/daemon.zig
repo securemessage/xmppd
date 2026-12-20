@@ -38,11 +38,18 @@ const applyInboundDaneResult = @import("inbound.zig").applyInboundDaneResult;
 const drainPeer = @import("inbound.zig").drainPeer;
 const executeAction = @import("inbound.zig").executeAction;
 const failInboundQueueWrite = @import("inbound.zig").failInboundQueueWrite;
+const handleInboundReadable = @import("inbound.zig").handleInboundReadable;
+const handleInboundWritable = @import("inbound.zig").handleInboundWritable;
 const makeTestInbound = @import("inbound.zig").makeTestInbound;
 const onQueryDone = @import("inbound.zig").onQueryDone;
 const performInboundDane = @import("inbound.zig").performInboundDane;
 const closeIpcClientLane = @import("ipc.zig").closeIpcClientLane;
+const handleIpcAccept = @import("ipc.zig").handleIpcAccept;
+const handleIpcReadable = @import("ipc.zig").handleIpcReadable;
+const handleIpcWritable = @import("ipc.zig").handleIpcWritable;
 const armOutboundWriteRetry = @import("outbound.zig").armOutboundWriteRetry;
+const handleOutboundHandshakeCompletions = @import("outbound.zig").handleOutboundHandshakeCompletions;
+const handleOutboundReadable = @import("outbound.zig").handleOutboundReadable;
 const fabricateResolution = @import("outbound.zig").fabricateResolution;
 const handleOutboundWritable = @import("outbound.zig").handleOutboundWritable;
 const drainTlsPeer = @import("testrig.zig").drainTlsPeer;
@@ -1324,6 +1331,95 @@ pub const S2sDaemon = struct {
         return null;
     }
 };
+
+/// One pass of the daemon's event loop: submit the staged changelist, poll
+/// for events and dispatch each to its lane handler. Tests can drive the
+/// loop one pass at a time through this function; main() is only setup
+/// plus `while (daemon.running) runLoopPass(...)`.
+///
+/// While a write-arm retry is owed, the next poll must not block: the
+/// retry needs the loop to come back with the fresh changelist, and a
+/// blocking wait would park it until an unrelated event arrives.
+pub fn runLoopPass(daemon: *S2sDaemon, loop: *EventLoop, batch: *ChangeList) void {
+    // The flag is set during event processing, so the timeout is derived
+    // from it at submit time: a blocking wait here would park the re-arm
+    // until an unrelated event arrives.
+    const events = loop.submitAndPoll(batch.slice(), pollTimeoutMs(daemon.ipc_write_arm_retry)) catch |err| {
+        log.err("event loop poll failed: {}", .{err});
+        daemon.stop();
+        return;
+    };
+    batch.reset();
+
+    if (daemon.ipc_write_arm_retry) {
+        daemon.ipc_write_arm_retry = false;
+        daemon.rearmIpcWrites(batch);
+    }
+
+    for (events) |ev| {
+        switch (ev) {
+            .signal => |s| {
+                if (s.signo == posix.SIG.TERM or s.signo == posix.SIG.INT) {
+                    log.info("received signal {d}, shutting down", .{s.signo});
+                    daemon.stop();
+                } else if (s.signo == posix.SIG.USR1) {
+                    daemon.dumpResolverCounters();
+                }
+            },
+            .fd_readable => |e| {
+                if (e.udata == DNS_UDATA) {
+                    daemon.handleResolverEvent(batch);
+                } else if (e.udata == HANDSHAKE_PIPE_UDATA) {
+                    handleOutboundHandshakeCompletions(daemon, batch);
+                } else if (e.udata == LISTENER_UDATA) {
+                    // Accept inbound S2S connections
+                    while (true) {
+                        const slot = daemon.acceptInbound() catch {
+                            daemon.pauseListener(batch);
+                            break;
+                        };
+                        if (slot == null) break;
+
+                        const session = daemon.getInbound(slot.?) orelse continue;
+                        // A lost read arm would leave the session in the
+                        // table with no interest and no deadline: close it.
+                        batch.addRead(session.fd, INBOUND_UDATA_BASE + slot.?) catch {
+                            daemon.closeInbound(batch, slot.?);
+                            break;
+                        };
+                    }
+                } else if (e.udata == IPC_LISTEN_UDATA) {
+                    handleIpcAccept(daemon, batch);
+                } else if (e.udata >= IPC_CLIENT_UDATA_BASE and e.udata < LISTENER_UDATA) {
+                    const ipc_slot = e.udata - IPC_CLIENT_UDATA_BASE;
+                    handleIpcReadable(daemon, batch, ipc_slot);
+                } else if (e.udata >= OUTBOUND_UDATA_BASE and e.udata < IPC_CLIENT_UDATA_BASE) {
+                    const slot = e.udata - OUTBOUND_UDATA_BASE;
+                    handleOutboundReadable(daemon, batch, slot);
+                } else if (e.udata >= INBOUND_UDATA_BASE and e.udata < OUTBOUND_UDATA_BASE) {
+                    const slot = e.udata - INBOUND_UDATA_BASE;
+                    handleInboundReadable(daemon, batch, slot);
+                }
+            },
+            .fd_writable => |e| {
+                if (e.udata >= IPC_CLIENT_UDATA_BASE and e.udata < LISTENER_UDATA) {
+                    const ipc_slot = e.udata - IPC_CLIENT_UDATA_BASE;
+                    handleIpcWritable(daemon, batch, ipc_slot);
+                } else if (e.udata >= OUTBOUND_UDATA_BASE and e.udata < IPC_CLIENT_UDATA_BASE) {
+                    const slot = e.udata - OUTBOUND_UDATA_BASE;
+                    handleOutboundWritable(daemon, batch, slot);
+                } else if (e.udata >= INBOUND_UDATA_BASE and e.udata < OUTBOUND_UDATA_BASE) {
+                    const slot = e.udata - INBOUND_UDATA_BASE;
+                    handleInboundWritable(daemon, batch, slot);
+                }
+            },
+            .timer => |t| {
+                daemon.handleTimerEvent(batch, t.ident);
+            },
+            else => {},
+        }
+    }
+}
 
 /// Extract the domain part from a JID (user@domain/resource → domain).
 fn extractDomain(jid: []const u8) []const u8 {

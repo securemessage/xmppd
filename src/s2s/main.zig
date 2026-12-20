@@ -43,24 +43,12 @@ const handshake_pool_mod = @import("handshake_pool");
 const log = std.log.scoped(.@"xmppd-s2s");
 
 const daemon_mod = @import("daemon.zig");
-const handleInboundReadable = @import("inbound.zig").handleInboundReadable;
-const handleInboundWritable = @import("inbound.zig").handleInboundWritable;
-const handleIpcAccept = @import("ipc.zig").handleIpcAccept;
-const handleIpcReadable = @import("ipc.zig").handleIpcReadable;
-const handleIpcWritable = @import("ipc.zig").handleIpcWritable;
-const handleOutboundHandshakeCompletions = @import("outbound.zig").handleOutboundHandshakeCompletions;
-const handleOutboundReadable = @import("outbound.zig").handleOutboundReadable;
-const handleOutboundWritable = @import("outbound.zig").handleOutboundWritable;
 const DNS_UDATA = daemon_mod.DNS_UDATA;
 const HANDSHAKE_PIPE_UDATA = daemon_mod.HANDSHAKE_PIPE_UDATA;
-const INBOUND_UDATA_BASE = daemon_mod.INBOUND_UDATA_BASE;
-const IPC_CLIENT_UDATA_BASE = daemon_mod.IPC_CLIENT_UDATA_BASE;
 const IPC_LISTEN_UDATA = daemon_mod.IPC_LISTEN_UDATA;
 const LISTENER_UDATA = daemon_mod.LISTENER_UDATA;
-const OUTBOUND_UDATA_BASE = daemon_mod.OUTBOUND_UDATA_BASE;
 const S2S_CHANGE_BUF = daemon_mod.S2S_CHANGE_BUF;
 const S2sDaemon = daemon_mod.S2sDaemon;
-const pollTimeoutMs = daemon_mod.pollTimeoutMs;
 
 // Force analysis of sibling files whose tests otherwise never run.
 comptime {
@@ -298,88 +286,10 @@ pub fn main() !void {
     var scratch: [S2S_CHANGE_BUF]posix.Kevent = undefined;
     var batch = ChangeList.init(&scratch);
 
-    // Main event loop
-    // While a write-arm retry is owed, the next poll must not block: the
-    // retry needs the loop to come back with the fresh changelist, and a
-    // blocking wait would park it until an unrelated event arrives.
+    // Main event loop. One pass is one poll plus dispatch; the pass lives
+    // in daemon.zig so tests can drive it.
     while (daemon.running) {
-        // The flag is set during event processing, so the timeout is derived
-        // from it at submit time: a blocking wait here would park the re-arm
-        // until an unrelated event arrives.
-        const events = loop.submitAndPoll(batch.slice(), pollTimeoutMs(daemon.ipc_write_arm_retry)) catch |err| {
-            log.err("event loop poll failed: {}", .{err});
-            break;
-        };
-        batch.reset();
-
-        if (daemon.ipc_write_arm_retry) {
-            daemon.ipc_write_arm_retry = false;
-            daemon.rearmIpcWrites(&batch);
-        }
-
-        for (events) |ev| {
-            switch (ev) {
-                .signal => |s| {
-                    if (s.signo == posix.SIG.TERM or s.signo == posix.SIG.INT) {
-                        log.info("received signal {d}, shutting down", .{s.signo});
-                        daemon.stop();
-                    } else if (s.signo == posix.SIG.USR1) {
-                        daemon.dumpResolverCounters();
-                    }
-                },
-                .fd_readable => |e| {
-                    if (e.udata == DNS_UDATA) {
-                        daemon.handleResolverEvent(&batch);
-                    } else if (e.udata == HANDSHAKE_PIPE_UDATA) {
-                        handleOutboundHandshakeCompletions(&daemon, &batch);
-                    } else if (e.udata == LISTENER_UDATA) {
-                        // Accept inbound S2S connections
-                        while (true) {
-                            const slot = daemon.acceptInbound() catch {
-                                daemon.pauseListener(&batch);
-                                break;
-                            };
-                            if (slot == null) break;
-
-                            const session = daemon.getInbound(slot.?) orelse continue;
-                            // A lost read arm would leave the session in the
-                            // table with no interest and no deadline: close it.
-                            batch.addRead(session.fd, INBOUND_UDATA_BASE + slot.?) catch {
-                                daemon.closeInbound(&batch, slot.?);
-                                break;
-                            };
-                        }
-                    } else if (e.udata == IPC_LISTEN_UDATA) {
-                        handleIpcAccept(&daemon, &batch);
-                    } else if (e.udata >= IPC_CLIENT_UDATA_BASE and e.udata < LISTENER_UDATA) {
-                        const ipc_slot = e.udata - IPC_CLIENT_UDATA_BASE;
-                        handleIpcReadable(&daemon, &batch, ipc_slot);
-                    } else if (e.udata >= OUTBOUND_UDATA_BASE and e.udata < IPC_CLIENT_UDATA_BASE) {
-                        const slot = e.udata - OUTBOUND_UDATA_BASE;
-                        handleOutboundReadable(&daemon, &batch, slot);
-                    } else if (e.udata >= INBOUND_UDATA_BASE and e.udata < OUTBOUND_UDATA_BASE) {
-                        const slot = e.udata - INBOUND_UDATA_BASE;
-                        handleInboundReadable(&daemon, &batch, slot);
-                    }
-                },
-                .fd_writable => |e| {
-                    if (e.udata >= IPC_CLIENT_UDATA_BASE and e.udata < LISTENER_UDATA) {
-                        const ipc_slot = e.udata - IPC_CLIENT_UDATA_BASE;
-                        handleIpcWritable(&daemon, &batch, ipc_slot);
-                    } else if (e.udata >= OUTBOUND_UDATA_BASE and e.udata < IPC_CLIENT_UDATA_BASE) {
-                        const slot = e.udata - OUTBOUND_UDATA_BASE;
-                        handleOutboundWritable(&daemon, &batch, slot);
-                    } else if (e.udata >= INBOUND_UDATA_BASE and e.udata < OUTBOUND_UDATA_BASE) {
-                        const slot = e.udata - INBOUND_UDATA_BASE;
-                        handleInboundWritable(&daemon, &batch, slot);
-                    }
-                },
-                .timer => |t| {
-                    daemon.handleTimerEvent(&batch, t.ident);
-                },
-                else => {},
-            }
-        }
+        daemon_mod.runLoopPass(&daemon, &loop, &batch);
     }
 
     log.info("xmppd-s2s shutdown complete", .{});
