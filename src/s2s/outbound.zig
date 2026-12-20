@@ -301,343 +301,15 @@ pub fn processOutboundEvent(
             }
             conn.handleRemoteStreamOpen(from, id);
         },
-        .element_start => |elem| {
-            // Inside a peer's type='error' verdict everything up to its
-            // close is swallowed; the only content of interest is the
-            // stanza error condition inside the <error/> child.
-            if (conn.db_error_depth > 0) {
-                if (conn.db_error_depth == 1 and std.mem.eql(u8, elem.local_name, "error")) {
-                    conn.db_error_depth = 2;
-                } else if (conn.db_error_depth == 2) {
-                    const n = @min(elem.local_name.len, conn.db_error_cond_buf.len);
-                    @memcpy(conn.db_error_cond_buf[0..n], elem.local_name[0..n]);
-                    conn.db_error_cond_len = n;
-                    conn.db_error_depth = 3;
-                }
-                return;
-            }
-            // <starttls> features
-            if (std.mem.eql(u8, elem.namespace_uri, xml.ns.tls)) {
-                if (std.mem.eql(u8, elem.local_name, "proceed")) {
-                    // Only an answered <starttls/> may proceed; a peer that
-                    // sends it unsolicited is trying to skip negotiation.
-                    if (conn.state != .starttls_negotiation or conn.tls_conn != null) {
-                        log.warn("outbound {s}: unsolicited STARTTLS proceed (state={s}); failing the stream", .{ conn.remote_domain, @tagName(conn.state) });
-                        conn.fail("unsolicited-starttls-proceed");
-                        daemon.closeOutbound(batch, slot);
-                        return;
-                    }
-                    log.info("outbound STARTTLS proceed from {s}", .{conn.remote_domain});
-                    reader.reset();
-                    if (conn.handleStarttlsProceed()) {
-                        startOutboundTls(daemon, batch, slot, conn);
-                    } else {
-                        // Pending local bytes at <proceed/>: they were queued
-                        // after <starttls/>, so sending them now would push
-                        // plaintext into the TLS record layer. Close (T250).
-                        log.warn("outbound {s}: plaintext queued after <starttls/> at <proceed/>", .{conn.remote_domain});
-                        daemon.closeOutbound(batch, slot);
-                    }
-                }
-            }
-            // <stream:features> children
-            else if (std.mem.eql(u8, elem.local_name, "mechanisms") and
-                std.mem.eql(u8, elem.namespace_uri, xml.ns.sasl))
-            {
-                // Will parse mechanisms from child elements
-            } else if (std.mem.eql(u8, elem.local_name, "mechanism") and
-                std.mem.eql(u8, elem.namespace_uri, xml.ns.sasl))
-            {
-                // Individual mechanism — text content in next event
-            } else if (std.mem.eql(u8, elem.local_name, "starttls") and
-                std.mem.eql(u8, elem.namespace_uri, xml.ns.tls))
-            {
-                // Remote offers STARTTLS
-            } else if (std.mem.eql(u8, elem.local_name, "success") and
-                std.mem.eql(u8, elem.namespace_uri, xml.ns.sasl))
-            {
-                // A SASL outcome is only meaningful after TLS and our
-                // <auth/>; accepting one earlier marks a cleartext conn
-                // established and lets keys and stanzas out unprotected.
-                if (!conn.canAcceptSaslOutcome()) {
-                    log.warn("outbound {s}: unsolicited SASL success (state={s}, tls={any}); failing the stream", .{ conn.remote_domain, @tagName(conn.state), conn.tls_conn != null });
-                    conn.fail("unsolicited-sasl-success");
-                    daemon.closeOutbound(batch, slot);
-                    return;
-                }
-                log.info("outbound SASL success from {s}", .{conn.remote_domain});
-                conn.handleAuthSuccess();
-
-                // Stream restart after SASL — must open new stream
-                reader.reset();
-                var rst_buf: [2048]u8 = undefined;
-                const stream_open = conn.buildStreamOpen(&rst_buf) catch {
-                    failOutboundWritePath(daemon, batch, conn, "internal-error", "stream restart build");
-                    return;
-                };
-                conn.queueWrite(stream_open) catch {
-                    failOutboundWritePath(daemon, batch, conn, "write-failed", "stream restart queue");
-                    return;
-                };
-                _ = conn.flushWrite() catch {
-                    failOutboundWritePath(daemon, batch, conn, "write-failed", "stream restart write");
-                    return;
-                };
-            } else if (std.mem.eql(u8, elem.local_name, "failure") and
-                std.mem.eql(u8, elem.namespace_uri, xml.ns.sasl))
-            {
-                if (!conn.canAcceptSaslOutcome()) {
-                    log.warn("outbound {s}: unsolicited SASL failure (state={s}, tls={any}); failing the stream", .{ conn.remote_domain, @tagName(conn.state), conn.tls_conn != null });
-                    conn.fail("unsolicited-sasl-failure");
-                    daemon.closeOutbound(batch, slot);
-                    return;
-                }
-                log.warn("outbound SASL failure from {s}", .{conn.remote_domain});
-                conn.handleAuthFailure();
-                daemon.closeOutbound(batch, slot);
-            }
-            // Handle dialback result response: <db:result type='valid'/>
-            else if (std.mem.eql(u8, elem.local_name, "result") and
-                std.mem.eql(u8, elem.namespace_uri, xml.ns.dialback))
-            {
-                var result_type: []const u8 = "";
-                var r_id: []const u8 = "";
-                var r_from: []const u8 = "";
-                var r_to: []const u8 = "";
-                for (elem.attributes) |attr| {
-                    if (std.mem.eql(u8, attr.local_name, "type")) result_type = attr.value;
-                    if (std.mem.eql(u8, attr.local_name, "id")) r_id = attr.value;
-                    if (std.mem.eql(u8, attr.local_name, "from")) r_from = attr.value;
-                    if (std.mem.eql(u8, attr.local_name, "to")) r_to = attr.value;
-                }
-                // XEP-0185: the verdict on our db:verify is a typed db:result
-                // echoing the id. Complete the matching callback entry only.
-                // A db:result that answers no exchange we sent is a peer
-                // claiming an auth outcome out of state: fail the stream.
-                if (result_type.len == 0) {
-                    log.warn("dialback: db:result without type from {s}; failing the stream", .{conn.remote_domain});
-                    conn.fail("unexpected-db-result");
-                    daemon.closeOutbound(batch, slot);
-                    return;
-                }
-                const is_error = std.mem.eql(u8, result_type, "error");
-                if (conn.findPendingVerify(r_id, r_from, r_to)) |idx| {
-                    log.info("dialback callback: db:result verdict type={s} from {s}", .{ result_type, conn.remote_domain });
-                    if (is_error) {
-                        // XEP-0220 2.5: a Step-3 error is non-fatal; the
-                        // submitter is answered remote-server-not-found.
-                        if (!elem.self_closing) conn.armDbErrorCapture();
-                        handleDbVerifyResponse(daemon, batch, conn, idx, .error_not_found);
-                    } else {
-                        handleDbVerifyResponse(daemon, batch, conn, idx, if (std.mem.eql(u8, result_type, "valid")) .valid else .invalid);
-                    }
-                    // A conn whose assertion errored is kept only for the
-                    // exchanges it still carries; once they drain it goes.
-                    if (conn.db_assertion_errored and !conn.hasPendingVerify()) daemon.closeOutbound(batch, slot);
-                    return;
-                }
-                // The verdict on the dialback key this connection sent:
-                // it authenticates the connection only while that
-                // exchange is outstanding.
-                if (conn.takePendingAssertion(r_from, r_to)) {
-                    if (std.mem.eql(u8, result_type, "valid")) {
-                        log.info("outbound dialback verified by {s}", .{conn.remote_domain});
-                        conn.handleAuthSuccess();
-                        _ = daemon.flushOutboundStanzas(batch, conn);
-                    } else if (is_error) {
-                        // XEP-0220 2.5: non-fatal for the stream; only this
-                        // domain pair's queued stanzas bounce, and the conn
-                        // stays up for any other exchanges it carries.
-                        if (!elem.self_closing) conn.armDbErrorCapture();
-                        conn.db_assertion_errored = true;
-                        log.warn("outbound dialback errored by {s}; bouncing the pair's queue", .{conn.remote_domain});
-                        for (conn.pending_stanzas.items) |*stanza| {
-                            daemon.sendDeliveryFailed(batch, stanza.origin_worker, stanza.from_jid, stanza.to_jid, "remote-server-timeout");
-                            stanza.deinit(daemon.allocator);
-                        }
-                        conn.pending_stanzas.clearRetainingCapacity();
-                        conn.queue_started_ms = 0;
-                        if (!conn.hasPendingVerify()) daemon.closeOutbound(batch, slot);
-                    } else {
-                        log.warn("outbound dialback rejected by {s}: type={s}", .{ conn.remote_domain, result_type });
-                        conn.handleAuthFailure();
-                        daemon.closeOutbound(batch, slot);
-                    }
-                    return;
-                }
-                if (is_error) {
-                    // An error verdict that names no exchange of ours is
-                    // still non-fatal (XEP-0220 2.5); drop it, keep the
-                    // stream, and capture its condition for the log.
-                    if (!elem.self_closing) conn.armDbErrorCapture();
-                    log.warn("dialback: unmatched db:result error verdict from {s} (id={s} from={s} to={s}); ignored", .{ conn.remote_domain, r_id, r_from, r_to });
-                    return;
-                }
-                log.warn("dialback: unmatched db:result verdict type={s} from {s} (id={s} from={s} to={s}); failing the stream", .{ result_type, conn.remote_domain, r_id, r_from, r_to });
-                conn.fail("unmatched-db-result");
-                daemon.closeOutbound(batch, slot);
-                return;
-            }
-            // Handle db:verify response (dialback callback path)
-            else if (std.mem.eql(u8, elem.local_name, "verify") and
-                std.mem.eql(u8, elem.namespace_uri, xml.ns.dialback))
-            {
-                var verify_type: []const u8 = "";
-                var v_id: []const u8 = "";
-                var v_from: []const u8 = "";
-                var v_to: []const u8 = "";
-                for (elem.attributes) |attr| {
-                    if (std.mem.eql(u8, attr.local_name, "type")) verify_type = attr.value;
-                    if (std.mem.eql(u8, attr.local_name, "id")) v_id = attr.value;
-                    if (std.mem.eql(u8, attr.local_name, "from")) v_from = attr.value;
-                    if (std.mem.eql(u8, attr.local_name, "to")) v_to = attr.value;
-                }
-                if (verify_type.len == 0) return;
-                // Correlate by id/from/to before acting (S2): a verdict
-                // that names no pending exchange is ignored.
-                const idx = conn.findPendingVerify(v_id, v_from, v_to) orelse {
-                    log.warn("dialback callback: unmatched db:verify verdict from {s} (id={s} from={s} to={s}); ignored", .{ conn.remote_domain, v_id, v_from, v_to });
-                    return;
-                };
-                log.info("dialback callback: db:verify response type={s} from {s}", .{ verify_type, conn.remote_domain });
-                if (std.mem.eql(u8, verify_type, "error")) {
-                    // XEP-0220 2.5: a Step-3 error is non-fatal; the
-                    // submitter is answered remote-server-not-found.
-                    if (!elem.self_closing) conn.armDbErrorCapture();
-                    handleDbVerifyResponse(daemon, batch, conn, idx, .error_not_found);
-                } else {
-                    handleDbVerifyResponse(daemon, batch, conn, idx, if (std.mem.eql(u8, verify_type, "valid")) .valid else .invalid);
-                }
-                // A conn whose assertion errored is kept only for the
-                // exchanges it still carries; once they drain it goes.
-                if (conn.db_assertion_errored and !conn.hasPendingVerify()) daemon.closeOutbound(batch, slot);
-            }
-        },
-        .element_end => |name| {
-            // A peer's type='error' verdict is closing: log the captured
-            // condition and resume normal event handling. Any other close
-            // inside one is swallowed content.
-            if (conn.db_error_depth > 0) {
-                if (std.mem.eql(u8, name, "result") or std.mem.eql(u8, name, "db:result") or
-                    std.mem.eql(u8, name, "verify") or std.mem.eql(u8, name, "db:verify"))
-                {
-                    if (conn.dbErrorCond().len > 0) {
-                        log.info("dialback: peer error condition '{s}' from {s}", .{ conn.dbErrorCond(), conn.remote_domain });
-                    }
-                    conn.db_error_depth = 0;
-                }
-                return;
-            }
-            // End of <stream:features> — decide what to do
-            if (std.mem.eql(u8, name, "features") or std.mem.eql(u8, name, "stream:features")) {
-                // Post-auth features: connection is established, flush queued stanzas
-                if (conn.state == .established) {
-                    log.info("outbound S2S to {s} fully established", .{conn.remote_domain});
-                    _ = daemon.flushOutboundStanzas(batch, conn);
-                    return;
-                }
-
-                // Dialback callback: after TLS+features, send db:verify
-                // instead of auth. Pre-TLS features must fall through to
-                // STARTTLS first: the key never travels in cleartext.
-                if (conn.hasPendingVerify() and conn.canSendDbVerify()) {
-                    if (!sendDbVerifyOnCallback(daemon, batch, conn)) {
-                        daemon.closeOutbound(batch, slot);
-                        return;
-                    }
-                    // The callback rides this stream, and a stream that also
-                    // carries queued stanzas still has to authenticate for
-                    // them: without the features step below the conn never
-                    // reaches .established and those stanzas stay queued
-                    // until the peer goes away (XEP-0220 2.2).
-                    if (conn.pendingCount() == 0) return;
-                }
-
-                const action = conn.handleRemoteFeatures(
-                    conn.stream.dane_verified,
-                    !conn.stream.dane_verified,
-                );
-                switch (action) {
-                    .send_starttls => {
-                        var act_buf: [256]u8 = undefined;
-                        const starttls = conn.buildStarttls(&act_buf) catch {
-                            failOutboundWritePath(daemon, batch, conn, "internal-error", "STARTTLS build");
-                            return;
-                        };
-                        conn.queueWrite(starttls) catch {
-                            failOutboundWritePath(daemon, batch, conn, "write-failed", "STARTTLS queue");
-                            return;
-                        };
-                        _ = conn.flushWrite() catch {
-                            failOutboundWritePath(daemon, batch, conn, "write-failed", "STARTTLS write");
-                            return;
-                        };
-                    },
-                    .send_sasl_external => {
-                        var act_buf: [512]u8 = undefined;
-                        const ext = conn.buildSaslExternal(&act_buf) catch {
-                            failOutboundWritePath(daemon, batch, conn, "internal-error", "SASL EXTERNAL build");
-                            return;
-                        };
-                        conn.queueWrite(ext) catch {
-                            failOutboundWritePath(daemon, batch, conn, "write-failed", "SASL EXTERNAL queue");
-                            return;
-                        };
-                        conn.sasl_auth_sent = true;
-                        _ = conn.flushWrite() catch {
-                            failOutboundWritePath(daemon, batch, conn, "write-failed", "SASL EXTERNAL write");
-                            return;
-                        };
-                    },
-                    .begin_dialback => {
-                        // The dialback key is authentication material: it
-                        // never travels before TLS, whatever the FSM says.
-                        if (conn.tls_conn == null) {
-                            log.warn("outbound {s}: dialback key requested before TLS; failing the stream", .{conn.remote_domain});
-                            conn.fail("dialback-key-before-tls");
-                            daemon.closeOutbound(batch, slot);
-                            return;
-                        }
-                        const stream_id = conn.getRemoteStreamId();
-                        if (stream_id.len == 0) {
-                            // Without the peer's stream id the key cannot be
-                            // bound to this stream: fail the attempt instead of
-                            // leaving the queue behind an auth that never ends.
-                            log.err("outbound dialback for {s}: no remote stream ID", .{conn.remote_domain});
-                            failOutboundWritePath(daemon, batch, conn, "internal-error", "dialback stream id");
-                            return;
-                        }
-                        const key_hex = dialback.computeKeyHex(
-                            &daemon.dialback_secret,
-                            conn.remote_domain,
-                            conn.local_domain,
-                            stream_id,
-                        );
-                        var db_buf: [512]u8 = undefined;
-                        const db_result = dialback.buildDbResult(
-                            &db_buf,
-                            conn.local_domain,
-                            conn.remote_domain,
-                            &key_hex,
-                        ) catch {
-                            failOutboundWritePath(daemon, batch, conn, "internal-error", "dialback key build");
-                            return;
-                        };
-                        conn.queueWrite(db_result) catch {
-                            failOutboundWritePath(daemon, batch, conn, "write-failed", "dialback key queue");
-                            return;
-                        };
-                        _ = conn.flushWrite() catch {
-                            failOutboundWritePath(daemon, batch, conn, "write-failed", "dialback key write");
-                            return;
-                        };
-                        conn.db_assertion_pending = true;
-                        log.info("outbound dialback key sent to {s}", .{conn.remote_domain});
-                    },
-                    .none => {},
-                }
-            }
-        },
+        .element_start => |elem| processOutboundElementStart(
+            daemon,
+            batch,
+            slot,
+            conn,
+            reader,
+            elem,
+        ),
+        .element_end => |name| processOutboundElementEnd(daemon, batch, slot, conn, name),
         .stream_close => {
             log.info("outbound stream closed by {s}", .{conn.remote_domain});
             daemon.closeOutbound(batch, slot);
@@ -645,6 +317,468 @@ pub fn processOutboundEvent(
         .xml_declaration => {},
         .text => {},
     }
+}
+
+/// The element_start branch of processOutboundEvent: content inside a
+/// peer error verdict is swallowed, then the TLS, SASL and dialback
+/// openings are dispatched by element.
+fn processOutboundElementStart(
+    daemon: *S2sDaemon,
+    batch: *ChangeList,
+    slot: usize,
+    conn: *OutboundConnection,
+    reader: *XmlReader,
+    elem: xml.Element,
+) void {
+    // Inside a peer's type='error' verdict everything up to its
+    // close is swallowed; the only content of interest is the
+    // stanza error condition inside the <error/> child.
+    if (conn.db_error_depth > 0) {
+        if (conn.db_error_depth == 1 and std.mem.eql(u8, elem.local_name, "error")) {
+            conn.db_error_depth = 2;
+        } else if (conn.db_error_depth == 2) {
+            const n = @min(elem.local_name.len, conn.db_error_cond_buf.len);
+            @memcpy(conn.db_error_cond_buf[0..n], elem.local_name[0..n]);
+            conn.db_error_cond_len = n;
+            conn.db_error_depth = 3;
+        }
+        return;
+    }
+    // <starttls> features
+    if (std.mem.eql(u8, elem.namespace_uri, xml.ns.tls)) {
+        if (std.mem.eql(u8, elem.local_name, "proceed")) {
+            handleOutboundStarttlsProceed(daemon, batch, slot, conn, reader);
+        }
+    }
+    // <stream:features> children
+    else if (std.mem.eql(u8, elem.local_name, "mechanisms") and
+        std.mem.eql(u8, elem.namespace_uri, xml.ns.sasl))
+    {
+        // Will parse mechanisms from child elements
+    } else if (std.mem.eql(u8, elem.local_name, "mechanism") and
+        std.mem.eql(u8, elem.namespace_uri, xml.ns.sasl))
+    {
+        // Individual mechanism — text content in next event
+    } else if (std.mem.eql(u8, elem.local_name, "starttls") and
+        std.mem.eql(u8, elem.namespace_uri, xml.ns.tls))
+    {
+        // Remote offers STARTTLS
+    } else if (std.mem.eql(u8, elem.local_name, "success") and
+        std.mem.eql(u8, elem.namespace_uri, xml.ns.sasl))
+    {
+        handleOutboundSaslSuccess(daemon, batch, slot, conn, reader);
+    } else if (std.mem.eql(u8, elem.local_name, "failure") and
+        std.mem.eql(u8, elem.namespace_uri, xml.ns.sasl))
+    {
+        handleOutboundSaslFailure(daemon, batch, slot, conn);
+    }
+    // Handle dialback result response: <db:result type='valid'/>
+    else if (std.mem.eql(u8, elem.local_name, "result") and
+        std.mem.eql(u8, elem.namespace_uri, xml.ns.dialback))
+    {
+        handleOutboundDbResult(daemon, batch, slot, conn, elem);
+    }
+    // Handle db:verify response (dialback callback path)
+    else if (std.mem.eql(u8, elem.local_name, "verify") and
+        std.mem.eql(u8, elem.namespace_uri, xml.ns.dialback))
+    {
+        processOutboundDbVerify(daemon, batch, slot, conn, elem);
+    }
+}
+
+/// A <proceed/> answers our STARTTLS request: reset the parser and move
+/// the connection into the TLS handshake, unless plaintext is still
+/// queued behind it.
+fn handleOutboundStarttlsProceed(
+    daemon: *S2sDaemon,
+    batch: *ChangeList,
+    slot: usize,
+    conn: *OutboundConnection,
+    reader: *XmlReader,
+) void {
+    // Only an answered <starttls/> may proceed; a peer that
+    // sends it unsolicited is trying to skip negotiation.
+    if (conn.state != .starttls_negotiation or conn.tls_conn != null) {
+        log.warn("outbound {s}: unsolicited STARTTLS proceed (state={s}); failing the stream", .{ conn.remote_domain, @tagName(conn.state) });
+        conn.fail("unsolicited-starttls-proceed");
+        daemon.closeOutbound(batch, slot);
+        return;
+    }
+    log.info("outbound STARTTLS proceed from {s}", .{conn.remote_domain});
+    reader.reset();
+    if (conn.handleStarttlsProceed()) {
+        startOutboundTls(daemon, batch, slot, conn);
+    } else {
+        // Pending local bytes at <proceed/>: they were queued
+        // after <starttls/>, so sending them now would push
+        // plaintext into the TLS record layer. Close (T250).
+        log.warn("outbound {s}: plaintext queued after <starttls/> at <proceed/>", .{conn.remote_domain});
+        daemon.closeOutbound(batch, slot);
+    }
+}
+
+/// A SASL success answers our post-TLS <auth/>: the stream restarts and
+/// the connection negotiates its established features.
+fn handleOutboundSaslSuccess(
+    daemon: *S2sDaemon,
+    batch: *ChangeList,
+    slot: usize,
+    conn: *OutboundConnection,
+    reader: *XmlReader,
+) void {
+    // A SASL outcome is only meaningful after TLS and our
+    // <auth/>; accepting one earlier marks a cleartext conn
+    // established and lets keys and stanzas out unprotected.
+    if (!conn.canAcceptSaslOutcome()) {
+        log.warn("outbound {s}: unsolicited SASL success (state={s}, tls={any}); failing the stream", .{ conn.remote_domain, @tagName(conn.state), conn.tls_conn != null });
+        conn.fail("unsolicited-sasl-success");
+        daemon.closeOutbound(batch, slot);
+        return;
+    }
+    log.info("outbound SASL success from {s}", .{conn.remote_domain});
+    conn.handleAuthSuccess();
+
+    // Stream restart after SASL — must open new stream
+    reader.reset();
+    var rst_buf: [2048]u8 = undefined;
+    const stream_open = conn.buildStreamOpen(&rst_buf) catch {
+        failOutboundWritePath(daemon, batch, conn, "internal-error", "stream restart build");
+        return;
+    };
+    conn.queueWrite(stream_open) catch {
+        failOutboundWritePath(daemon, batch, conn, "write-failed", "stream restart queue");
+        return;
+    };
+    _ = conn.flushWrite() catch {
+        failOutboundWritePath(daemon, batch, conn, "write-failed", "stream restart write");
+        return;
+    };
+}
+
+/// A SASL failure after our <auth/> ends the connection.
+fn handleOutboundSaslFailure(
+    daemon: *S2sDaemon,
+    batch: *ChangeList,
+    slot: usize,
+    conn: *OutboundConnection,
+) void {
+    if (!conn.canAcceptSaslOutcome()) {
+        log.warn("outbound {s}: unsolicited SASL failure (state={s}, tls={any}); failing the stream", .{ conn.remote_domain, @tagName(conn.state), conn.tls_conn != null });
+        conn.fail("unsolicited-sasl-failure");
+        daemon.closeOutbound(batch, slot);
+        return;
+    }
+    log.warn("outbound SASL failure from {s}", .{conn.remote_domain});
+    conn.handleAuthFailure();
+    daemon.closeOutbound(batch, slot);
+}
+
+/// A typed db:result verdict: it either completes a callback exchange
+/// (XEP-0185), rules on the key this connection submitted, or names no
+/// exchange of ours at all.
+fn handleOutboundDbResult(
+    daemon: *S2sDaemon,
+    batch: *ChangeList,
+    slot: usize,
+    conn: *OutboundConnection,
+    elem: xml.Element,
+) void {
+    var result_type: []const u8 = "";
+    var r_id: []const u8 = "";
+    var r_from: []const u8 = "";
+    var r_to: []const u8 = "";
+    for (elem.attributes) |attr| {
+        if (std.mem.eql(u8, attr.local_name, "type")) result_type = attr.value;
+        if (std.mem.eql(u8, attr.local_name, "id")) r_id = attr.value;
+        if (std.mem.eql(u8, attr.local_name, "from")) r_from = attr.value;
+        if (std.mem.eql(u8, attr.local_name, "to")) r_to = attr.value;
+    }
+    // XEP-0185: the verdict on our db:verify is a typed db:result
+    // echoing the id. Complete the matching callback entry only.
+    // A db:result that answers no exchange we sent is a peer
+    // claiming an auth outcome out of state: fail the stream.
+    if (result_type.len == 0) {
+        log.warn("dialback: db:result without type from {s}; failing the stream", .{conn.remote_domain});
+        conn.fail("unexpected-db-result");
+        daemon.closeOutbound(batch, slot);
+        return;
+    }
+    const is_error = std.mem.eql(u8, result_type, "error");
+    if (conn.findPendingVerify(r_id, r_from, r_to)) |idx| {
+        log.info("dialback callback: db:result verdict type={s} from {s}", .{ result_type, conn.remote_domain });
+        if (is_error) {
+            // XEP-0220 2.5: a Step-3 error is non-fatal; the
+            // submitter is answered remote-server-not-found.
+            if (!elem.self_closing) conn.armDbErrorCapture();
+            handleDbVerifyResponse(daemon, batch, conn, idx, .error_not_found);
+        } else {
+            handleDbVerifyResponse(daemon, batch, conn, idx, if (std.mem.eql(u8, result_type, "valid")) .valid else .invalid);
+        }
+        // A conn whose assertion errored is kept only for the
+        // exchanges it still carries; once they drain it goes.
+        if (conn.db_assertion_errored and !conn.hasPendingVerify()) daemon.closeOutbound(batch, slot);
+        return;
+    }
+    // The verdict on the dialback key this connection sent:
+    // it authenticates the connection only while that
+    // exchange is outstanding.
+    if (conn.takePendingAssertion(r_from, r_to)) {
+        answerDbAssertionVerdict(daemon, batch, slot, conn, elem, result_type, is_error);
+        return;
+    }
+    if (is_error) {
+        // An error verdict that names no exchange of ours is
+        // still non-fatal (XEP-0220 2.5); drop it, keep the
+        // stream, and capture its condition for the log.
+        if (!elem.self_closing) conn.armDbErrorCapture();
+        log.warn("dialback: unmatched db:result error verdict from {s} (id={s} from={s} to={s}); ignored", .{ conn.remote_domain, r_id, r_from, r_to });
+        return;
+    }
+    log.warn("dialback: unmatched db:result verdict type={s} from {s} (id={s} from={s} to={s}); failing the stream", .{ result_type, conn.remote_domain, r_id, r_from, r_to });
+    conn.fail("unmatched-db-result");
+    daemon.closeOutbound(batch, slot);
+}
+
+/// The verdict on the dialback key this connection submitted: valid
+/// authenticates and flushes, error bounces only this pair's queue
+/// (XEP-0220 2.5), anything else fails authentication.
+fn answerDbAssertionVerdict(
+    daemon: *S2sDaemon,
+    batch: *ChangeList,
+    slot: usize,
+    conn: *OutboundConnection,
+    elem: xml.Element,
+    result_type: []const u8,
+    is_error: bool,
+) void {
+    if (std.mem.eql(u8, result_type, "valid")) {
+        log.info("outbound dialback verified by {s}", .{conn.remote_domain});
+        conn.handleAuthSuccess();
+        _ = daemon.flushOutboundStanzas(batch, conn);
+    } else if (is_error) {
+        // XEP-0220 2.5: non-fatal for the stream; only this
+        // domain pair's queued stanzas bounce, and the conn
+        // stays up for any other exchanges it carries.
+        if (!elem.self_closing) conn.armDbErrorCapture();
+        conn.db_assertion_errored = true;
+        log.warn("outbound dialback errored by {s}; bouncing the pair's queue", .{conn.remote_domain});
+        for (conn.pending_stanzas.items) |*stanza| {
+            daemon.sendDeliveryFailed(batch, stanza.origin_worker, stanza.from_jid, stanza.to_jid, "remote-server-timeout");
+            stanza.deinit(daemon.allocator);
+        }
+        conn.pending_stanzas.clearRetainingCapacity();
+        conn.queue_started_ms = 0;
+        if (!conn.hasPendingVerify()) daemon.closeOutbound(batch, slot);
+    } else {
+        log.warn("outbound dialback rejected by {s}: type={s}", .{ conn.remote_domain, result_type });
+        conn.handleAuthFailure();
+        daemon.closeOutbound(batch, slot);
+    }
+}
+
+/// A typed db:verify verdict on the callback path: correlate by id,
+/// from and to before acting (S2), and drop what names no exchange.
+fn processOutboundDbVerify(
+    daemon: *S2sDaemon,
+    batch: *ChangeList,
+    slot: usize,
+    conn: *OutboundConnection,
+    elem: xml.Element,
+) void {
+    var verify_type: []const u8 = "";
+    var v_id: []const u8 = "";
+    var v_from: []const u8 = "";
+    var v_to: []const u8 = "";
+    for (elem.attributes) |attr| {
+        if (std.mem.eql(u8, attr.local_name, "type")) verify_type = attr.value;
+        if (std.mem.eql(u8, attr.local_name, "id")) v_id = attr.value;
+        if (std.mem.eql(u8, attr.local_name, "from")) v_from = attr.value;
+        if (std.mem.eql(u8, attr.local_name, "to")) v_to = attr.value;
+    }
+    if (verify_type.len == 0) return;
+    // Correlate by id/from/to before acting (S2): a verdict
+    // that names no pending exchange is ignored.
+    const idx = conn.findPendingVerify(v_id, v_from, v_to) orelse {
+        log.warn("dialback callback: unmatched db:verify verdict from {s} (id={s} from={s} to={s}); ignored", .{ conn.remote_domain, v_id, v_from, v_to });
+        return;
+    };
+    log.info("dialback callback: db:verify response type={s} from {s}", .{ verify_type, conn.remote_domain });
+    if (std.mem.eql(u8, verify_type, "error")) {
+        // XEP-0220 2.5: a Step-3 error is non-fatal; the
+        // submitter is answered remote-server-not-found.
+        if (!elem.self_closing) conn.armDbErrorCapture();
+        handleDbVerifyResponse(daemon, batch, conn, idx, .error_not_found);
+    } else {
+        handleDbVerifyResponse(daemon, batch, conn, idx, if (std.mem.eql(u8, verify_type, "valid")) .valid else .invalid);
+    }
+    // A conn whose assertion errored is kept only for the
+    // exchanges it still carries; once they drain it goes.
+    if (conn.db_assertion_errored and !conn.hasPendingVerify()) daemon.closeOutbound(batch, slot);
+}
+
+/// The element_end branch of processOutboundEvent: a closing peer error
+/// verdict logs its captured condition, and the end of stream features
+/// decides the next negotiation step.
+fn processOutboundElementEnd(
+    daemon: *S2sDaemon,
+    batch: *ChangeList,
+    slot: usize,
+    conn: *OutboundConnection,
+    name: []const u8,
+) void {
+    // A peer's type='error' verdict is closing: log the captured
+    // condition and resume normal event handling. Any other close
+    // inside one is swallowed content.
+    if (conn.db_error_depth > 0) {
+        if (std.mem.eql(u8, name, "result") or std.mem.eql(u8, name, "db:result") or
+            std.mem.eql(u8, name, "verify") or std.mem.eql(u8, name, "db:verify"))
+        {
+            if (conn.dbErrorCond().len > 0) {
+                log.info("dialback: peer error condition '{s}' from {s}", .{ conn.dbErrorCond(), conn.remote_domain });
+            }
+            conn.db_error_depth = 0;
+        }
+        return;
+    }
+    // End of <stream:features> — decide what to do
+    if (std.mem.eql(u8, name, "features") or std.mem.eql(u8, name, "stream:features")) {
+        handleOutboundFeaturesEnd(daemon, batch, slot, conn);
+    }
+}
+
+/// The stream features answer tells the connection what to negotiate
+/// next: flush when established, send a pending db:verify after TLS,
+/// then act on what the FSM decides.
+fn handleOutboundFeaturesEnd(
+    daemon: *S2sDaemon,
+    batch: *ChangeList,
+    slot: usize,
+    conn: *OutboundConnection,
+) void {
+    // Post-auth features: connection is established, flush queued stanzas
+    if (conn.state == .established) {
+        log.info("outbound S2S to {s} fully established", .{conn.remote_domain});
+        _ = daemon.flushOutboundStanzas(batch, conn);
+        return;
+    }
+
+    // Dialback callback: after TLS+features, send db:verify
+    // instead of auth. Pre-TLS features must fall through to
+    // STARTTLS first: the key never travels in cleartext.
+    if (conn.hasPendingVerify() and conn.canSendDbVerify()) {
+        if (!sendDbVerifyOnCallback(daemon, batch, conn)) {
+            daemon.closeOutbound(batch, slot);
+            return;
+        }
+        // The callback rides this stream, and a stream that also
+        // carries queued stanzas still has to authenticate for
+        // them: without the features step below the conn never
+        // reaches .established and those stanzas stay queued
+        // until the peer goes away (XEP-0220 2.2).
+        if (conn.pendingCount() == 0) return;
+    }
+
+    const action = conn.handleRemoteFeatures(
+        conn.stream.dane_verified,
+        !conn.stream.dane_verified,
+    );
+    switch (action) {
+        .send_starttls => sendOutboundStarttls(daemon, batch, conn),
+        .send_sasl_external => sendOutboundSaslExternal(daemon, batch, conn),
+        .begin_dialback => sendOutboundDialbackKey(daemon, batch, slot, conn),
+        .none => {},
+    }
+}
+
+/// Build, queue and flush the <starttls/> negotiation request.
+fn sendOutboundStarttls(daemon: *S2sDaemon, batch: *ChangeList, conn: *OutboundConnection) void {
+    var act_buf: [256]u8 = undefined;
+    const starttls = conn.buildStarttls(&act_buf) catch {
+        failOutboundWritePath(daemon, batch, conn, "internal-error", "STARTTLS build");
+        return;
+    };
+    conn.queueWrite(starttls) catch {
+        failOutboundWritePath(daemon, batch, conn, "write-failed", "STARTTLS queue");
+        return;
+    };
+    _ = conn.flushWrite() catch {
+        failOutboundWritePath(daemon, batch, conn, "write-failed", "STARTTLS write");
+        return;
+    };
+}
+
+/// Build, queue and flush the SASL EXTERNAL <auth/> element.
+fn sendOutboundSaslExternal(
+    daemon: *S2sDaemon,
+    batch: *ChangeList,
+    conn: *OutboundConnection,
+) void {
+    var act_buf: [512]u8 = undefined;
+    const ext = conn.buildSaslExternal(&act_buf) catch {
+        failOutboundWritePath(daemon, batch, conn, "internal-error", "SASL EXTERNAL build");
+        return;
+    };
+    conn.queueWrite(ext) catch {
+        failOutboundWritePath(daemon, batch, conn, "write-failed", "SASL EXTERNAL queue");
+        return;
+    };
+    conn.sasl_auth_sent = true;
+    _ = conn.flushWrite() catch {
+        failOutboundWritePath(daemon, batch, conn, "write-failed", "SASL EXTERNAL write");
+        return;
+    };
+}
+
+/// Compute the dialback key over the peer's stream id and send it as a
+/// db:result. The key is authentication material: it never travels
+/// before TLS, whatever the FSM says.
+fn sendOutboundDialbackKey(
+    daemon: *S2sDaemon,
+    batch: *ChangeList,
+    slot: usize,
+    conn: *OutboundConnection,
+) void {
+    if (conn.tls_conn == null) {
+        log.warn("outbound {s}: dialback key requested before TLS; failing the stream", .{conn.remote_domain});
+        conn.fail("dialback-key-before-tls");
+        daemon.closeOutbound(batch, slot);
+        return;
+    }
+    const stream_id = conn.getRemoteStreamId();
+    if (stream_id.len == 0) {
+        // Without the peer's stream id the key cannot be
+        // bound to this stream: fail the attempt instead of
+        // leaving the queue behind an auth that never ends.
+        log.err("outbound dialback for {s}: no remote stream ID", .{conn.remote_domain});
+        failOutboundWritePath(daemon, batch, conn, "internal-error", "dialback stream id");
+        return;
+    }
+    const key_hex = dialback.computeKeyHex(
+        &daemon.dialback_secret,
+        conn.remote_domain,
+        conn.local_domain,
+        stream_id,
+    );
+    var db_buf: [512]u8 = undefined;
+    const db_result = dialback.buildDbResult(
+        &db_buf,
+        conn.local_domain,
+        conn.remote_domain,
+        &key_hex,
+    ) catch {
+        failOutboundWritePath(daemon, batch, conn, "internal-error", "dialback key build");
+        return;
+    };
+    conn.queueWrite(db_result) catch {
+        failOutboundWritePath(daemon, batch, conn, "write-failed", "dialback key queue");
+        return;
+    };
+    _ = conn.flushWrite() catch {
+        failOutboundWritePath(daemon, batch, conn, "write-failed", "dialback key write");
+        return;
+    };
+    conn.db_assertion_pending = true;
+    log.info("outbound dialback key sent to {s}", .{conn.remote_domain});
 }
 
 /// Start an outbound TLS handshake using the client context.
@@ -3268,7 +3402,10 @@ const TargetSpec = struct {
 /// A fabricated resolver answer with the given targets. Slices and hosts
 /// are allocator-owned like a wire answer, so deliverResolution runs the
 /// real adoption and connect iteration without live DNS.
-pub fn fabricateResolution(alloc: std.mem.Allocator, specs: []const TargetSpec) !dns_async.Resolution {
+pub fn fabricateResolution(
+    alloc: std.mem.Allocator,
+    specs: []const TargetSpec,
+) !dns_async.Resolution {
     const targets = try alloc.alloc(dns_async.Target, specs.len);
     for (specs, 0..) |s, i| {
         targets[i] = .{

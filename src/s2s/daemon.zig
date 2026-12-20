@@ -686,7 +686,11 @@ pub const S2sDaemon = struct {
     /// Tear down the current connect attempt: disarm its deadline and
     /// purge staged knote entries before closing the fd (a same-iteration
     /// socket() can reuse the number).
-    pub fn abortConnectAttempt(self: *S2sDaemon, batch: *ChangeList, conn: *OutboundConnection) void {
+    pub fn abortConnectAttempt(
+        self: *S2sDaemon,
+        batch: *ChangeList,
+        conn: *OutboundConnection,
+    ) void {
         self.clearConnectDeadline(batch, conn);
         batch.purgeFd(conn.fd);
         posix.close(conn.fd);
@@ -716,7 +720,11 @@ pub const S2sDaemon = struct {
     }
 
     /// Disarm the per-target connect deadline if one is armed.
-    pub fn clearConnectDeadline(self: *S2sDaemon, batch: *ChangeList, conn: *OutboundConnection) void {
+    pub fn clearConnectDeadline(
+        self: *S2sDaemon,
+        batch: *ChangeList,
+        conn: *OutboundConnection,
+    ) void {
         _ = self;
         if (conn.deadline_ident == 0) return;
         batch.removeTimer(conn.deadline_ident) catch {};
@@ -1082,7 +1090,12 @@ pub const S2sDaemon = struct {
     /// retries on the backoff schedule (5 s, 15 s, then 45 s). A queue that
     /// has already outlived its lifetime fails the initiation instead, and
     /// a changelist that cannot arm the deadline fails it as internal.
-    pub fn failOutboundAttempt(self: *S2sDaemon, batch: *ChangeList, conn: *OutboundConnection, reason: []const u8) void {
+    pub fn failOutboundAttempt(
+        self: *S2sDaemon,
+        batch: *ChangeList,
+        conn: *OutboundConnection,
+        reason: []const u8,
+    ) void {
         self.cancelResolve(conn);
         if (conn.fd >= 0) self.abortConnectAttempt(batch, conn);
         self.clearConnectDeadline(batch, conn);
@@ -1274,7 +1287,11 @@ pub const S2sDaemon = struct {
     /// After the stream open response, send the features for the current
     /// phase. Deferred while an inbound DANE lookup is in flight; the
     /// completion calls this once the result is known.
-    pub fn sendInboundFeaturesTail(self: *S2sDaemon, batch: *ChangeList, session: *S2sSession) void {
+    pub fn sendInboundFeaturesTail(
+        self: *S2sDaemon,
+        batch: *ChangeList,
+        session: *S2sSession,
+    ) void {
         if (session.stream.getFeatures()) |_| {
             const features_action = S2sStreamAction{ .send_features = session.stream.getFeatures().? };
             executeAction(self, session, features_action, batch);
@@ -1356,68 +1373,78 @@ pub fn runLoopPass(daemon: *S2sDaemon, loop: *EventLoop, batch: *ChangeList) voi
         daemon.rearmIpcWrites(batch);
     }
 
-    for (events) |ev| {
-        switch (ev) {
-            .signal => |s| {
-                if (s.signo == posix.SIG.TERM or s.signo == posix.SIG.INT) {
-                    log.info("received signal {d}, shutting down", .{s.signo});
-                    daemon.stop();
-                } else if (s.signo == posix.SIG.USR1) {
-                    daemon.dumpResolverCounters();
-                }
-            },
-            .fd_readable => |e| {
-                if (e.udata == DNS_UDATA) {
-                    daemon.handleResolverEvent(batch);
-                } else if (e.udata == HANDSHAKE_PIPE_UDATA) {
-                    handleOutboundHandshakeCompletions(daemon, batch);
-                } else if (e.udata == LISTENER_UDATA) {
-                    // Accept inbound S2S connections
-                    while (true) {
-                        const slot = daemon.acceptInbound() catch {
-                            daemon.pauseListener(batch);
-                            break;
-                        };
-                        if (slot == null) break;
+    for (events) |ev| dispatchLoopEvent(daemon, batch, ev);
+}
 
-                        const session = daemon.getInbound(slot.?) orelse continue;
-                        // A lost read arm would leave the session in the
-                        // table with no interest and no deadline: close it.
-                        batch.addRead(session.fd, INBOUND_UDATA_BASE + slot.?) catch {
-                            daemon.closeInbound(batch, slot.?);
-                            break;
-                        };
-                    }
-                } else if (e.udata == IPC_LISTEN_UDATA) {
-                    handleIpcAccept(daemon, batch);
-                } else if (e.udata >= IPC_CLIENT_UDATA_BASE and e.udata < LISTENER_UDATA) {
-                    const ipc_slot = e.udata - IPC_CLIENT_UDATA_BASE;
-                    handleIpcReadable(daemon, batch, ipc_slot);
-                } else if (e.udata >= OUTBOUND_UDATA_BASE and e.udata < IPC_CLIENT_UDATA_BASE) {
-                    const slot = e.udata - OUTBOUND_UDATA_BASE;
-                    handleOutboundReadable(daemon, batch, slot);
-                } else if (e.udata >= INBOUND_UDATA_BASE and e.udata < OUTBOUND_UDATA_BASE) {
-                    const slot = e.udata - INBOUND_UDATA_BASE;
-                    handleInboundReadable(daemon, batch, slot);
-                }
-            },
-            .fd_writable => |e| {
-                if (e.udata >= IPC_CLIENT_UDATA_BASE and e.udata < LISTENER_UDATA) {
-                    const ipc_slot = e.udata - IPC_CLIENT_UDATA_BASE;
-                    handleIpcWritable(daemon, batch, ipc_slot);
-                } else if (e.udata >= OUTBOUND_UDATA_BASE and e.udata < IPC_CLIENT_UDATA_BASE) {
-                    const slot = e.udata - OUTBOUND_UDATA_BASE;
-                    handleOutboundWritable(daemon, batch, slot);
-                } else if (e.udata >= INBOUND_UDATA_BASE and e.udata < OUTBOUND_UDATA_BASE) {
-                    const slot = e.udata - INBOUND_UDATA_BASE;
-                    handleInboundWritable(daemon, batch, slot);
-                }
-            },
-            .timer => |t| {
-                daemon.handleTimerEvent(batch, t.ident);
-            },
-            else => {},
-        }
+fn dispatchLoopEvent(daemon: *S2sDaemon, batch: *ChangeList, ev: event_loop_mod.Event) void {
+    switch (ev) {
+        .signal => |s| handleLoopSignal(daemon, s),
+        .fd_readable => |e| dispatchLoopReadable(daemon, batch, e),
+        .fd_writable => |e| dispatchLoopWritable(daemon, batch, e),
+        .timer => |t| daemon.handleTimerEvent(batch, t.ident),
+        else => {},
+    }
+}
+
+fn handleLoopSignal(daemon: *S2sDaemon, s: event_loop_mod.SignalEvent) void {
+    if (s.signo == posix.SIG.TERM or s.signo == posix.SIG.INT) {
+        log.info("received signal {d}, shutting down", .{s.signo});
+        daemon.stop();
+    } else if (s.signo == posix.SIG.USR1) {
+        daemon.dumpResolverCounters();
+    }
+}
+
+fn dispatchLoopReadable(daemon: *S2sDaemon, batch: *ChangeList, e: event_loop_mod.FdEvent) void {
+    if (e.udata == DNS_UDATA) {
+        daemon.handleResolverEvent(batch);
+    } else if (e.udata == HANDSHAKE_PIPE_UDATA) {
+        handleOutboundHandshakeCompletions(daemon, batch);
+    } else if (e.udata == LISTENER_UDATA) {
+        acceptInboundLoop(daemon, batch);
+    } else if (e.udata == IPC_LISTEN_UDATA) {
+        handleIpcAccept(daemon, batch);
+    } else if (e.udata >= IPC_CLIENT_UDATA_BASE and e.udata < LISTENER_UDATA) {
+        const ipc_slot = e.udata - IPC_CLIENT_UDATA_BASE;
+        handleIpcReadable(daemon, batch, ipc_slot);
+    } else if (e.udata >= OUTBOUND_UDATA_BASE and e.udata < IPC_CLIENT_UDATA_BASE) {
+        const slot = e.udata - OUTBOUND_UDATA_BASE;
+        handleOutboundReadable(daemon, batch, slot);
+    } else if (e.udata >= INBOUND_UDATA_BASE and e.udata < OUTBOUND_UDATA_BASE) {
+        const slot = e.udata - INBOUND_UDATA_BASE;
+        handleInboundReadable(daemon, batch, slot);
+    }
+}
+
+/// Accept inbound S2S connections until the listen backlog drains.
+fn acceptInboundLoop(daemon: *S2sDaemon, batch: *ChangeList) void {
+    while (true) {
+        const slot = daemon.acceptInbound() catch {
+            daemon.pauseListener(batch);
+            break;
+        };
+        if (slot == null) break;
+
+        const session = daemon.getInbound(slot.?) orelse continue;
+        // A lost read arm would leave the session in the
+        // table with no interest and no deadline: close it.
+        batch.addRead(session.fd, INBOUND_UDATA_BASE + slot.?) catch {
+            daemon.closeInbound(batch, slot.?);
+            break;
+        };
+    }
+}
+
+fn dispatchLoopWritable(daemon: *S2sDaemon, batch: *ChangeList, e: event_loop_mod.FdEvent) void {
+    if (e.udata >= IPC_CLIENT_UDATA_BASE and e.udata < LISTENER_UDATA) {
+        const ipc_slot = e.udata - IPC_CLIENT_UDATA_BASE;
+        handleIpcWritable(daemon, batch, ipc_slot);
+    } else if (e.udata >= OUTBOUND_UDATA_BASE and e.udata < IPC_CLIENT_UDATA_BASE) {
+        const slot = e.udata - OUTBOUND_UDATA_BASE;
+        handleOutboundWritable(daemon, batch, slot);
+    } else if (e.udata >= INBOUND_UDATA_BASE and e.udata < OUTBOUND_UDATA_BASE) {
+        const slot = e.udata - INBOUND_UDATA_BASE;
+        handleInboundWritable(daemon, batch, slot);
     }
 }
 

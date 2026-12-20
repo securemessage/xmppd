@@ -269,151 +269,9 @@ fn continueTlsHandshake(daemon: *S2sDaemon, batch: *ChangeList, slot: usize, ses
 
 /// Process a single XML event for an inbound S2S session.
 pub fn processInboundEvent(daemon: *S2sDaemon, session: *S2sSession, reader: *XmlReader, event: XmlEvent, batch: *ChangeList) void {
-    const session_id = session.id;
     switch (event) {
-        .stream_open => |elem| {
-            // Extract 'from' and 'to' attributes
-            var from: []const u8 = "";
-            var to: []const u8 = "";
-            var version: []const u8 = "";
-            for (elem.attributes) |attr| {
-                if (std.mem.eql(u8, attr.local_name, "from")) from = attr.value;
-                if (std.mem.eql(u8, attr.local_name, "to")) to = attr.value;
-                if (std.mem.eql(u8, attr.local_name, "version")) version = attr.value;
-            }
-
-            // S2: the peer may never re-identify on a restart. Post-auth the
-            // header from= must already be authenticated; pre-auth (post-TLS)
-            // it must not change from the pinned origin.
-            if (!session.stream_open_seen) {
-                session.stream_open_seen = true;
-                session.setRemoteDomain(from);
-            } else {
-                // A restart begins a new stream, so our header from the previous
-                // one does not cover it: an error must open this one first.
-                session.stream_header_sent = false;
-                if (!session.restartFromAllowed(from)) {
-                    log.warn("inbound S2S id={d} stream restart with unauthenticated from={s} (peer pinned {s})", .{ session.id, from, session.getRemoteDomain() });
-                    sendStreamError(session, .invalid_from);
-                    _ = session.flushWrite() catch {};
-                    daemon.closeInbound(batch, session.id);
-                    return;
-                } else if (session.auth_domain_count > 0) {
-                    // Authenticated domain may differ from the first open
-                    // (dialback multiplexing); the tracked identity follows it.
-                    session.setRemoteDomain(from);
-                }
-            }
-            // The header to= selects which served host this stream addresses;
-            // replies echo it as their from= (S2). An unserved host
-            // fails the stream.
-            if (to.len > 0) {
-                if (!daemon.servesHost(to)) {
-                    log.warn("inbound S2S id={d} stream addressed to unserved host {s}", .{ session.id, to });
-                    sendStreamError(session, .host_unknown);
-                    _ = session.flushWrite() catch {};
-                    daemon.closeInbound(batch, session.id);
-                    return;
-                }
-                session.setServedHost(to);
-            }
-            const action = session.stream.handleStreamOpen(from, to, version);
-            executeAction(daemon, session, action, batch);
-            const live_session = daemon.getInbound(session_id) orelse return;
-
-            // After post-TLS stream open, start the async DANE chain on the
-            // peer cert (X2b). While it runs the features defer: the SASL
-            // EXTERNAL advertisement depends on the result.
-            var dane_pending = false;
-            if (live_session.stream.state == .features_auth and live_session.tls_conn != null and from.len > 0) {
-                dane_pending = performInboundDane(daemon, batch, live_session, from);
-            }
-
-            if (!dane_pending) daemon.sendInboundFeaturesTail(batch, live_session);
-        },
-        .element_start => |elem| {
-            // Child structure is still parsed and validated; raw capture owns
-            // the bytes that will be forwarded.
-            if (session.stanza_active) return;
-
-            // On established sessions, detect stanza elements and start accumulation
-            if (session.stream.isEstablished()) {
-                if (std.mem.eql(u8, elem.local_name, "message") or
-                    std.mem.eql(u8, elem.local_name, "presence") or
-                    std.mem.eql(u8, elem.local_name, "iq"))
-                {
-                    session.startStanza(elem);
-                    if (elem.self_closing) {
-                        dispatchInboundStanza(daemon, session, reader, batch);
-                    }
-                    return;
-                }
-            }
-
-            // Handle STARTTLS request
-            if (std.mem.eql(u8, elem.namespace_uri, xml.ns.tls) and
-                std.mem.eql(u8, elem.local_name, "starttls"))
-            {
-                const action = session.stream.handleStarttls();
-                executeAction(daemon, session, action, batch);
-            }
-            // Handle SASL auth
-            else if (std.mem.eql(u8, elem.namespace_uri, xml.ns.sasl) and
-                std.mem.eql(u8, elem.local_name, "auth"))
-            {
-                // Check mechanism attribute
-                var mechanism: []const u8 = "";
-                for (elem.attributes) |attr| {
-                    if (std.mem.eql(u8, attr.local_name, "mechanism")) mechanism = attr.value;
-                }
-                if (std.mem.eql(u8, mechanism, "EXTERNAL")) {
-                    const action = session.stream.handleSaslExternal();
-                    executeAction(daemon, session, action, batch);
-                    const live_session = daemon.getInbound(session_id) orelse return;
-                    // After successful SASL, the remote will restart the stream.
-                    // State is awaiting_stream_open_tls (reused for post-SASL restart).
-                    if (live_session.stream.state == .awaiting_stream_open_tls) {
-                        reader.reset();
-                    }
-                } else {
-                    // Unsupported mechanism
-                    sendStreamError(session, .not_authorized);
-                }
-            }
-            // Handle dialback verify callback: <db:verify from='...' to='...' id='...'>KEY</db:verify>
-            else if (std.mem.eql(u8, elem.local_name, "verify") and
-                std.mem.eql(u8, elem.namespace_uri, xml.ns.dialback))
-            {
-                var from: []const u8 = "";
-                var to: []const u8 = "";
-                var verify_id: []const u8 = "";
-                for (elem.attributes) |attr| {
-                    if (std.mem.eql(u8, attr.local_name, "from")) from = attr.value;
-                    if (std.mem.eql(u8, attr.local_name, "to")) to = attr.value;
-                    if (std.mem.eql(u8, attr.local_name, "id")) verify_id = attr.value;
-                }
-                session.startDbVerify(from, to, verify_id);
-            }
-            // Handle inbound dialback result (remote initiates dialback to us)
-            else if (std.mem.eql(u8, elem.local_name, "result") and
-                std.mem.eql(u8, elem.namespace_uri, xml.ns.dialback))
-            {
-                // Check if this is a result with type (response) or without (key submission)
-                var result_type: []const u8 = "";
-                var db_from: []const u8 = "";
-                var db_to: []const u8 = "";
-                for (elem.attributes) |attr| {
-                    if (std.mem.eql(u8, attr.local_name, "type")) result_type = attr.value;
-                    if (std.mem.eql(u8, attr.local_name, "from")) db_from = attr.value;
-                    if (std.mem.eql(u8, attr.local_name, "to")) db_to = attr.value;
-                }
-                if (result_type.len == 0) {
-                    // Key submission — start capturing the key text
-                    session.startDbResult(db_from, db_to);
-                    log.info("inbound dialback key submission from {s}", .{db_from});
-                }
-            }
-        },
+        .stream_open => |elem| processInboundStreamOpen(daemon, session, elem, batch),
+        .element_start => |elem| processInboundElementStart(daemon, session, reader, elem, batch),
         .stream_close => {
             _ = session.stream.handleClose();
             // Send closing </stream:stream>
@@ -439,74 +297,270 @@ pub fn processInboundEvent(daemon: *S2sDaemon, session: *S2sSession, reader: *Xm
                 return;
             }
         },
-        .text => |text_content| {
-            if (session.stanza_active) return;
-            // Capture db:result key text (dialback key submission)
-            if (session.db_result_pending) {
-                const remaining = session.db_result_key_buf.len - session.db_result_key_len;
-                const to_copy = @min(text_content.len, remaining);
-                if (to_copy > 0) {
-                    @memcpy(
-                        session.db_result_key_buf[session.db_result_key_len .. session.db_result_key_len + to_copy],
-                        text_content[0..to_copy],
-                    );
-                    session.db_result_key_len += to_copy;
-                }
-                return;
+        .text => |text_content| processInboundText(daemon, session, text_content, batch),
+    }
+}
+
+/// The stream_open branch of processInboundEvent: validate the peer's
+/// identity claims, run the stream FSM, and answer with the features tail
+/// once any DANE lookup the answer depends on is armed.
+fn processInboundStreamOpen(
+    daemon: *S2sDaemon,
+    session: *S2sSession,
+    elem: xml.Element,
+    batch: *ChangeList,
+) void {
+    const session_id = session.id;
+    // Extract 'from' and 'to' attributes
+    var from: []const u8 = "";
+    var to: []const u8 = "";
+    var version: []const u8 = "";
+    for (elem.attributes) |attr| {
+        if (std.mem.eql(u8, attr.local_name, "from")) from = attr.value;
+        if (std.mem.eql(u8, attr.local_name, "to")) to = attr.value;
+        if (std.mem.eql(u8, attr.local_name, "version")) version = attr.value;
+    }
+
+    // S2: the peer may never re-identify on a restart. Post-auth the
+    // header from= must already be authenticated; pre-auth (post-TLS)
+    // it must not change from the pinned origin.
+    if (!session.stream_open_seen) {
+        session.stream_open_seen = true;
+        session.setRemoteDomain(from);
+    } else {
+        // A restart begins a new stream, so our header from the previous
+        // one does not cover it: an error must open this one first.
+        session.stream_header_sent = false;
+        if (!session.restartFromAllowed(from)) {
+            log.warn("inbound S2S id={d} stream restart with unauthenticated from={s} (peer pinned {s})", .{ session.id, from, session.getRemoteDomain() });
+            sendStreamError(session, .invalid_from);
+            _ = session.flushWrite() catch {};
+            daemon.closeInbound(batch, session.id);
+            return;
+        } else if (session.auth_domain_count > 0) {
+            // Authenticated domain may differ from the first open
+            // (dialback multiplexing); the tracked identity follows it.
+            session.setRemoteDomain(from);
+        }
+    }
+    // The header to= selects which served host this stream addresses;
+    // replies echo it as their from= (S2). An unserved host
+    // fails the stream.
+    if (to.len > 0) {
+        if (!daemon.servesHost(to)) {
+            log.warn("inbound S2S id={d} stream addressed to unserved host {s}", .{ session.id, to });
+            sendStreamError(session, .host_unknown);
+            _ = session.flushWrite() catch {};
+            daemon.closeInbound(batch, session.id);
+            return;
+        }
+        session.setServedHost(to);
+    }
+    const action = session.stream.handleStreamOpen(from, to, version);
+    executeAction(daemon, session, action, batch);
+    const live_session = daemon.getInbound(session_id) orelse return;
+
+    // After post-TLS stream open, start the async DANE chain on the
+    // peer cert (X2b). While it runs the features defer: the SASL
+    // EXTERNAL advertisement depends on the result.
+    var dane_pending = false;
+    if (live_session.stream.state == .features_auth and live_session.tls_conn != null and from.len > 0) {
+        dane_pending = performInboundDane(daemon, batch, live_session, from);
+    }
+
+    if (!dane_pending) daemon.sendInboundFeaturesTail(batch, live_session);
+}
+
+/// The element_start branch of processInboundEvent: stanza detection on
+/// established streams, then the starttls, SASL and dialback openings.
+fn processInboundElementStart(
+    daemon: *S2sDaemon,
+    session: *S2sSession,
+    reader: *XmlReader,
+    elem: xml.Element,
+    batch: *ChangeList,
+) void {
+    // Child structure is still parsed and validated; raw capture owns
+    // the bytes that will be forwarded.
+    if (session.stanza_active) return;
+
+    // On established sessions, detect stanza elements and start accumulation
+    if (session.stream.isEstablished()) {
+        if (std.mem.eql(u8, elem.local_name, "message") or
+            std.mem.eql(u8, elem.local_name, "presence") or
+            std.mem.eql(u8, elem.local_name, "iq"))
+        {
+            session.startStanza(elem);
+            if (elem.self_closing) {
+                dispatchInboundStanza(daemon, session, reader, batch);
             }
-            // Handle db:verify key text
-            if (session.db_verify_pending) {
-                const from = session.getDbVerifyFrom();
-                const to = session.getDbVerifyTo();
-                const verify_id = session.getDbVerifyId();
-                // The db:verify to= names the authoritative host; only a host
-                // we serve can answer, and the answer echoes it (S2).
-                if (!daemon.servesHost(to)) {
-                    log.warn("dialback verify: addressed to unserved host {s}; failing stream", .{to});
-                    session.db_verify_pending = false;
-                    sendStreamError(session, .host_unknown);
-                    _ = session.flushWrite() catch {};
-                    daemon.closeInbound(batch, session.id);
-                    return;
-                }
-                const valid = dialback.verifyKey(
-                    &daemon.dialback_secret,
-                    from,
-                    to,
-                    verify_id,
-                    text_content,
-                );
-                var resp_buf: [1024]u8 = undefined;
-                const resp = dialback.buildDbVerifyResponse(
-                    &resp_buf,
-                    to,
-                    from,
-                    verify_id,
-                    valid,
-                ) catch {
-                    // XEP-0220 2.3: the authoritative server owes a verdict.
-                    // An unbuildable answer ends the stream rather than
-                    // leaving the submitter waiting on this exchange.
-                    log.err("inbound S2S id={d}: cannot build the db:verify response", .{session.id});
-                    session.db_verify_pending = false;
-                    sendStreamError(session, .internal_server_error);
-                    _ = session.flushWrite() catch {};
-                    daemon.closeInbound(batch, session.id);
-                    return;
-                };
-                session.queueWrite(resp) catch {
-                    session.db_verify_pending = false;
-                    failInboundQueueWrite(daemon, session, batch, "db:verify response");
-                    return;
-                };
-                session.db_verify_pending = false;
-                if (valid) {
-                    log.info("dialback verify: valid key from {s} for stream {s}", .{ from, verify_id });
-                } else {
-                    log.warn("dialback verify: invalid key from {s} for stream {s}", .{ from, verify_id });
-                }
-            }
-        },
+            return;
+        }
+    }
+
+    // Handle STARTTLS request
+    if (std.mem.eql(u8, elem.namespace_uri, xml.ns.tls) and
+        std.mem.eql(u8, elem.local_name, "starttls"))
+    {
+        const action = session.stream.handleStarttls();
+        executeAction(daemon, session, action, batch);
+    }
+    // Handle SASL auth
+    else if (std.mem.eql(u8, elem.namespace_uri, xml.ns.sasl) and
+        std.mem.eql(u8, elem.local_name, "auth"))
+    {
+        handleInboundSaslAuth(daemon, session, reader, elem, batch);
+    }
+    // Handle dialback verify callback: <db:verify from='...' to='...' id='...'>KEY</db:verify>
+    else if (std.mem.eql(u8, elem.local_name, "verify") and
+        std.mem.eql(u8, elem.namespace_uri, xml.ns.dialback))
+    {
+        var from: []const u8 = "";
+        var to: []const u8 = "";
+        var verify_id: []const u8 = "";
+        for (elem.attributes) |attr| {
+            if (std.mem.eql(u8, attr.local_name, "from")) from = attr.value;
+            if (std.mem.eql(u8, attr.local_name, "to")) to = attr.value;
+            if (std.mem.eql(u8, attr.local_name, "id")) verify_id = attr.value;
+        }
+        session.startDbVerify(from, to, verify_id);
+    }
+    // Handle inbound dialback result (remote initiates dialback to us)
+    else if (std.mem.eql(u8, elem.local_name, "result") and
+        std.mem.eql(u8, elem.namespace_uri, xml.ns.dialback))
+    {
+        // Check if this is a result with type (response) or without (key submission)
+        var result_type: []const u8 = "";
+        var db_from: []const u8 = "";
+        var db_to: []const u8 = "";
+        for (elem.attributes) |attr| {
+            if (std.mem.eql(u8, attr.local_name, "type")) result_type = attr.value;
+            if (std.mem.eql(u8, attr.local_name, "from")) db_from = attr.value;
+            if (std.mem.eql(u8, attr.local_name, "to")) db_to = attr.value;
+        }
+        if (result_type.len == 0) {
+            // Key submission — start capturing the key text
+            session.startDbResult(db_from, db_to);
+            log.info("inbound dialback key submission from {s}", .{db_from});
+        }
+    }
+}
+
+/// The SASL auth opening of processInboundElementStart. EXTERNAL is the
+/// only acceptable mechanism; a success restarts the stream.
+fn handleInboundSaslAuth(
+    daemon: *S2sDaemon,
+    session: *S2sSession,
+    reader: *XmlReader,
+    elem: xml.Element,
+    batch: *ChangeList,
+) void {
+    const session_id = session.id;
+    // Check mechanism attribute
+    var mechanism: []const u8 = "";
+    for (elem.attributes) |attr| {
+        if (std.mem.eql(u8, attr.local_name, "mechanism")) mechanism = attr.value;
+    }
+    if (std.mem.eql(u8, mechanism, "EXTERNAL")) {
+        const action = session.stream.handleSaslExternal();
+        executeAction(daemon, session, action, batch);
+        const live_session = daemon.getInbound(session_id) orelse return;
+        // After successful SASL, the remote will restart the stream.
+        // State is awaiting_stream_open_tls (reused for post-SASL restart).
+        if (live_session.stream.state == .awaiting_stream_open_tls) {
+            reader.reset();
+        }
+    } else {
+        // Unsupported mechanism
+        sendStreamError(session, .not_authorized);
+    }
+}
+
+/// The text branch of processInboundEvent: stanza text is raw-captured,
+/// db:result key text accumulates, and db:verify key text is answered.
+fn processInboundText(
+    daemon: *S2sDaemon,
+    session: *S2sSession,
+    text_content: []const u8,
+    batch: *ChangeList,
+) void {
+    if (session.stanza_active) return;
+    // Capture db:result key text (dialback key submission)
+    if (session.db_result_pending) {
+        const remaining = session.db_result_key_buf.len - session.db_result_key_len;
+        const to_copy = @min(text_content.len, remaining);
+        if (to_copy > 0) {
+            @memcpy(
+                session.db_result_key_buf[session.db_result_key_len .. session.db_result_key_len + to_copy],
+                text_content[0..to_copy],
+            );
+            session.db_result_key_len += to_copy;
+        }
+        return;
+    }
+    // Handle db:verify key text
+    if (session.db_verify_pending) {
+        answerInboundDbVerify(daemon, session, text_content, batch);
+    }
+}
+
+/// Answer a db:verify key submission: the to= host must be one we serve,
+/// the key is checked against the shared secret, and the verdict echoes
+/// the exchange's from, to and id back to the submitter.
+fn answerInboundDbVerify(
+    daemon: *S2sDaemon,
+    session: *S2sSession,
+    text_content: []const u8,
+    batch: *ChangeList,
+) void {
+    const from = session.getDbVerifyFrom();
+    const to = session.getDbVerifyTo();
+    const verify_id = session.getDbVerifyId();
+    // The db:verify to= names the authoritative host; only a host
+    // we serve can answer, and the answer echoes it (S2).
+    if (!daemon.servesHost(to)) {
+        log.warn("dialback verify: addressed to unserved host {s}; failing stream", .{to});
+        session.db_verify_pending = false;
+        sendStreamError(session, .host_unknown);
+        _ = session.flushWrite() catch {};
+        daemon.closeInbound(batch, session.id);
+        return;
+    }
+    const valid = dialback.verifyKey(
+        &daemon.dialback_secret,
+        from,
+        to,
+        verify_id,
+        text_content,
+    );
+    var resp_buf: [1024]u8 = undefined;
+    const resp = dialback.buildDbVerifyResponse(
+        &resp_buf,
+        to,
+        from,
+        verify_id,
+        valid,
+    ) catch {
+        // XEP-0220 2.3: the authoritative server owes a verdict.
+        // An unbuildable answer ends the stream rather than
+        // leaving the submitter waiting on this exchange.
+        log.err("inbound S2S id={d}: cannot build the db:verify response", .{session.id});
+        session.db_verify_pending = false;
+        sendStreamError(session, .internal_server_error);
+        _ = session.flushWrite() catch {};
+        daemon.closeInbound(batch, session.id);
+        return;
+    };
+    session.queueWrite(resp) catch {
+        session.db_verify_pending = false;
+        failInboundQueueWrite(daemon, session, batch, "db:verify response");
+        return;
+    };
+    session.db_verify_pending = false;
+    if (valid) {
+        log.info("dialback verify: valid key from {s} for stream {s}", .{ from, verify_id });
+    } else {
+        log.warn("dialback verify: invalid key from {s} for stream {s}", .{ from, verify_id });
     }
 }
 
@@ -1270,7 +1324,12 @@ pub fn handleInboundWritable(daemon: *S2sDaemon, batch: *ChangeList, slot: usize
 /// the bare-domain fallback on 5269. Returns true while the lookup is in
 /// flight: the caller defers the auth features until it lands, since the
 /// EXTERNAL advertisement depends on the result.
-pub fn performInboundDane(daemon: *S2sDaemon, batch: *ChangeList, session: *S2sSession, remote_domain: []const u8) bool {
+pub fn performInboundDane(
+    daemon: *S2sDaemon,
+    batch: *ChangeList,
+    session: *S2sSession,
+    remote_domain: []const u8,
+) bool {
     // The candidate promotes into the session's authenticated set only if
     // the SASL EXTERNAL exchange succeeds (S2).
     session.setDaneCandidate(remote_domain);

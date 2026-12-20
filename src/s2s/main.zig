@@ -142,19 +142,8 @@ pub fn main() !void {
     log.info("xmppd-s2s starting host={s} port={d} listen_fd={any}", .{ host, port, listen_fd });
 
     var handshake_pool: handshake_pool_mod.Pool = undefined;
-    const lane_count = resolveHandshakeThreads(v);
-    try handshake_pool.init(allocator, .{
-        .workers = 1,
-        .threads = lane_count,
-        .active_per_thread = v.tls.handshake_concurrency,
-        .queue_per_thread = v.tls.handshake_queue,
-        .timeout_ms = v.tls.handshake_timeout_ms,
-    });
+    try startHandshakePool(&handshake_pool, allocator, v);
     defer handshake_pool.deinit();
-    try handshake_pool.start();
-    log.info("outbound TLS handshake pool: {d} lanes, {d} active + {d} queued per lane, timeout {d} ms", .{
-        lane_count, v.tls.handshake_concurrency, v.tls.handshake_queue, v.tls.handshake_timeout_ms,
-    });
 
     var daemon = try S2sDaemon.init(allocator, host);
     defer daemon.deinit();
@@ -168,6 +157,42 @@ pub fn main() !void {
     else
         std.fmt.bufPrint(&muc_host_buf, "conference.{s}", .{host}) catch null;
 
+    try configureDaemonTls(&daemon, cert_path, key_path);
+
+    try openDaemonSockets(&daemon, listen_fd, port, address, core_socket);
+
+    // Initialize event loop
+    var loop = try EventLoop.init(allocator, 64);
+    defer loop.deinit();
+    daemon.event_loop = &loop;
+    defer daemon.event_loop = null;
+
+    try registerEventSources(&daemon, &loop);
+
+    log.info("xmppd-s2s event loop started", .{});
+
+    // Scratch buffer for batching kqueue changes across iterations.
+    // Changes accumulated in iteration N are submitted at the top of iteration N+1
+    // via submitAndPoll — one syscall both commits changes AND waits for events.
+    // Sized for the worst case per iteration: every outbound conn can
+    // stage a write arm and a connect deadline, every inbound session a
+    // DANE completion (read enable, write arm) plus a few stanza writes,
+    // and the accept loop one read arm per session.
+    var scratch: [S2S_CHANGE_BUF]posix.Kevent = undefined;
+    var batch = ChangeList.init(&scratch);
+
+    // Main event loop. One pass is one poll plus dispatch; the pass lives
+    // in daemon.zig so tests can drive it.
+    while (daemon.running) {
+        daemon_mod.runLoopPass(&daemon, &loop, &batch);
+    }
+
+    log.info("xmppd-s2s shutdown complete", .{});
+}
+
+/// Build every TLS context the daemon carries: the server context, the
+/// client context, its DANE and PKIX variants and the inbound verifier.
+fn configureDaemonTls(daemon: *S2sDaemon, cert_path: ?[:0]const u8, key_path: ?[:0]const u8) !void {
     // Configure TLS if cert and key are provided
     if (cert_path) |cert| {
         if (key_path) |key| {
@@ -216,7 +241,40 @@ pub fn main() !void {
         log.err("failed to initialize inbound DANE verifier context: {}", .{err});
         return err;
     };
+}
 
+/// Start the handshake pool lanes the daemon's outbound TLS handshakes
+/// run on. The pool object must not move once the lanes reference it,
+/// so the caller owns the storage.
+fn startHandshakePool(
+    pool: *handshake_pool_mod.Pool,
+    allocator: std.mem.Allocator,
+    v: *const schema.Sections,
+) !void {
+    const lane_count = resolveHandshakeThreads(v);
+    try pool.init(allocator, .{
+        .workers = 1,
+        .threads = lane_count,
+        .active_per_thread = v.tls.handshake_concurrency,
+        .queue_per_thread = v.tls.handshake_queue,
+        .timeout_ms = v.tls.handshake_timeout_ms,
+    });
+    errdefer pool.deinit();
+    try pool.start();
+    log.info("outbound TLS handshake pool: {d} lanes, {d} active + {d} queued per lane, timeout {d} ms", .{
+        lane_count, v.tls.handshake_concurrency, v.tls.handshake_queue, v.tls.handshake_timeout_ms,
+    });
+}
+
+/// Open the daemon's sockets: the inbound S2S listener (inherited or
+/// bound here) and the IPC server the core connects to.
+fn openDaemonSockets(
+    daemon: *S2sDaemon,
+    listen_fd: ?posix.fd_t,
+    port: u16,
+    address: []const u8,
+    core_socket: ?[]const u8,
+) !void {
     // Start inbound listener (from pre-bound fd or bind ourselves)
     if (listen_fd) |fd| {
         daemon.listener_fd = fd;
@@ -238,13 +296,11 @@ pub fn main() !void {
     } else {
         log.warn("no --core-socket specified, running without core IPC", .{});
     }
+}
 
-    // Initialize event loop
-    var loop = try EventLoop.init(allocator, 64);
-    defer loop.deinit();
-    daemon.event_loop = &loop;
-    defer daemon.event_loop = null;
-
+/// Register the daemon's event sources on the loop: listeners, the
+/// resolver, the handshake completion pipe and the signals.
+fn registerEventSources(daemon: *S2sDaemon, loop: *EventLoop) !void {
     // Register inbound listener
     if (daemon.listener_fd >= 0) {
         try loop.addFd(daemon.listener_fd, .read, LISTENER_UDATA);
@@ -273,26 +329,6 @@ pub fn main() !void {
     try loop.addSignal(posix.SIG.TERM);
     try loop.addSignal(posix.SIG.INT);
     try loop.addSignal(posix.SIG.USR1);
-
-    log.info("xmppd-s2s event loop started", .{});
-
-    // Scratch buffer for batching kqueue changes across iterations.
-    // Changes accumulated in iteration N are submitted at the top of iteration N+1
-    // via submitAndPoll — one syscall both commits changes AND waits for events.
-    // Sized for the worst case per iteration: every outbound conn can
-    // stage a write arm and a connect deadline, every inbound session a
-    // DANE completion (read enable, write arm) plus a few stanza writes,
-    // and the accept loop one read arm per session.
-    var scratch: [S2S_CHANGE_BUF]posix.Kevent = undefined;
-    var batch = ChangeList.init(&scratch);
-
-    // Main event loop. One pass is one poll plus dispatch; the pass lives
-    // in daemon.zig so tests can drive it.
-    while (daemon.running) {
-        daemon_mod.runLoopPass(&daemon, &loop, &batch);
-    }
-
-    log.info("xmppd-s2s shutdown complete", .{});
 }
 
 /// Loads the s2s configuration through the shared loader (ADR-9): the
