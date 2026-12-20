@@ -218,41 +218,54 @@ What the hard gate guarantees:
   identity and nothing else.
 - No baseline is lent by key or by name to or from an unproven
   declaration.
-- A function whose token stream did not change is never new while the tree
-  holds no more copies of that body than the base, wherever it sits:
-  moves, inserted siblings, reordering, renumbered ordinals and duplicated
-  bodies included. It is not grown by reordering either, even when copies
-  of one body measure different lengths: pairing is by measured length, so
-  only a change in the length multiset itself can report growth. Both
-  promises hold with one deliberate exception: when every copy at the
-  claim's exact length is reserved for a relocation, the claim yields and
-  pairs against another interchangeable copy. The base multiset still
-  contains the claim's exact length, so under the content-first reading
-  the body is unchanged debt; what the report shows instead depends on
-  the copy the claim lands on. When that copy carries debt at the
-  reading's own level the claim reads grown; when it carries none the
-  claim reads new, and at the hard level that new blocks the merge. Both
-  readings are loud artifacts of the yield, not real growth or new debt,
-  and they are deliberate: the alternative would consume the relocation
-  source and block the move although the claims fit the pool. When the
-  claims genuinely outnumber the copies, continuity is contested and some
-  claim goes unanswered entirely, reading new for want of any baseline.
-  When the lengths do not line up one to one, say base [112, 132]
+- Copies of one body pair one to one while the head copies channel 1 did
+  not match do not outnumber the base copies it did not claim; when they
+  outnumber, no copy of that body pairs. A copy whose token stream did
+  not change then pairs wherever it sits: moves, inserted siblings,
+  reordering, renumbered ordinals and duplicated bodies included. The
+  continuity is positional only. What the pairing reports follows the
+  measured lengths of the paired copies.
+- Where the copies of one body pair, channel 2 places them by measured
+  length: while no relocation intervenes, an unchanged multiset of
+  lengths is unchanged debt wherever the copies sit, and only a change
+  in the length multiset itself can report growth there. Channel 1 is
+  stricter than the multiset rule: it compares the measured length at
+  the identity directly, so when two proven identities trade layouts
+  over one token stream each reports exactly what it measures, although
+  the length multiset did not change.
+- One exception to the multiset rule is deliberate: when every copy at
+  the claim's exact length is one a relocation needs, and an
+  interchangeable copy remains anywhere in the pool, the exact pairing
+  leaves the claim unanswered entirely, so the residue pairing places it
+  against a copy of another length and the relocation keeps its source.
+  What the report then shows depends on the copy the claim lands on,
+  although the base multiset still contains the claim's exact length:
+  shorter and over the limit the reading is graded at, the claim reads
+  grown; at or under that limit, it reads new, and at the hard level
+  that new blocks the merge; longer, it reads existing and stays silent.
+  Each is a reading of an unchanged body rather than new debt, and it is
+  deliberate: the alternative would consume the relocation source and
+  block the move although the claims fit the pool. When the claims
+  genuinely outnumber the copies no interchangeable copy remains, the
+  claim does not yield, continuity is contested, and what goes
+  unanswered is a relocation: the losing relocation is new, decided by
+  the pass that consumes the copy.
+- When the lengths do not line up one to one, say base [112, 132]
   against head [122], the pairing cannot say which copy changed: growth
   plus deletion and shrink plus deletion read the same, so the
   shortest-prefix pairing is conservative but arbitrary about
-  attribution and does not minimize displacement. Declaration order in
-  either tree decides nothing the hard verdict can observe: ties that
-  measurement and relocation need leave open break on the base key, which
-  is tree content, and copies identical in every structural property are
-  interchangeable by construction. The soft verdict has one exception:
-  when two same-body, same-length head claims differ only in a
-  `quality: allow` waiver, the residue pass breaks that head-side tie on
-  head index rather than content, so the pairing can depend on
-  declaration order and the soft count can flip. A waiver never accepts
-  a hard breach, so the hard verdict is unaffected.
+  attribution and does not minimize displacement.
+- Declaration order in either tree decides nothing the hard verdict can
+  observe: ties that measurement and relocation need leave open break on
+  the base key, which is tree content, and copies identical in every
+  structural property are interchangeable by construction. The soft
+  verdict has one exception: when two same-body, same-length head claims
+  differ only in a `quality: allow` waiver, which one pairs with which
+  baseline is positional, because both content passes consume head
+  copies in declaration order, so the soft count can flip either way. A
+  waiver never accepts a hard breach, so the hard verdict is unaffected.
 
-What it does not guarantee; each case errs loud:
+What it does not guarantee; each case errs loud unless it says otherwise:
 
 - An edited function with an unproven identity has no baseline: over a
   limit after the edit, it is new even if it shrank. To edit such debt,
@@ -260,20 +273,37 @@ What it does not guarantee; each case errs loud:
   split it.
 - Restructuring and editing in one change has no baseline: a rename with
   edits, or a move with edits whose name is not unique, is new.
-- A token-identical copy whose exact-length copies are all reserved for
-  relocations pairs against another interchangeable copy instead: grown
-  when that copy carries debt at the reading's level, new when it
-  carries none, although the base multiset still contains the claim's
-  exact length. The pairing keeps the move's continuity rather than the
-  claim's exact baseline. Both readings are the loud reading of an
-  unchanged body, not new debt, and the new reading at the hard level
-  blocks the merge.
-- Adding a byte-identical copy of an over-limit body makes every copy of
-  that body new, because nothing says which one is the copy.
+- Reformatting is not free: the measurement counts physical lines but
+  the pairing ignores layout, so spreading one token stream over more
+  lines reads exactly like growth through an edit, at a proven identity
+  and in the content pairing alike, and it reads new where the baseline
+  measured under the limit.
+- A token-identical copy displaced off its exact-length baseline by a
+  relocation reads against another interchangeable copy instead: grown
+  when that copy is shorter and carries debt at the reading's level, new
+  when it carries none, existing and silent when it is longer, although
+  the base multiset still contains the claim's exact length. The pairing
+  keeps the move's continuity rather than the claim's exact baseline.
+  All three are readings of an unchanged body, not new debt, and the new
+  reading at the hard level blocks the merge.
+- Editing a proven function off a body other copies still share drains
+  the pool they pair from: channel 1 claims the base copy at that
+  identity whatever the edit makes of it, so the copies left to pair by
+  content can outnumber the copies the base still offers, and then none
+  of them pair: they read new with no baseline although the tree holds
+  as many copies of the body as before.
+- Adding a byte-identical copy of an over-limit body leaves every copy
+  that pairs through the content channel without a baseline, because
+  nothing says which one is the copy: all of them read new. Copies at
+  proven identities still answer to their own baselines, so adding the
+  copy beside a proven original reports only the addition.
 
-In practice: moving code into files or containers that do not already
-define the same name is not a trigger; moving it into an occupied identity
-is an edit of that identity and is compared against it.
+In practice: a move without edits keeps the function's continuity through
+channel 2 wherever it lands; a move with edits keeps it through channel 3
+under the conditions listed there. Moving it into an occupied identity is
+instead an edit of that identity and is compared against it. The file the
+code lands in is still measured as a file, so a move can cross a file size
+limit even when every function in it keeps its baseline.
 
 A file that does not parse fails both jobs, because nothing in it was
 measured. A root or file that cannot be read stops the run instead of
