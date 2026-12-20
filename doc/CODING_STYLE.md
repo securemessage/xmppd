@@ -180,9 +180,13 @@ A head function is matched to its baseline by the first channel that fires:
    donor is an edit of the function, not a move.
 2. **Exact content**: among the head functions channel 1 did not match and
    the base functions it did not claim, byte-identical bodies (same token
-   stream) pair one to one, as long as the unmatched head copies of a body
-   do not outnumber the unclaimed base copies of it. When they outnumber,
-   no copy of that body pairs. Within one
+   stream) pair one to one, as long as the unmatched measured head copies
+   of a body do not outnumber the unclaimed base copies of it. When they
+   outnumber, no copy of that body pairs. Files marked `//! quality:
+   exempt` weigh asymmetrically in that arithmetic: a head copy inside an
+   exempt file is not measured, so it neither counts nor pairs, while a
+   base copy inside an exempt file stays in the pool and can lend its
+   baseline to a measured head copy. Within one
    body the pairing is by measurement, never by position: copies over the
    same number of code lines pair first, so an unchanged multiset of
    lengths is unchanged debt wherever the copies sit, and what remains
@@ -221,9 +225,12 @@ What the hard gate guarantees:
   identity and nothing else.
 - No baseline is lent by key or by name to or from an unproven
   declaration.
-- Copies of one body pair one to one while the head copies channel 1 did
-  not match do not outnumber the base copies it did not claim; when they
-  outnumber, no copy of that body pairs. A copy whose token stream did
+- Copies of one body pair one to one while the measured head copies
+  channel 1 did not match do not outnumber the base copies it did not
+  claim; when they outnumber, no copy of that body pairs. The count is
+  over measured copies only: a head copy inside a `//! quality: exempt`
+  file is not measured and takes no part, while a base copy inside an
+  exempt file still lends its baseline. A copy whose token stream did
   not change then pairs wherever it sits: moves, inserted siblings,
   reordering, renumbered ordinals and duplicated bodies included. The
   continuity is positional only. What the pairing reports follows the
@@ -268,14 +275,23 @@ What the hard gate guarantees:
   copies in declaration order, so the soft count can flip either way. A
   waiver never accepts a hard breach, so the hard verdict is unaffected.
 
-What it does not guarantee; each case errs loud unless it says otherwise:
+What it does not guarantee; each bullet states the reading its case
+produces, and a case that pairs can read existing and stay out of the
+verdict entirely:
 
-- An edited function with an unproven identity has no baseline: over a
-  limit after the edit, it is new even if it shrank. To edit such debt,
-  first move it unchanged into a proven scope (channel 2 carries it), or
-  split it.
-- Restructuring and editing in one change has no baseline: a rename with
-  edits, or a move with edits whose name is not unique, is new.
+- An edited function with an unproven identity keeps no continuity of
+  its own: nothing lends it a baseline by key or by name, so over a
+  limit after the edit it is new even if it shrank, unless its resulting
+  body is one the content pairing can still place. The
+  pairing is by content and does not know what was edited: adopt
+  another function's body wholesale while that body's own copy goes
+  unclaimed, and the edited function pairs against that copy under the
+  pool rule and reads existing. To edit such debt, first move it
+  unchanged into a proven scope (channel 2 carries it), or split it.
+- Restructuring and editing in one change keeps no continuity of its own
+  either: a rename with edits, or a move with edits whose name is not
+  unique, is new under the same rule and reads existing under the same
+  exception.
 - Reformatting is not free: the measurement counts physical lines but
   the pairing ignores layout, so spreading one token stream over more
   lines reads exactly like growth through an edit, at a proven identity
@@ -296,9 +312,13 @@ What it does not guarantee; each case errs loud unless it says otherwise:
   of them pair: they read new with no baseline although the tree holds
   as many copies of the body as before.
 - Adding a byte-identical copy of an over-limit body leaves every copy
-  that pairs through the content channel without a baseline, because
-  nothing says which one is the copy: all of them read new. Copies at
-  proven identities still answer to their own baselines, so when the
+  that would pair through the content channel without a baseline when
+  the addition pushes the unmatched measured copies beyond what the
+  unclaimed base copies offer, because nothing says which one is the
+  copy: all of them read new. A deletion of another copy of the same
+  body inside the same change compensates in the pool arithmetic, and
+  the added copy then pairs and reads existing. Copies at proven
+  identities still answer to their own baselines, so when the
   base holds only the proven original the addition is the only copy
   reported; when unproven copies of the same body already exist, the
   addition leaves them outnumbering what the pool offers and they read
@@ -306,7 +326,8 @@ What it does not guarantee; each case errs loud unless it says otherwise:
 
 In practice: a move without edits keeps the function's continuity through
 channel 2 wherever it lands; a move with edits keeps it through channel 3
-under the conditions listed there. Moving it into an occupied identity is
+under the conditions listed there, or through channel 2 when the edited
+body is one the pool can still place. Moving it into an occupied identity is
 instead an edit of that identity and is compared against it. The file the
 code lands in is still measured as a file, so a move can cross a file size
 limit even when every function in it keeps its baseline.
@@ -346,9 +367,12 @@ split. Every run lists every waiver in force, so reviewers see them accumulate.
 One-off tooling that is not maintained as daemon code can be left out of the
 measurement with `//! quality: exempt <reason>` in its module header (today:
 `src/ctl/migrate_precis.zig`). Its `_test.zig` sibling is exempt with it.
-Every run lists the exempt files, and making a file exempt is itself a soft
-finding: the soft job goes red and the comment names the file, so an
-exemption is a reviewed decision, never a quiet one.
+The exemption is one-sided in the comparison: nothing inside an exempt file
+is measured in the head tree, but a copy inside an exempt file in the base
+tree still lends its baseline to a measured head copy, as channel 2
+describes. Every run lists the exempt files, and making a file exempt is
+itself a soft finding: the soft job goes red and the comment names the
+file, so an exemption is a reviewed decision, never a quiet one.
 
 ### Running it locally
 
