@@ -44,8 +44,6 @@ the xmppd specifics and the measurements.
   comments, doc comments and blank lines do not count, and test blocks are
   measured separately. A function that returns `type` is a type constructor, so
   its methods are measured, not the whole body.
-- **Exception:** a flat dispatch `switch` or table whose prongs are each a call
-  or a single statement may run longer. Say so in a one-line comment above it.
 - **Shape:** few parameters, a simple return type, and the work in the body. The
   parent function keeps the `if`/`switch` decisions and the mutable state;
   helpers compute and return what should change. A function that mostly passes
@@ -184,10 +182,15 @@ A head function is matched to its baseline by the first channel that fires:
    of a body do not outnumber the unclaimed base copies of it. When they
    outnumber, no copy of that body pairs. Files marked `//! quality:
    exempt` weigh asymmetrically in that arithmetic: a head copy inside an
-   exempt file is not measured, so it neither counts nor pairs, while a
-   base copy inside an exempt file stays in the pool and can lend its
-   baseline to a measured head copy. Within one
-   body the pairing is by measurement, never by position: copies over the
+   exempt file is not measured, so it neither counts nor pairs there,
+   while a base copy inside an exempt file stays in the pool and can lend
+   its baseline to a measured head copy. The exemption reaches no further
+   than the measurement: the copy still counts toward the head tree's
+   name, body and key multiplicities, and those multiplicities gate
+   channel 3's name test and the relocation-needed marking, so an exempt
+   copy can block a relocation the measured tree alone would allow.
+   Within one body the pairing is by measurement, never by position:
+   copies over the
    same number of code lines pair first, so an unchanged multiset of
    lengths is unchanged debt wherever the copies sit, and what remains
    pairs in length order on both sides. The copies a relocation can still
@@ -207,17 +210,27 @@ A head function is matched to its baseline by the first channel that fires:
    no part in the pairing itself, so this is the one channel that reaches
    unproven declarations.
 3. **Relocation by unique name**: proven on both sides, the name occurs
-   once in each tree, the source was not claimed and its key is gone from
-   the head tree, and the source's exact bytes do not survive in more than
-   one head copy. Covers a move with edits in transit.
+   once in each tree counting every declaration, measured or exempt, the
+   source was not claimed and its key is gone from the head tree, and the
+   source's exact bytes do not survive in more than one head copy. Covers
+   a move with edits in transit.
 4. Anything else is **new**, with no baseline.
 
-Every unproven declaration is listed on every run as an **unproven
-identity** soft finding, one per file and display name, with the count in
-each tree and the source text of the construct that blocked the proof;
-for a key declared more than once the finding carries that declaration
-count in place of the source text. A change that raises the count is a
-soft trigger.
+Every unproven declaration in a measured file is listed on every run as an
+**unproven identity** soft finding, one per file and display name, with
+the count in each tree, measured declarations in the head tree against
+all declarations in the base, and the source text of the construct that
+blocked the proof; for a key declared more than once the finding carries
+that declaration count in place of the source text. A change that raises
+the count is a soft trigger. Declarations inside exempt files are not
+listed, because they are not measured.
+
+The rule for this document: every normative sentence in it is backed by a
+regression test in the comparison tool or by a construction recorded
+against it. A sentence that cannot be backed either way is reworded as a
+description of the algorithm or moved out of the normative sections, and
+a sentence the tool contradicts is a defect here, never a behavior to
+rely on.
 
 What the hard gate guarantees:
 
@@ -229,12 +242,13 @@ What the hard gate guarantees:
   channel 1 did not match do not outnumber the base copies it did not
   claim; when they outnumber, no copy of that body pairs. The count is
   over measured copies only: a head copy inside a `//! quality: exempt`
-  file is not measured and takes no part, while a base copy inside an
-  exempt file still lends its baseline. A copy whose token stream did
-  not change then pairs wherever it sits: moves, inserted siblings,
-  reordering, renumbered ordinals and duplicated bodies included. The
-  continuity is positional only. What the pairing reports follows the
-  measured lengths of the paired copies.
+  file is not measured and takes no part in it, though it still counts
+  toward the tree multiplicities as channel 2 describes, while a base
+  copy inside an exempt file still lends its baseline. A copy whose
+  token stream did not change then pairs wherever it sits: moves,
+  inserted siblings, reordering, renumbered ordinals and duplicated
+  bodies included. The continuity is positional only. What the pairing
+  reports follows the measured lengths of the paired copies.
 - Where the copies of one body pair, channel 2 places them by measured
   length: while no relocation intervenes, an unchanged multiset of
   lengths is unchanged debt wherever the copies sit, and only a change
@@ -282,16 +296,19 @@ verdict entirely:
 - An edited function with an unproven identity keeps no continuity of
   its own: nothing lends it a baseline by key or by name, so over a
   limit after the edit it is new even if it shrank, unless its resulting
-  body is one the content pairing can still place. The
-  pairing is by content and does not know what was edited: adopt
-  another function's body wholesale while that body's own copy goes
-  unclaimed, and the edited function pairs against that copy under the
-  pool rule and reads existing. To edit such debt, first move it
-  unchanged into a proven scope (channel 2 carries it), or split it.
+  body is one the content pairing can still place. The pairing is by
+  content and does not know what was edited: adopt another function's
+  body wholesale while that body's own copy goes unclaimed, and the
+  edited function pairs against that copy under the pool rule. Pairing
+  does not make the reading existing: what it reads follows the measured
+  lengths of the paired copies, so an adoption that spreads the same
+  token stream over more lines reads new or grown against the shorter
+  baseline. To edit such debt, first move it unchanged into a proven
+  scope (channel 2 carries it), or split it.
 - Restructuring and editing in one change keeps no continuity of its own
   either: a rename with edits, or a move with edits whose name is not
-  unique, is new under the same rule and reads existing under the same
-  exception.
+  unique, is new under the same rule and pairs under the same exception,
+  with the same measured-length reading.
 - Reformatting is not free: the measurement counts physical lines but
   the pairing ignores layout, so spreading one token stream over more
   lines reads exactly like growth through an edit, at a proven identity
@@ -311,18 +328,20 @@ verdict entirely:
   content can outnumber the copies the base still offers, and then none
   of them pair: they read new with no baseline although the tree holds
   as many copies of the body as before.
-- Adding a byte-identical copy of an over-limit body leaves every copy
-  that would pair through the content channel without a baseline when
-  the addition pushes the unmatched measured copies beyond what the
-  unclaimed base copies offer, because nothing says which one is the
-  copy: all of them read new. A deletion of another copy of the same
-  body inside the same change compensates in the pool arithmetic, and
-  the added copy then pairs and reads existing. Copies at proven
-  identities still answer to their own baselines, so when the
-  base holds only the proven original the addition is the only copy
-  reported; when unproven copies of the same body already exist, the
-  addition leaves them outnumbering what the pool offers and they read
-  new with it.
+- Adding a copy of an over-limit body's token stream, in whatever
+  layout, leaves every copy that would pair through the content channel
+  without a baseline when the addition pushes the unmatched measured
+  copies beyond what the unclaimed base copies offer, because nothing
+  says which one is the copy: all of them read new. A deletion of
+  another copy of the same body inside the same change compensates in
+  the pool arithmetic, and the added copy then pairs, reading whatever
+  the measured lengths of the paired copies make it: existing when they
+  measure alike, new or grown when the addition spreads the token
+  stream wider. Copies at proven identities still answer to their own
+  baselines, so when the base holds only the proven original the
+  addition is the only copy reported; when unproven copies of the same
+  body already exist, the addition leaves them outnumbering what the
+  pool offers and they read new with it.
 
 In practice: a move without edits keeps the function's continuity through
 channel 2 wherever it lands; a move with edits keeps it through channel 3
@@ -367,12 +386,17 @@ split. Every run lists every waiver in force, so reviewers see them accumulate.
 One-off tooling that is not maintained as daemon code can be left out of the
 measurement with `//! quality: exempt <reason>` in its module header (today:
 `src/ctl/migrate_precis.zig`). Its `_test.zig` sibling is exempt with it.
-The exemption is one-sided in the comparison: nothing inside an exempt file
-is measured in the head tree, but a copy inside an exempt file in the base
-tree still lends its baseline to a measured head copy, as channel 2
-describes. Every run lists the exempt files, and making a file exempt is
-itself a soft finding: the soft job goes red and the comment names the
-file, so an exemption is a reviewed decision, never a quiet one.
+The exemption reaches the measurement only: nothing inside an exempt file
+is measured in the head tree, so its copies take no part in the content
+pool's count and its unproven declarations are not listed, while a copy
+inside an exempt file in the base tree still lends its baseline to a
+measured head copy, as channel 2 describes. The head copies still count
+toward the head tree's name, body and key multiplicities, and those
+multiplicities gate channel 3's relocation test, so an exempt copy can
+block a relocation the measured tree alone would allow. Every run lists
+the exempt files, and making a file exempt is itself a soft finding: the
+soft job goes red and the comment names the file, so an exemption is a
+reviewed decision, never a quiet one.
 
 ### Running it locally
 
