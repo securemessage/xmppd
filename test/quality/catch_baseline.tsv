@@ -38,6 +38,12 @@
 # logged now and no longer count. Rows of files this sweep touched are
 # lowered to their current counts; rows of the removed flat-file stores
 # are gone.
+#
+# s2s split (T-A868EC47): main.zig's rows are re-keyed onto the modules
+# its code moved to (daemon, inbound, outbound, dialback_verify, ipc,
+# testrig). The new rows record the moved counts exactly; their totals
+# are lower than the stale main.zig rows they replace (catch {} 58 -> 37,
+# catch return 33 -> 20).
 src/auth/crypto_pool.zig	catch continue	2
 src/auth/crypto_pool.zig	catch {}	1
 src/auth/main.zig	catch false	1
@@ -106,11 +112,19 @@ src/master/runtime.zig	catch return	14
 src/master/runtime.zig	catch {}	12
 src/master/supervisor.zig	catch return	7
 src/s2s/connector.zig	catch return	13
-src/s2s/main.zig	catch continue	3
-src/s2s/main.zig	catch false	1
-src/s2s/main.zig	catch return	33
-src/s2s/main.zig	catch {}	58
+src/s2s/daemon.zig	catch false	1
+src/s2s/daemon.zig	catch return	1
+src/s2s/daemon.zig	catch {}	3
+src/s2s/dialback_verify.zig	catch {}	3
+src/s2s/inbound.zig	catch continue	3
+src/s2s/inbound.zig	catch return	7
+src/s2s/inbound.zig	catch {}	17
+src/s2s/ipc.zig	catch return	1
+src/s2s/ipc.zig	catch {}	5
+src/s2s/outbound.zig	catch {}	7
 src/s2s/session.zig	catch return	39
+src/s2s/testrig.zig	catch return	11
+src/s2s/testrig.zig	catch {}	2
 src/store/backend.zig	catch continue	1
 src/store/invite_store.zig	catch return	2
 src/store/lmdb.zig	catch return	7
