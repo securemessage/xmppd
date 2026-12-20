@@ -2200,6 +2200,59 @@ test "S2sDaemon: outbound DANE refuses a PKIX-EE record over the wrong certifica
     try std.testing.expectEqual(ssl.Failure.no_match, result.verdict.?.failure.?);
 }
 
+test "S2sDaemon: outbound DANE admits a DANE-TA record with the store loaded" {
+    // The production matrix pin: every other usage-2/3 test keeps the store
+    // empty, but production loads it. A DANE-TA record must still verify as
+    // DANE then, never fall through to the plain-CA path.
+    const alloc = std.testing.allocator;
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    try test_support.genDaneTaRig(alloc, tmp.dir);
+
+    const ca_der = try test_support.readCertDer(alloc, tmp.dir, "ca.pem");
+    defer alloc.free(ca_der);
+
+    var daemon = try S2sDaemon.init(alloc, "us.example");
+    defer daemon.deinit();
+    try installTrustFileCtx(&daemon, tmp.dir, "ca.pem", .client_dane);
+
+    const tlsa = [_]ssl.DaneRecord{.{
+        .usage = 2,
+        .selector = 0,
+        .matching_type = 0,
+        .data = ca_der,
+    }};
+    const result = try runTestDaneHandshakeNamed(&daemon, tmp.dir, &.{"localhost"}, &tlsa);
+    try std.testing.expect(result.completed);
+    try std.testing.expectEqual(ssl.Outcome.verified, result.verdict.?.outcome);
+    try std.testing.expectEqual(ssl.Usage.dane_ta, result.verdict.?.matched.?.usage);
+}
+
+test "S2sDaemon: outbound DANE admits a DANE-EE record with the store loaded" {
+    const alloc = std.testing.allocator;
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    try test_support.genDaneTaRig(alloc, tmp.dir);
+
+    const leaf_der = try test_support.readCertDer(alloc, tmp.dir, "leaf.pem");
+    defer alloc.free(leaf_der);
+
+    var daemon = try S2sDaemon.init(alloc, "us.example");
+    defer daemon.deinit();
+    try installTrustFileCtx(&daemon, tmp.dir, "ca.pem", .client_dane);
+
+    const tlsa = [_]ssl.DaneRecord{.{
+        .usage = 3,
+        .selector = 0,
+        .matching_type = 0,
+        .data = leaf_der,
+    }};
+    const result = try runTestDaneHandshakeNamed(&daemon, tmp.dir, &.{"localhost"}, &tlsa);
+    try std.testing.expect(result.completed);
+    try std.testing.expectEqual(ssl.Outcome.verified, result.verdict.?.outcome);
+    try std.testing.expectEqual(ssl.Usage.dane_ee, result.verdict.?.matched.?.usage);
+}
+
 test "S2sDaemon: outbound DANE verifies through the good record when a malformed one rides along" {
     const alloc = std.testing.allocator;
     var tmp = std.testing.tmpDir(.{});
