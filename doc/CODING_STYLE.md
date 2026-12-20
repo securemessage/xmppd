@@ -30,7 +30,7 @@ line-count rule of thumb:
 |---|---|
 | [TigerStyle](https://github.com/tigerbeetle/tigerbeetle/blob/main/docs/TIGER_STYLE.md) (TigerBeetle, Zig) | Hard limit of 70 lines per function and 100 columns per line; no file-size limit. Keep control flow and state changes in the parent function ("push ifs up and fors down"); declare variables in the smallest scope; put the important things first in a file |
 | [NASA/JPL Power of Ten](http://spinroot.com/p10/rule4.html), rule 4 | About 60 lines per function (50 to 100), counted after stripping comments and blank lines |
-| [Linux kernel coding style](https://www.kernel.org/doc/html/latest/process/coding-style.html), sections 1, 2 and 6 | Functions of one or two screens that do one thing; 5 to 10 local variables; more than 3 levels of indentation means the function needs restructuring; user-visible strings are never split. (Its "a long but simple `switch` is acceptable" is not adopted here: the gate measures every function alike) |
+| [Linux kernel coding style](https://www.kernel.org/doc/html/latest/process/coding-style.html), sections 1, 2 and 6 | Functions of one or two screens that do one thing; 5 to 10 local variables; more than 3 levels of indentation means the function needs restructuring; user-visible strings are never split. (Its "a long but simple `switch` is acceptable" is not adopted here: the gate grants no shape exception) |
 | [matklad, "Size Matters"](https://matklad.github.io/2025/11/28/size-matters.html) (2025-11-28) | File size is not the measure. Split by cohesion: a module should be large relative to its interface. Function length is bounded by what fits on one screen, about 60 to 70 lines |
 | [Zig style guide](https://ziglang.org/documentation/master/#Style-Guide) | Naming: no `Value`, `Data`, `Context`, `Manager`, `State`, `utils` or `misc` in names; no redundant segments in fully qualified names |
 
@@ -240,8 +240,8 @@ recorded against it, a measurement, or a reference to the implementation,
 and a sentence the tool contradicts is a defect here, never a behavior to
 rely on. A claim about the environment the gate runs in is marked as one,
 with its verification state. The prescriptive rules in the style sections
-above are outside this rule: the limits they state are the gate's own
-measurements, `test/quality/catch_ratchet.sh` and
+above are outside this rule: the gate enforces the ones that state its
+own measurements, `test/quality/catch_ratchet.sh` and
 `test/quality/stack_frames.sh` enforce their own rules, and review
 enforces the rest, including the measurable rules no tool checks.
 
@@ -354,7 +354,7 @@ verdict entirely:
   body as before. An edit that lands in an exempt file does not drain
   the pool: the exempt copy never claims its baseline, so the base copy
   stays in the pool and still offers its baseline, and the copies left
-  behind pair against it as long as they still fit the pool; copies the
+  behind pair against the pool as long as they still fit it; copies the
   same change adds count against that fit like any other.
 - Adding a copy of an over-limit body's token stream, in whatever
   layout, leaves every copy that would pair through the content channel
@@ -377,16 +377,17 @@ verdict entirely:
   pool offers and they read new with it.
 
 In practice: a move without edits keeps the function's continuity through
-channel 2 wherever it lands, as long as the unmatched measured copies of
-its body do not outnumber the unclaimed base copies; when they outnumber,
-because a measured edit claimed base copies of the body or an addition
-swelled them, the move reads new like any addition. A move with edits
-keeps it through channel 3
-under the conditions listed there, or through channel 2 when the edited
-body is one the pool can still place. Moving it into an occupied identity is
-instead an edit of that identity and is compared against it. The file the
-code lands in is still measured as a file, so a move can cross a file size
-limit even when every function in it keeps its baseline.
+channel 2 wherever it lands in a measured file (an exempt head copy is
+never measured, so channel 2 never runs for it), as long as the unmatched
+measured copies of its body do not outnumber the unclaimed base copies;
+when they outnumber, because a measured edit claimed base copies of the
+body or an addition swelled them, the move reads new like any addition. A
+move with edits keeps it through channel 3 under the conditions listed
+there, or through channel 2 when the edited body is one the pool can still
+place. Moving it into an occupied identity is instead an edit of that
+identity and is compared against it. The file the code lands in is still
+measured as a file, so a move can cross a file size limit even when every
+function in it keeps its baseline.
 
 A file that does not parse fails both jobs, because nothing in it was
 measured. A root or file that cannot be read stops the run instead of
@@ -432,8 +433,9 @@ not listed, while a copy inside an exempt file in the base tree still
 lends its baseline to a measured head copy, as channel 2 describes. The
 head copies still count toward the head tree's name, body and key
 multiplicities, and those multiplicities gate channel 3's relocation
-test, so an exempt copy can block a relocation the measured tree alone
-would allow. Every run lists
+test and the relocation-needed marking, so an exempt copy can block a
+relocation the measured tree alone would allow and, through the marking,
+change what a measured copy of the same body reads. Every run lists
 the exempt files, and making a file exempt is itself a soft finding: the
 soft job goes red and the comment names the file, so an exemption is a
 reviewed decision, never a quiet one.
