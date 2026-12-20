@@ -223,22 +223,34 @@ What the hard gate guarantees:
   moves, inserted siblings, reordering, renumbered ordinals and duplicated
   bodies included. It is not grown by reordering either, even when copies
   of one body measure different lengths: pairing is by measured length, so
-  only a change in the length multiset itself can report growth. One
-  exception is deliberate: when the copy measuring the claim's exact
-  length is reserved for a relocation, the claim yields to it and pairs
-  against another interchangeable copy, so it can read grown although the
-  length multiset did not change, or new when the pool is genuinely
-  contested. The alternative would consume the relocation source and
-  block the move although the claims fit the pool, so the gate errs loud
-  toward the growth. When the lengths do not line up one to one, say
-  base [112, 132] against head [122], the pairing cannot say which copy
-  changed: growth plus deletion and shrink plus deletion read the same,
-  so the shortest-prefix pairing is conservative but arbitrary about
+  only a change in the length multiset itself can report growth. Both
+  promises hold with one deliberate exception: when every copy at the
+  claim's exact length is reserved for a relocation, the claim yields and
+  pairs against another interchangeable copy. The base multiset still
+  contains the claim's exact length, so under the content-first reading
+  the body is unchanged debt; what the report shows instead depends on
+  the copy the claim lands on. When that copy carries debt at the
+  reading's own level the claim reads grown; when it carries none the
+  claim reads new, and at the hard level that new blocks the merge. Both
+  readings are loud artifacts of the yield, not real growth or new debt,
+  and they are deliberate: the alternative would consume the relocation
+  source and block the move although the claims fit the pool. When the
+  claims genuinely outnumber the copies, continuity is contested and some
+  claim goes unanswered entirely, reading new for want of any baseline.
+  When the lengths do not line up one to one, say base [112, 132]
+  against head [122], the pairing cannot say which copy changed: growth
+  plus deletion and shrink plus deletion read the same, so the
+  shortest-prefix pairing is conservative but arbitrary about
   attribution and does not minimize displacement. Declaration order in
-  either tree decides nothing the verdict can observe: ties that
+  either tree decides nothing the hard verdict can observe: ties that
   measurement and relocation need leave open break on the base key, which
   is tree content, and copies identical in every structural property are
-  interchangeable by construction.
+  interchangeable by construction. The soft verdict has one exception:
+  when two same-body, same-length head claims differ only in a
+  `quality: allow` waiver, the residue pass breaks that head-side tie on
+  head index rather than content, so the pairing can depend on
+  declaration order and the soft count can flip. A waiver never accepts
+  a hard breach, so the hard verdict is unaffected.
 
 What it does not guarantee; each case errs loud:
 
@@ -248,12 +260,14 @@ What it does not guarantee; each case errs loud:
   split it.
 - Restructuring and editing in one change has no baseline: a rename with
   edits, or a move with edits whose name is not unique, is new.
-- A token-identical copy whose exact-length baseline is reserved for a
-  relocation pairs against another interchangeable copy instead, so it
-  can report grown although the length multiset did not change, or new
-  when the pool is genuinely contested. The pairing keeps the move's
-  continuity rather than the claim's exact baseline; the growth report
-  is the loud reading of an unchanged body, not new debt.
+- A token-identical copy whose exact-length copies are all reserved for
+  relocations pairs against another interchangeable copy instead: grown
+  when that copy carries debt at the reading's level, new when it
+  carries none, although the base multiset still contains the claim's
+  exact length. The pairing keeps the move's continuity rather than the
+  claim's exact baseline. Both readings are the loud reading of an
+  unchanged body, not new debt, and the new reading at the hard level
+  blocks the merge.
 - Adding a byte-identical copy of an over-limit body makes every copy of
   that body new, because nothing says which one is the copy.
 
