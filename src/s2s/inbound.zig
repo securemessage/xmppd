@@ -1314,7 +1314,7 @@ pub fn handleInboundWritable(daemon: *S2sDaemon, batch: *ChangeList, slot: usize
 }
 
 // ============================================================================
-// Outbound connection event handlers
+// Inbound DANE lookup and verification
 // ============================================================================
 
 /// Kick the async DANE lookup for an inbound S2S session after the
@@ -1587,7 +1587,7 @@ fn verifyInboundDane(daemon: *S2sDaemon, session: *S2sSession) bool {
 }
 
 // ============================================================================
-// IPC event handlers
+// Tests
 // ============================================================================
 
 fn connectInboundForTest(daemon: *S2sDaemon) !posix.fd_t {

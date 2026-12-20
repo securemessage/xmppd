@@ -313,7 +313,7 @@ pub const S2sDaemon = struct {
         return self.resolver.counterDump("s2s");
     }
 
-    pub noinline fn dumpResolverCounters(self: *const S2sDaemon) void {
+    noinline fn dumpResolverCounters(self: *const S2sDaemon) void {
         log.info("{f}", .{self.resolverCounterDump()});
         // The counters the X1 slices add are only useful if an operator can
         // read them; SIGUSR1 is the daemon's dump point.
@@ -603,7 +603,7 @@ pub const S2sDaemon = struct {
 
     /// Resolver kq fd reported pending events: drain them. Completion
     /// callbacks fire inside step and arm follow-up work through `batch`.
-    pub fn handleResolverEvent(self: *S2sDaemon, batch: *ChangeList) void {
+    fn handleResolverEvent(self: *S2sDaemon, batch: *ChangeList) void {
         self.batch = batch;
         self.resolver.step(0);
     }
@@ -842,7 +842,7 @@ pub const S2sDaemon = struct {
     /// EVFILT_TIMER demux: idents at CONNECT_DEADLINE_IDENT_BASE and
     /// above are per-target connect deadlines; lower idents are lifecycle
     /// timers (retry backoff, ADR-13) and must not reach the connect path.
-    pub fn handleTimerEvent(self: *S2sDaemon, batch: *ChangeList, ident: usize) void {
+    fn handleTimerEvent(self: *S2sDaemon, batch: *ChangeList, ident: usize) void {
         if (ident == LISTENER_RESUME_IDENT) {
             self.resumeListener(batch);
             return;
@@ -1256,7 +1256,7 @@ pub const S2sDaemon = struct {
 
     /// Re-arm write interest on every IPC lane that still holds unsent
     /// bytes. Runs on the iteration after a lost arm.
-    pub fn rearmIpcWrites(self: *S2sDaemon, batch: *ChangeList) void {
+    fn rearmIpcWrites(self: *S2sDaemon, batch: *ChangeList) void {
         var idx: usize = 0;
         while (idx < ipc_server_mod.MAX_IPC_CLIENTS) : (idx += 1) {
             const client = self.ipc.getClient(idx) orelse continue;
@@ -1530,7 +1530,7 @@ fn parseIPv4(address: []const u8) ?u32 {
 /// Poll timeout for one loop pass. While a write-arm retry is owed the loop
 /// must come back immediately: the re-arm runs after `batch.reset()` and a
 /// blocking wait would park it until an unrelated event arrives.
-pub fn pollTimeoutMs(retry_owed: bool) ?u32 {
+fn pollTimeoutMs(retry_owed: bool) ?u32 {
     return if (retry_owed) 0 else null;
 }
 
@@ -2858,10 +2858,6 @@ test "S2sDaemon: a timer ident below the deadline base never reaches the connect
     try std.testing.expect(daemon.pool.connections.get("them.example") == conn);
     try std.testing.expect(conn.retry_ident != 0);
 }
-
-// ============================================================================
-// lib/conf loading tests (X4 part 2a, ADR-9)
-// ============================================================================
 
 test "S2sDaemon: a pending write-arm retry makes the next poll non-blocking" {
     try std.testing.expectEqual(@as(?u32, 0), pollTimeoutMs(true));
