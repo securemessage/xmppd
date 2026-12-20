@@ -30,7 +30,7 @@ line-count rule of thumb:
 |---|---|
 | [TigerStyle](https://github.com/tigerbeetle/tigerbeetle/blob/main/docs/TIGER_STYLE.md) (TigerBeetle, Zig) | Hard limit of 70 lines per function and 100 columns per line; no file-size limit. Keep control flow and state changes in the parent function ("push ifs up and fors down"); declare variables in the smallest scope; put the important things first in a file |
 | [NASA/JPL Power of Ten](http://spinroot.com/p10/rule4.html), rule 4 | About 60 lines per function (50 to 100), counted after stripping comments and blank lines |
-| [Linux kernel coding style](https://www.kernel.org/doc/html/latest/process/coding-style.html), sections 1, 2 and 6 | Functions of one or two screens that do one thing; 5 to 10 local variables; more than 3 levels of indentation means the function needs restructuring; user-visible strings are never split. (Its "a long but simple `switch` is acceptable" is not adopted here: the gate grants no shape exception) |
+| [Linux kernel coding style](https://www.kernel.org/doc/html/latest/process/coding-style.html), sections 1, 2 and 6 | Functions of one or two screens that do one thing; 5 to 10 local variables; more than 3 levels of indentation means the function needs restructuring; user-visible strings are never split. (Its "a long but simple `switch` is acceptable" is not adopted here: every measured function is graded the same) |
 | [matklad, "Size Matters"](https://matklad.github.io/2025/11/28/size-matters.html) (2025-11-28) | File size is not the measure. Split by cohesion: a module should be large relative to its interface. Function length is bounded by what fits on one screen, about 60 to 70 lines |
 | [Zig style guide](https://ziglang.org/documentation/master/#Style-Guide) | Naming: no `Value`, `Data`, `Context`, `Manager`, `State`, `utils` or `misc` in names; no redundant segments in fully qualified names |
 
@@ -43,7 +43,8 @@ the xmppd specifics and the measurements.
 - **Length: at most 70 code lines.** Code lines are lines that hold code:
   comments, doc comments and blank lines do not count, and test blocks are
   measured separately. A function that returns `type` is a type constructor, so
-  its methods are measured, not the whole body.
+  its methods are measured, not the whole body, and a function declared inside
+  a test block is not measured at all.
 - **Shape:** few parameters, a simple return type, and the work in the body. The
   parent function keeps the `if`/`switch` decisions and the mutable state;
   helpers compute and return what should change. A function that mostly passes
@@ -377,17 +378,19 @@ verdict entirely:
   pool offers and they read new with it.
 
 In practice: a move without edits keeps the function's continuity through
-channel 2 wherever it lands in a measured file (an exempt head copy is
-never measured, so channel 2 never runs for it), as long as the unmatched
-measured copies of its body do not outnumber the unclaimed base copies;
-when they outnumber, because a measured edit claimed base copies of the
-body or an addition swelled them, the move reads new like any addition. A
-move with edits keeps it through channel 3 under the conditions listed
-there, or through channel 2 when the edited body is one the pool can still
-place. Moving it into an occupied identity is instead an edit of that
-identity and is compared against it. The file the code lands in is still
-measured as a file, so a move can cross a file size limit even when every
-function in it keeps its baseline.
+channel 2 wherever it lands as a measured copy (a copy landing inside an
+exempt file, a test declaration or a generated path is never measured, so
+channel 2 never runs for it), as long as the unmatched measured copies of its body
+do not outnumber the unclaimed base copies; when they outnumber, because a
+measured edit claimed base copies of the body, an addition swelled them or
+the base copy was never measured inside a test declaration or a generated
+path, the move reads new like any addition. A move with edits keeps it
+through channel 3 under the conditions listed there, or through channel 2
+when the edited body is one the pool can still place. Moving it into an
+occupied identity is instead an edit of that identity and is compared
+against it. The file the code lands in is still measured as a file, so a
+move can cross a file size limit even when every function in it keeps its
+baseline.
 
 A file that does not parse fails both jobs, because nothing in it was
 measured. A root or file that cannot be read stops the run instead of
