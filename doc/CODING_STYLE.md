@@ -187,15 +187,20 @@ A head function is matched to its baseline by the first channel that fires:
    lengths is unchanged debt wherever the copies sit, and what remains
    pairs in length order on both sides. The copies a relocation can still
    use are consumed last, within one length in the exact pairing and
-   across all lengths in the residue pairing: where the content claims
-   and the relocation claims together fit in the pool, no copy consumed
-   here can block channel 3. Where they genuinely outnumber the pool,
-   continuity is contested and some claim must go unanswered; which one
-   is decided by the pass that consumes the copy, ordering by relocation
-   need, then affinity to the head copy or measured length, then the base
-   key, deterministic in the tree content but otherwise arbitrary, and
-   the losing relocation is new. Keys play no part in the pairing itself,
-   so this is the one channel that reaches unproven declarations.
+   across all lengths in the residue pairing, and when every copy at the
+   claim's exact length is one a relocation needs while an interchangeable
+   copy remains anywhere in the pool, the exact pairing leaves the claim
+   unanswered entirely, so the residue pairing places it against a copy
+   of another length and the relocation keeps its source: where the
+   content claims and the relocation claims together fit in the pool, no
+   copy consumed here can block channel 3. Where they genuinely
+   outnumber the pool, continuity is contested and some claim must go
+   unanswered; which one is decided by the pass that consumes the copy,
+   ordering by relocation need, then affinity to the head copy or
+   measured length, then the base key, deterministic in the tree content
+   but otherwise arbitrary, and the losing relocation is new. Keys play
+   no part in the pairing itself, so this is the one channel that reaches
+   unproven declarations.
 3. **Relocation by unique name**: proven on both sides, the name occurs
    once in each tree, the source was not claimed and its key is gone from
    the head tree, and the source's exact bytes do not survive in more than
@@ -218,15 +223,22 @@ What the hard gate guarantees:
   moves, inserted siblings, reordering, renumbered ordinals and duplicated
   bodies included. It is not grown by reordering either, even when copies
   of one body measure different lengths: pairing is by measured length, so
-  only a change in the length multiset itself can report growth. When the
-  lengths do not line up one to one, say base [112, 132] against head
-  [122], the pairing cannot say which copy changed: growth plus deletion
-  and shrink plus deletion read the same, so the shortest-prefix pairing
-  is conservative but arbitrary about attribution and does not minimize
-  displacement. Declaration order in either tree decides nothing the
-  verdict can observe: ties that measurement and relocation need leave
-  open break on the base key, which is tree content, and copies identical
-  in every structural property are interchangeable by construction.
+  only a change in the length multiset itself can report growth. One
+  exception is deliberate: when the copy measuring the claim's exact
+  length is reserved for a relocation, the claim yields to it and pairs
+  against another interchangeable copy, so it can read grown although the
+  length multiset did not change, or new when the pool is genuinely
+  contested. The alternative would consume the relocation source and
+  block the move although the claims fit the pool, so the gate errs loud
+  toward the growth. When the lengths do not line up one to one, say
+  base [112, 132] against head [122], the pairing cannot say which copy
+  changed: growth plus deletion and shrink plus deletion read the same,
+  so the shortest-prefix pairing is conservative but arbitrary about
+  attribution and does not minimize displacement. Declaration order in
+  either tree decides nothing the verdict can observe: ties that
+  measurement and relocation need leave open break on the base key, which
+  is tree content, and copies identical in every structural property are
+  interchangeable by construction.
 
 What it does not guarantee; each case errs loud:
 
@@ -236,6 +248,12 @@ What it does not guarantee; each case errs loud:
   split it.
 - Restructuring and editing in one change has no baseline: a rename with
   edits, or a move with edits whose name is not unique, is new.
+- A token-identical copy whose exact-length baseline is reserved for a
+  relocation pairs against another interchangeable copy instead, so it
+  can report grown although the length multiset did not change, or new
+  when the pool is genuinely contested. The pairing keeps the move's
+  continuity rather than the claim's exact baseline; the growth report
+  is the loud reading of an unchanged body, not new debt.
 - Adding a byte-identical copy of an over-limit body makes every copy of
   that body new, because nothing says which one is the copy.
 

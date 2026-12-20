@@ -2159,8 +2159,8 @@ test "contract: exact-length claims yield to two relocations over one pool, both
     // either variant however the base orders its declarations. At 112 the
     // claim's residue pairing is a shrink and nothing triggers; at 120
     // the only copy no relocation needs measures 116, so the claim reads
-    // grown against it: real debt the multiset cannot place, not a
-    // blocked relocation.
+    // grown against it: the loud artifact of the yield on an unchanged
+    // length multiset, not a blocked relocation.
     for ([2]bool{ true, false }) |a_first| {
         for ([2]usize{ 0, 8 }) |head_splits| {
             var arena_state = std.heap.ArenaAllocator.init(testing.allocator);
@@ -2187,5 +2187,122 @@ test "contract: exact-length claims yield to two relocations over one pool, both
             try testing.expectEqual(@as(u32, if (head_splits == 8) 1 else 0), grown);
             try testing.expectEqual(@as(u32, if (head_splits == 8) 1 else 0), verdict(findings).hard);
         }
+    }
+}
+
+/// The review-1280 reserved-baseline constructions: base f.zig declares
+/// proven A.step (filler + needed_splits + 2 lines) and B.step (filler +
+/// 2 lines) over one token stream, in switchable order. The head keeps
+/// one token-identical copy inside a conditional container measured
+/// exactly to the needed copy's length and relocates A.step to g.zig
+/// with a token edit at moved_filler + 2 lines. The claim's only
+/// exact-length baseline is the relocation source, so the documented
+/// exception decides the outcome: the claim yields, pairs against the
+/// copy no relocation needs, and the move keeps its continuity.
+fn reservedBaselineTrees(arena: Allocator, a_first: bool, filler: usize, needed_splits: usize, moved_filler: usize) !TieTrees {
+    const a_part = try plainContainerLayout(arena, "A", filler, needed_splits, 0);
+    const b_part = try plainContainerLayout(arena, "B", filler, 0, 0);
+    const base_src = if (a_first)
+        try std.fmt.allocPrint(arena, "{s}{s}", .{ a_part, b_part })
+    else
+        try std.fmt.allocPrint(arena, "{s}{s}", .{ b_part, a_part });
+    const survivor = try conditionalContainerLayout(arena, "C", filler, needed_splits, 0);
+    const moved = try plainContainerLayout(arena, "A", moved_filler, 0, 1);
+    return analyzeTieTrees(arena, base_src, survivor, moved);
+}
+
+test "contract: a claim displaced by a relocation reads grown against the shorter copy, both orders" {
+    // Needed 172, free 112, claim exactly 172, the move shrinks to 42.
+    // The claim yields its exact-length baseline to the relocation and
+    // lands on the 112-line copy, so it reads grown 112 to 172 although
+    // the length multiset did not change: one hard trigger, the loud
+    // reading doc/CODING_STYLE.md documents, however the base orders its
+    // declarations. Before the yield the claim paired exact and nothing
+    // triggered at all while the relocation lost its source.
+    for ([2]bool{ true, false }) |a_first| {
+        var arena_state = std.heap.ArenaAllocator.init(testing.allocator);
+        defer arena_state.deinit();
+        const arena = arena_state.allocator();
+        const trees = try reservedBaselineTrees(arena, a_first, 110, 60, 40);
+        const findings = try compare(arena, trees.head, trees.base, .{}, &.{});
+        var grown: u32 = 0;
+        for (findings) |f| {
+            if (f.metric != .fn_lines) continue;
+            try testing.expect(f.status != .new);
+            if (f.status == .grown) {
+                try testing.expectEqual(@as(u32, 172), f.value);
+                try testing.expectEqual(@as(?u32, 112), f.base_value);
+                grown += 1;
+            }
+        }
+        try testing.expectEqual(@as(u32, 1), grown);
+        try testing.expectEqual(@as(u32, 1), verdict(findings).hard);
+    }
+}
+
+test "contract: a displaced claim is hard even when the move stays visible, both orders" {
+    // The same construction with the move shrinking to 90 lines, so the
+    // relocated copy is itself over the soft limit and observable: it
+    // must answer to its own 172-line baseline through the move while
+    // the displaced claim reads grown 112 to 172. Without the yield the
+    // only trigger is the sacrificed relocation, soft new at 90 lines.
+    for ([2]bool{ true, false }) |a_first| {
+        var arena_state = std.heap.ArenaAllocator.init(testing.allocator);
+        defer arena_state.deinit();
+        const arena = arena_state.allocator();
+        const trees = try reservedBaselineTrees(arena, a_first, 110, 60, 88);
+        const findings = try compare(arena, trees.head, trees.base, .{}, &.{});
+        var relocated: ?Finding = null;
+        var grown: u32 = 0;
+        for (findings) |f| {
+            if (f.metric != .fn_lines) continue;
+            try testing.expect(f.status != .new);
+            if (f.status == .grown) {
+                try testing.expectEqual(@as(u32, 172), f.value);
+                try testing.expectEqual(@as(?u32, 112), f.base_value);
+                grown += 1;
+            }
+            if (std.mem.eql(u8, f.path, "g.zig")) relocated = f;
+        }
+        try testing.expectEqual(@as(u32, 1), grown);
+        const hit = relocated orelse return error.TestUnexpectedResult;
+        try testing.expectEqual(Status.existing, hit.status);
+        try testing.expectEqual(@as(u32, 90), hit.value);
+        try testing.expectEqual(@as(?u32, 172), hit.base_value);
+        try testing.expectEqual(@as(u32, 1), verdict(findings).hard);
+    }
+}
+
+test "contract: a displaced claim reads new against a copy without debt, both orders" {
+    // Needed 118, free 60, claim exactly 118, the move grows to 150.
+    // The displaced claim lands on the 60-line copy, which carries no
+    // debt at all, so it reads new at the hard level; the relocation
+    // survives and reports the real growth 118 to 150 on top. Two hard
+    // triggers however the base orders its declarations; without the
+    // yield only the sacrificed relocation reports, one hard new at 150.
+    for ([2]bool{ true, false }) |a_first| {
+        var arena_state = std.heap.ArenaAllocator.init(testing.allocator);
+        defer arena_state.deinit();
+        const arena = arena_state.allocator();
+        const trees = try reservedBaselineTrees(arena, a_first, 58, 58, 148);
+        const findings = try compare(arena, trees.head, trees.base, .{}, &.{});
+        var relocated: ?Finding = null;
+        var hard_new: u32 = 0;
+        for (findings) |f| {
+            if (f.metric != .fn_lines) continue;
+            if (f.status == .new) {
+                try testing.expectEqual(Level.hard, f.level);
+                try testing.expectEqual(@as(u32, 118), f.value);
+                try testing.expectEqual(@as(?u32, 60), f.base_value);
+                hard_new += 1;
+            }
+            if (std.mem.eql(u8, f.path, "g.zig")) relocated = f;
+        }
+        try testing.expectEqual(@as(u32, 1), hard_new);
+        const hit = relocated orelse return error.TestUnexpectedResult;
+        try testing.expectEqual(Status.grown, hit.status);
+        try testing.expectEqual(@as(u32, 150), hit.value);
+        try testing.expectEqual(@as(?u32, 118), hit.base_value);
+        try testing.expectEqual(@as(u32, 2), verdict(findings).hard);
     }
 }
