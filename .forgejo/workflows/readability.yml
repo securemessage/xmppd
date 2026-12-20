@@ -1,0 +1,60 @@
+# Readability gate (doc/CODING_STYLE.md, issue #120).
+#
+# Both jobs compare the change with the target branch and react only to what
+# the change made worse: a function, file or long-line count that crosses a
+# limit, or one already over a limit that grows. Existing debt never fails.
+#
+#   readability-hard  fails on a hard limit crossed. Make it a required check
+#                     in branch protection: it blocks the merge.
+#   readability-soft  fails on any limit crossed, soft included. Leave it NOT
+#                     required: the pull request shows it red but can merge.
+#                     It also posts or updates one comment on the pull request
+#                     listing the findings.
+#
+# Forgejo renders neither ::warning:: annotations nor a "passed with warnings"
+# state, so a red job and the comment are the signals.
+name: readability
+
+# Pull requests are checked by the pull_request event; pushes are checked only
+# on master, so a pull request push does not run both jobs twice.
+on:
+  push:
+    branches:
+      - master
+  pull_request:
+
+jobs:
+  readability-hard:
+    runs-on: FreeBSD
+    timeout-minutes: 20
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+      - name: Hard limits (blocking)
+        env:
+          READABILITY_BASE: ${{ github.event.pull_request.base.sha || github.event.before }}
+        run: sh test/quality/readability.sh hard
+
+  readability-soft:
+    runs-on: FreeBSD
+    timeout-minutes: 20
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+      # The comment poster is PHP with the openssl extension, provisioned on
+      # the runner; the job checks for it and never installs packages.
+      - name: Check php
+        run: |
+          command -v php || { echo "runner lacks php: provision php with the openssl extension"; exit 1; }
+          php -m | grep -qx openssl || { echo "runner php lacks the openssl extension"; exit 1; }
+          php --version
+      - name: Soft limits (loud, not blocking) and the pull request comment
+        env:
+          READABILITY_BASE: ${{ github.event.pull_request.base.sha || github.event.before }}
+          PR_NUMBER: ${{ github.event.pull_request.number }}
+          READABILITY_TOKEN: ${{ secrets.READABILITY_BOT_TOKEN }}
+          FORGEJO_TOKEN: ${{ github.token }}
+          RUN_URL: ${{ github.server_url }}/${{ github.repository }}/actions/runs/${{ github.run_number }}
+        run: sh test/quality/readability.sh soft

@@ -4,6 +4,8 @@
 //! other payload bytes are never rewritten. A plan with any collision or
 //! unpreparable localpart is rejected before the first write. Reapplication
 //! is idempotent: once every key is prepared, the next plan is empty.
+//!
+//! quality: exempt one-off offline migration (xmppctl migrate-precis), not daemon code
 
 const std = @import("std");
 const backend_mod = @import("backend");
