@@ -152,7 +152,7 @@ pub fn main() !void {
     log.info("xmppd-s2s starting host={s} port={d} listen_fd={any}", .{ host, port, listen_fd });
 
     var handshake_pool: handshake_pool_mod.Pool = undefined;
-    try startHandshakePool(&handshake_pool, allocator, v);
+    const lane_count = try initHandshakePool(&handshake_pool, allocator, v);
     defer handshake_pool.deinit();
 
     var daemon = try S2sDaemon.init(allocator, host);
@@ -175,6 +175,13 @@ pub fn main() !void {
     loadSystemTrustWarn(&daemon.tls_client_ctx_dane.?, "outbound DANE client");
     loadSystemTrustWarn(&daemon.tls_client_ctx_ca.?, "outbound PKIX client");
     loadSystemTrustWarn(&daemon.dane_verify_ctx.?, "inbound DANE verifier");
+
+    // The pool's threads share these contexts, and store loads race under
+    // threads: the pool starts only after every context is final.
+    try handshake_pool.start();
+    log.info("outbound TLS handshake pool: {d} lanes, {d} active + {d} queued per lane, timeout {d} ms", .{
+        lane_count, v.tls.handshake_concurrency, v.tls.handshake_queue, v.tls.handshake_timeout_ms,
+    });
 
     try openDaemonSockets(&daemon, listen_fd, port, address, core_socket);
 
@@ -260,14 +267,16 @@ fn configureDaemonTls(daemon: *S2sDaemon, cert_path: ?[:0]const u8, key_path: ?[
     };
 }
 
-/// Start the handshake pool lanes the daemon's outbound TLS handshakes
-/// run on. The pool object must not move once the lanes reference it,
-/// so the caller owns the storage.
-fn startHandshakePool(
+/// Initialize the handshake pool lanes the daemon's outbound TLS handshakes
+/// run on; start() runs in main only once the TLS contexts are final, since
+/// the lanes share them and store loads race under threads. The pool object
+/// must not move once the lanes reference it, so the caller owns the storage.
+/// Returns the lane count for the start log line.
+fn initHandshakePool(
     pool: *handshake_pool_mod.Pool,
     allocator: std.mem.Allocator,
     v: *const schema.Sections,
-) !void {
+) !usize {
     const lane_count = resolveHandshakeThreads(v);
     try pool.init(allocator, .{
         .workers = 1,
@@ -277,10 +286,7 @@ fn startHandshakePool(
         .timeout_ms = v.tls.handshake_timeout_ms,
     });
     errdefer pool.deinit();
-    try pool.start();
-    log.info("outbound TLS handshake pool: {d} lanes, {d} active + {d} queued per lane, timeout {d} ms", .{
-        lane_count, v.tls.handshake_concurrency, v.tls.handshake_queue, v.tls.handshake_timeout_ms,
-    });
+    return lane_count;
 }
 
 /// Open the daemon's sockets: the inbound S2S listener (inherited or
