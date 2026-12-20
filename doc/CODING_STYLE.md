@@ -180,8 +180,9 @@ A head function is matched to its baseline by the first channel that fires:
    donor is an edit of the function, not a move.
 2. **Exact content**: among the head functions channel 1 did not match and
    the base functions it did not claim, byte-identical bodies (same token
-   stream) pair one to one, as long as the head holds no more copies of
-   that body than the base. When it holds more, no copy pairs. Within one
+   stream) pair one to one, as long as the unmatched head copies of a body
+   do not outnumber the unclaimed base copies of it. When they outnumber,
+   no copy of that body pairs. Within one
    body the pairing is by measurement, never by position: copies over the
    same number of code lines pair first, so an unchanged multiset of
    lengths is unchanged debt wherever the copies sit, and what remains
@@ -209,8 +210,10 @@ A head function is matched to its baseline by the first channel that fires:
 
 Every unproven declaration is listed on every run as an **unproven
 identity** soft finding, one per file and display name, with the count in
-each tree and the source text of the construct that blocked the proof. A
-change that raises that count is a soft trigger.
+each tree and the source text of the construct that blocked the proof;
+for a key declared more than once the finding carries that declaration
+count in place of the source text. A change that raises the count is a
+soft trigger.
 
 What the hard gate guarantees:
 
@@ -295,8 +298,11 @@ What it does not guarantee; each case errs loud unless it says otherwise:
 - Adding a byte-identical copy of an over-limit body leaves every copy
   that pairs through the content channel without a baseline, because
   nothing says which one is the copy: all of them read new. Copies at
-  proven identities still answer to their own baselines, so adding the
-  copy beside a proven original reports only the addition.
+  proven identities still answer to their own baselines, so when the
+  base holds only the proven original the addition is the only copy
+  reported; when unproven copies of the same body already exist, the
+  addition leaves them outnumbering what the pool offers and they read
+  new with it.
 
 In practice: a move without edits keeps the function's continuity through
 channel 2 wherever it lands; a move with edits keeps it through channel 3
