@@ -1185,11 +1185,11 @@ pub const Session = struct {
                 var sni_buf: [256]u8 = undefined;
                 const sni = domainZ(&sni_buf, self.domain);
                 const ctx = switch (path) {
-                    .dane => engine.clientDaneTlsContext() catch return error.TlsNotConfigured,
+                    .dane => engine.tls_ctx_dane orelse return error.TlsNotConfigured,
                     .pkix => if (self.tls_policy == .none)
                         engine.tls_ctx orelse return error.TlsNotConfigured
                     else
-                        engine.clientCaTlsContext() catch return error.TlsNotConfigured,
+                        engine.tls_ctx_ca orelse return error.TlsNotConfigured,
                     .failed => return error.TlsInitFailed,
                 };
                 self.mark(.tls_start);

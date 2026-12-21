@@ -361,12 +361,13 @@ pub const Engine = struct {
     resolver_public: dns_async.AtomicCounters = .{},
 
     tls_ctx: ?ssl.SslContext = null,
-    /// PKIX-verifying client context (lazy): system CA store, per-connection
-    /// hostname check. Fallback when DANE brought no TLSA records (T202).
+    /// PKIX-verifying client context, built and trust-loaded in init so the
+    /// loop never loads the store: system CA store, per-connection hostname
+    /// check. Fallback when DANE brought no TLSA records (T202).
     tls_ctx_ca: ?ssl.SslContext = null,
-    /// DANE-verifying client context (lazy): SSL_VERIFY_PEER. The store
-    /// authenticates only TLSA usages 0 and 1; usages 2 and 3 anchor on
-    /// TLSA-matched certificates only.
+    /// DANE-verifying client context, built and trust-loaded in init:
+    /// SSL_VERIFY_PEER. The store authenticates only TLSA usages 0 and 1;
+    /// usages 2 and 3 anchor on TLSA-matched certificates only.
     tls_ctx_dane: ?ssl.SslContext = null,
     /// Server-authentication policy seeded into each new session
     /// (dane_first default; lab rigs set .none — see xmppc.zig).
@@ -609,6 +610,17 @@ pub const Engine = struct {
         // here, off the event loop, so a first session's launchSession
         // never does file I/O inline.
         self.resolver = Resolver.init(allocator);
+        // The verified client contexts load the system trust store, which
+        // walks the CA certificate directory: build and load them here,
+        // off the event loop, so a first session's begin_tls never stalls
+        // every session on the engine (same rule as the resolver above;
+        // usages 2 and 3 never consult the store but share the loop). A
+        // creation failure leaves the context null, and verified sessions
+        // fail per-session exactly as a TLS misconfiguration does.
+        self.tls_ctx_ca = ssl.SslContext.initClientVerified() catch null;
+        if (self.tls_ctx_ca) |*ctx| loadSystemTrustWarn(ctx, "PKIX client");
+        self.tls_ctx_dane = ssl.SslContext.initClientDane() catch null;
+        if (self.tls_ctx_dane) |*ctx| loadSystemTrustWarn(ctx, "DANE client");
         return self;
     }
 
@@ -866,29 +878,6 @@ pub const Engine = struct {
         if (self.tls_ctx) |_| return;
         self.tls_ctx = ssl.SslContext.initClient() catch return error.TlsInit;
         if (!(ktls orelse false)) self.tls_ctx.?.disableKtls();
-    }
-
-    /// PKIX-verifying client context (lazy init): system CA trust store.
-    /// Sessions use it when their policy requires verification but the
-    /// resolution brought no TLSA records (T202 fallback order).
-    pub fn clientCaTlsContext(self: *Engine) !ssl.SslContext {
-        if (self.tls_ctx_ca == null) {
-            self.tls_ctx_ca = ssl.SslContext.initClientVerified() catch return error.TlsInit;
-            loadSystemTrustWarn(&self.tls_ctx_ca.?, "PKIX client");
-        }
-        return self.tls_ctx_ca.?;
-    }
-
-    /// DANE-verifying client context (lazy). Sessions use it whenever the
-    /// resolution brought usable TLSA records for the target. The trust
-    /// store is loaded for TLSA usages 0 and 1; usages 2 and 3 never take
-    /// an anchor from it (T202).
-    pub fn clientDaneTlsContext(self: *Engine) !ssl.SslContext {
-        if (self.tls_ctx_dane == null) {
-            self.tls_ctx_dane = ssl.SslContext.initClientDane() catch return error.TlsInit;
-            loadSystemTrustWarn(&self.tls_ctx_dane.?, "DANE client");
-        }
-        return self.tls_ctx_dane.?;
     }
 
     pub fn sessionCount(self: *const Engine) usize {
@@ -2371,6 +2360,18 @@ test "engine: the resolver is built at init, never on the loop" {
     var eng = try Engine.init(alloc);
     defer eng.deinit();
     try std.testing.expect(eng.resolver != null);
+}
+
+test "engine: the verified TLS contexts are trust-loaded at init, never on the loop" {
+    // The system trust store load walks the CA certificate directory;
+    // doing it in Engine.init keeps that file I/O off the event loop for
+    // every later begin_tls, so a first verified session cannot stall the
+    // sessions that never consult the store (same rule as the resolver).
+    const alloc = std.testing.allocator;
+    var eng = try Engine.init(alloc);
+    defer eng.deinit();
+    try std.testing.expect(eng.tls_ctx_ca != null);
+    try std.testing.expect(eng.tls_ctx_dane != null);
 }
 
 test "engine: a full slot map releases the prepared session (T283)" {
