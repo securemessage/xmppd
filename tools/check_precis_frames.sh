@@ -23,7 +23,38 @@ parse_frame_hex() {
     hex=$(printf '%s\n' "$prologue" | sed -n -E 's/.*subq?[[:space:]]+\$0x([0-9a-fA-F]+),[[:space:]]*%rsp.*/\1/p' | head -n 1)
     if [ -z "$hex" ]; then
         # Large frames use __zig_probe_stack: movl $N,%eax; call probe; subq %rax,%rsp.
-        hex=$(printf '%s\n' "$prologue" | sed -n -E 's/.*movl?[[:space:]]+\$0x([0-9a-fA-F]+),[[:space:]]*%eax.*/\1/p' | head -n 1)
+        # Only the full sequence proves the immediate is a frame size: the move
+        # must load %eax before the probe call, and the subtraction must consume
+        # %rax into %rsp after it. A bare move into %eax is not a frame size.
+        hex=$(printf '%s\n' "$prologue" | awk '
+            function imm_hex(line,    n, parts, i, tok) {
+                n = split(line, parts, /[ \t,]+/)
+                for (i = 1; i <= n; i++) {
+                    if (parts[i] ~ /^\$0x[0-9a-fA-F]+$/) {
+                        tok = parts[i]
+                        sub(/^\$0x/, "", tok)
+                        return tok
+                    }
+                }
+                return ""
+            }
+            /[ \t]movl?[ \t]+\$0x[0-9a-fA-F]+,[ \t]*%eax/ {
+                cand = imm_hex($0)
+                probe_seen = 0
+                next
+            }
+            /callq?[ \t]+[^ \t]+[ \t]*<__zig_probe_stack>/ {
+                if (cand != "") probe_seen = 1
+                next
+            }
+            /[ \t]subq?[ \t]+%rax,[ \t]*%rsp/ {
+                if (cand != "" && probe_seen) {
+                    printf "%s", cand
+                    exit
+                }
+                next
+            }
+        ')
     fi
     printf '%s' "$hex"
 }
@@ -32,7 +63,9 @@ check_symbol_impl() {
     binary=$1
     symbol=$2
     required=$3
-    prologue=$(objdump -d --demangle "$binary" | sed -n "/<${symbol}>:/,+12p")
+    # objdump separates functions with a blank line; cap the window there so a
+    # short function never borrows the next function's frame adjustment.
+    prologue=$(objdump -d --demangle "$binary" | sed -n "/<${symbol}>:/,+12p" | sed '/^$/q')
     if [ -z "$prologue" ]; then
         if [ "$required" -eq 1 ]; then
             echo "missing required symbol: $symbol in $binary" >&2
@@ -107,6 +140,12 @@ if [ "$self_test" -eq 1 ]; then
         10f0
     expect_parse "frameless prologue yields nothing" \
         "$(printf '  201610: 55                            \tpushq\t%%rbp\n  201611: 48 89 e5                      \tmovq\t%%rsp, %%rbp\n  20162b: c3                            \tretq')" \
+        ""
+    expect_parse "non-probe move into eax yields nothing" \
+        "$(printf '  201614: b8 40 00 00 00               \tmovl\t$0x40, %%eax\n  201619: 48 29 cc                      \tsubq\t%%rcx, %%rsp')" \
+        ""
+    expect_parse "probe call without rax consumption yields nothing" \
+        "$(printf '  14b6ac4: b8 f0 10 00 00               \tmovl\t$0x10f0, %%eax           # imm = 0x10F0\n  14b6ac9: e8 22 c3 58 00               \tcallq\t0x1a42df0 <__zig_probe_stack>\n  14b6ace: 48 29 cc                      \tsubq\t%%rcx, %%rsp')" \
         ""
     exit 0
 fi
