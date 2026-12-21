@@ -782,6 +782,30 @@ fn sendOutboundDialbackKey(
     log.info("outbound dialback key sent to {s}", .{conn.remote_domain});
 }
 
+/// Verify against traditional trust anchors with the module's identifiers,
+/// then drop the DANE state: nothing asserts DANE for this peer, so the
+/// post-handshake record reads as no-records (dialback decides). Shared by
+/// the published-but-unusable RRset path and the path where OpenSSL
+/// rejected every record the module's filter kept. Returns false when the
+/// fallback could not be applied; the connection is then failed and closed.
+fn applyOutboundPkixFallback(
+    daemon: *S2sDaemon,
+    batch: *ChangeList,
+    slot: usize,
+    conn: *OutboundConnection,
+    tls_conn: *SslConn,
+    state: *ssl.DaneState,
+) bool {
+    tls_conn.applyPkixFallback(state) catch {
+        log.err("outbound {s}: cannot apply the PKIX fallback", .{conn.remote_domain});
+        conn.fail("dane-arm-failed");
+        daemon.closeOutbound(batch, slot);
+        return false;
+    };
+    conn.dropDaneState();
+    return true;
+}
+
 /// Start an outbound TLS handshake using the client context.
 ///
 /// The TLSA outcome is already known from the async resolution (the target
@@ -861,27 +885,12 @@ fn startOutboundTls(daemon: *S2sDaemon, batch: *ChangeList, slot: usize, conn: *
                 // traditional trust anchors: exactly the PKIX fallback the
                 // core-unusable path below applies. Treat it the same, or
                 // the plain-CA outcome would be recorded as a DANE peer.
-                tls.conn.applyPkixFallback(state) catch {
-                    log.err("outbound {s}: cannot apply the PKIX fallback", .{conn.remote_domain});
-                    conn.fail("dane-arm-failed");
-                    daemon.closeOutbound(batch, slot);
-                    return;
-                };
-                conn.dropDaneState();
+                if (!applyOutboundPkixFallback(daemon, batch, slot, conn, &tls.conn, state)) return;
             }
         } else {
             // Published but unusable RRset: PKIX against the system store,
             // with the module's identifiers so a subject CN never matches.
-            tls.conn.applyPkixFallback(state) catch {
-                log.err("outbound {s}: cannot apply the PKIX fallback", .{conn.remote_domain});
-                conn.fail("dane-arm-failed");
-                daemon.closeOutbound(batch, slot);
-                return;
-            };
-            // The identifiers now live on the SSL; nothing asserts DANE for
-            // this peer, so the state is dropped and the post-handshake
-            // record reads as no-records (dialback decides).
-            conn.dropDaneState();
+            if (!applyOutboundPkixFallback(daemon, batch, slot, conn, &tls.conn, state)) return;
         }
     }
 
@@ -1984,7 +1993,9 @@ test "S2sDaemon: a TLSA set OpenSSL cannot load records no-records, never a DANE
 
     var peer_done = false;
     const deadline = std.time.milliTimestamp() + 5000;
-    while (!peer_done and conn.tls_state != .established and !conn.isFailed() and std.time.milliTimestamp() < deadline) {
+    while (!peer_done and conn.tls_state != .established and !conn.isFailed() and
+        std.time.milliTimestamp() < deadline)
+    {
         if (!peer_done) {
             peer_done = (peer.doHandshake() catch break) == .complete;
         }

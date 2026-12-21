@@ -3258,6 +3258,19 @@ const FakeDns = struct {
         }
     }
 
+    /// A header-only answer echoing the question, qdcount 1 and every
+    /// other count 0: the truncated-over-UDP response and each canned
+    /// SERVFAIL share this shape, differing only in the flags.
+    fn headerOnlyResponse(out: []u8, pkt: []const u8, id: u16, flags: u16) usize {
+        std.mem.writeInt(u16, out[0..2], id, .big);
+        std.mem.writeInt(u16, out[2..4], flags, .big);
+        std.mem.writeInt(u16, out[4..6], 1, .big);
+        @memset(out[6..12], 0);
+        const qlen = pkt.len - 12;
+        @memcpy(out[12 .. 12 + qlen], pkt[12..]);
+        return 12 + qlen;
+    }
+
     /// Question-based canned answers: _xmpps SRV -> NODATA, _xmpp SRV ->
     /// SRV record for srv.test:15222, A -> 127.0.0.1, TLSA -> one record.
     /// When truncate_udp is armed the UDP path answers with TC set and no
@@ -3271,14 +3284,7 @@ const FakeDns = struct {
 
         if (self.truncate_udp.load(.monotonic) and self.tcp_recvd.load(.monotonic) == 0) {
             // Header-only truncated response.
-            const flags: u16 = 0x8180 | wire.FLAG_TC;
-            std.mem.writeInt(u16, out[0..2], id, .big);
-            std.mem.writeInt(u16, out[2..4], flags, .big);
-            std.mem.writeInt(u16, out[4..6], 1, .big);
-            @memset(out[6..12], 0);
-            const qlen = pkt.len - 12;
-            @memcpy(out[12 .. 12 + qlen], pkt[12..]);
-            return 12 + qlen;
+            return headerOnlyResponse(out, pkt, id, 0x8180 | wire.FLAG_TC);
         }
 
         var answers: std.ArrayList(u8) = .empty;
@@ -3300,24 +3306,12 @@ const FakeDns = struct {
             named_fail = std.mem.eql(u8, q.qname, fname);
         }
         if (is_addr_q and (family_fail or named_fail)) {
-            std.mem.writeInt(u16, out[0..2], id, .big);
-            std.mem.writeInt(u16, out[2..4], 0x8182, .big);
-            std.mem.writeInt(u16, out[4..6], 1, .big);
-            @memset(out[6..12], 0);
-            const qlen = pkt.len - 12;
-            @memcpy(out[12 .. 12 + qlen], pkt[12..]);
-            return 12 + qlen;
+            return headerOnlyResponse(out, pkt, id, 0x8182);
         }
         if (q.qtype == wire.TYPE_SRV and self.srv_tls_fail.load(.monotonic) and
             std.mem.startsWith(u8, q.qname, "_xmpps"))
         {
-            std.mem.writeInt(u16, out[0..2], id, .big);
-            std.mem.writeInt(u16, out[2..4], 0x8182, .big);
-            std.mem.writeInt(u16, out[4..6], 1, .big);
-            @memset(out[6..12], 0);
-            const qlen = pkt.len - 12;
-            @memcpy(out[12 .. 12 + qlen], pkt[12..]);
-            return 12 + qlen;
+            return headerOnlyResponse(out, pkt, id, 0x8182);
         }
         if (q.qtype == wire.TYPE_SRV) {
             const client_prefix = std.mem.startsWith(u8, q.qname, "_xmpps-client") or std.mem.startsWith(u8, q.qname, "_xmpp-client");
@@ -3407,13 +3401,7 @@ const FakeDns = struct {
         } else if (q.qtype == wire.TYPE_TLSA) {
             _ = self.tlsa_recvd.fetchAdd(1, .monotonic);
             if (self.tlsa_fail.load(.monotonic)) {
-                std.mem.writeInt(u16, out[0..2], id, .big);
-                std.mem.writeInt(u16, out[2..4], 0x8182, .big);
-                std.mem.writeInt(u16, out[4..6], 1, .big);
-                @memset(out[6..12], 0);
-                const qlen = pkt.len - 12;
-                @memcpy(out[12 .. 12 + qlen], pkt[12..]);
-                return 12 + qlen;
+                return headerOnlyResponse(out, pkt, id, 0x8182);
             }
             if (!self.tlsa_nodata.load(.monotonic)) {
                 ancount = 1;

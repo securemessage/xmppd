@@ -115,7 +115,10 @@ pub fn parseTlsaRdata(rdata: []const u8, alloc: std.mem.Allocator) !TlsaRecord {
 /// placeholder carries the module's Record.malformed field values, which
 /// its usability filter rejects, so the record can never take part in a
 /// match. Only allocation failure is an error.
-pub fn parseTlsaRdataOrMalformed(rdata: []const u8, alloc: std.mem.Allocator) error{OutOfMemory}!TlsaRecord {
+pub fn parseTlsaRdataOrMalformed(
+    rdata: []const u8,
+    alloc: std.mem.Allocator,
+) error{OutOfMemory}!TlsaRecord {
     const parsed = dane.parseRdata(rdata) catch {
         return .{
             .usage = @intFromEnum(dane.Record.malformed.usage),

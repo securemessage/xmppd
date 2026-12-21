@@ -2690,7 +2690,10 @@ test "S2sDaemon: a TLSA answer with only unparsable records is present as malfor
     try std.testing.expectEqual(dns_async.TlsaStatus.present, in1.session.dane_tlsa_status);
     try std.testing.expectEqual(@as(usize, 1), in1.session.dane_tlsa_records.len);
     try std.testing.expectEqual(@as(u8, 255), in1.session.dane_tlsa_records[0].usage);
-    try std.testing.expectEqual(@as(usize, 0), in1.session.dane_tlsa_records[0].association_data.len);
+    try std.testing.expectEqual(
+        @as(usize, 0),
+        in1.session.dane_tlsa_records[0].association_data.len,
+    );
 }
 
 test "S2sDaemon: a TLSA adoption that cannot allocate is lookup_failed" {

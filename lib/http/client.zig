@@ -892,17 +892,14 @@ fn handshakeTarget(
     const path_name: []const u8 = if (conn_wrap) |*cw| blk: {
         const v = cw.daneVerdict(dane_prepared, &dane_state.?);
         switch (v.outcome) {
-            // A fallback verdict (.verified with matched == null) means no
-            // TLSA record participated: OpenSSL accepted none of the set
-            // and validated against traditional anchors alone. That is the
-            // armed-handshake-proved-nothing case, not a DANE peer.
-            .verified => break :blk danePathName((v.matched orelse {
-                log.warn("https: {s}:{d} TLSA set held no usable record, refusing", .{ parsed.host, parsed.port });
-                return HttpError.TlsHandshakeFailed;
-            }).usage),
             // session.zig finishDane fails closed on both: a mismatch and
-            // an armed handshake that proved nothing.
-            .no_usable_records => {
+            // an armed handshake that proved nothing. The fallback verdict
+            // (.verified with matched == null) is the same case: OpenSSL
+            // accepted none of the set and validated against traditional
+            // anchors alone, so no TLSA record participated and the peer
+            // is not DANE-authenticated.
+            .verified, .no_usable_records => {
+                if (v.matched) |m| break :blk danePathName(m.usage);
                 log.warn("https: {s}:{d} TLSA set held no usable record, refusing", .{ parsed.host, parsed.port });
                 return HttpError.TlsHandshakeFailed;
             },
@@ -3710,7 +3707,11 @@ test "TLS: a TLSA record OpenSSL cannot load fails closed instead of claiming a 
     @memcpy(tlsa_rdata[3..], &spki);
 
     var port = std.atomic.Value(usize).init(0);
-    const th = try std.Thread.spawn(.{}, serveTlsResponses, .{ cert_path.ptr, key_path.ptr, &port });
+    const th = try std.Thread.spawn(
+        .{},
+        serveTlsResponses,
+        .{ cert_path.ptr, key_path.ptr, &port },
+    );
     defer th.join();
     const dl = std.time.milliTimestamp() + 3000;
     while (port.load(.acquire) == 0 and std.time.milliTimestamp() < dl) {

@@ -93,6 +93,26 @@ fn loadSystemTrustWarn(ctx: *SslContext, what: []const u8) void {
     };
 }
 
+/// Load the system trust store onto every shared context that verifies:
+/// the outbound DANE client, the outbound PKIX client and the inbound
+/// DANE verifier.
+fn loadDaemonTrustStores(daemon: *S2sDaemon) void {
+    loadSystemTrustWarn(&daemon.tls_client_ctx_dane.?, "outbound DANE client");
+    loadSystemTrustWarn(&daemon.tls_client_ctx_ca.?, "outbound PKIX client");
+    loadSystemTrustWarn(&daemon.dane_verify_ctx.?, "inbound DANE verifier");
+}
+
+/// Start the handshake pool lanes and log their shape. The pool's threads
+/// share the daemon's TLS contexts, and store loads race under threads:
+/// this runs only after every context is final.
+fn startHandshakePoolLanes(pool: *handshake_pool_mod.Pool, v: *const schema.Sections) !void {
+    try pool.start();
+    log.info("outbound TLS handshake pool: {d} lanes, {d} active + {d} queued per lane, timeout {d} ms", .{
+        pool.lanes.len,        v.tls.handshake_concurrency,
+        v.tls.handshake_queue, v.tls.handshake_timeout_ms,
+    });
+}
+
 pub fn main() !void {
     var root = root_allocator.Root.init();
     defer root.deinit();
@@ -152,7 +172,7 @@ pub fn main() !void {
     log.info("xmppd-s2s starting host={s} port={d} listen_fd={any}", .{ host, port, listen_fd });
 
     var handshake_pool: handshake_pool_mod.Pool = undefined;
-    const lane_count = try initHandshakePool(&handshake_pool, allocator, v);
+    try initHandshakePool(&handshake_pool, allocator, v);
     defer handshake_pool.deinit();
 
     var daemon = try S2sDaemon.init(allocator, host);
@@ -172,16 +192,8 @@ pub fn main() !void {
     // store; usages 2 and 3 never consult it. A host without CA
     // certificates keeps the daemon up with a loud warning rather than
     // failing startup: its usage 2/3 federation is unaffected.
-    loadSystemTrustWarn(&daemon.tls_client_ctx_dane.?, "outbound DANE client");
-    loadSystemTrustWarn(&daemon.tls_client_ctx_ca.?, "outbound PKIX client");
-    loadSystemTrustWarn(&daemon.dane_verify_ctx.?, "inbound DANE verifier");
-
-    // The pool's threads share these contexts, and store loads race under
-    // threads: the pool starts only after every context is final.
-    try handshake_pool.start();
-    log.info("outbound TLS handshake pool: {d} lanes, {d} active + {d} queued per lane, timeout {d} ms", .{
-        lane_count, v.tls.handshake_concurrency, v.tls.handshake_queue, v.tls.handshake_timeout_ms,
-    });
+    loadDaemonTrustStores(&daemon);
+    try startHandshakePoolLanes(&handshake_pool, v);
 
     try openDaemonSockets(&daemon, listen_fd, port, address, core_socket);
 
@@ -268,25 +280,22 @@ fn configureDaemonTls(daemon: *S2sDaemon, cert_path: ?[:0]const u8, key_path: ?[
 }
 
 /// Initialize the handshake pool lanes the daemon's outbound TLS handshakes
-/// run on; start() runs in main only once the TLS contexts are final, since
-/// the lanes share them and store loads race under threads. The pool object
-/// must not move once the lanes reference it, so the caller owns the storage.
-/// Returns the lane count for the start log line.
+/// run on; startHandshakePoolLanes starts them once the TLS contexts are
+/// final. The pool object must not move once the lanes reference it, so the
+/// caller owns the storage.
 fn initHandshakePool(
     pool: *handshake_pool_mod.Pool,
     allocator: std.mem.Allocator,
     v: *const schema.Sections,
-) !usize {
-    const lane_count = resolveHandshakeThreads(v);
+) !void {
     try pool.init(allocator, .{
         .workers = 1,
-        .threads = lane_count,
+        .threads = resolveHandshakeThreads(v),
         .active_per_thread = v.tls.handshake_concurrency,
         .queue_per_thread = v.tls.handshake_queue,
         .timeout_ms = v.tls.handshake_timeout_ms,
     });
     errdefer pool.deinit();
-    return lane_count;
 }
 
 /// Open the daemon's sockets: the inbound S2S listener (inherited or
