@@ -123,12 +123,34 @@ fn trustEnv(name: [*:0]const u8) ?[*:0]const u8 {
     return std.c.getenv(name);
 }
 
-/// `<8 hex digits>.<number>`; `<hash>.r<number>` is a CRL.
-fn isHashedCertificateName(name: []const u8) bool {
-    if (name.len < 10 or name[8] != '.') return false;
-    for (name[0..8]) |digit| if (!std.ascii.isHex(digit)) return false;
-    for (name[9..]) |digit| if (!std.ascii.isDigit(digit)) return false;
-    return true;
+/// One `<hash>.<n>` entry name in canonical form, parsed. The hash is the
+/// certificate subject hash the lazy lookup would probe with, lowercase hex
+/// exactly as openssl-rehash(1) writes it; the suffix is the decimal chain
+/// index. Uppercase hex digits and leading-zero suffixes are unreachable by
+/// the lookup's `%08lx.%d` construction, so they are not accepted here.
+const HashedEntryName = struct {
+    hash: u32,
+    suffix: u32,
+};
+
+fn parseHashedEntryName(name: []const u8) ?HashedEntryName {
+    if (name.len < 10 or name[8] != '.') return null;
+    var hash: u32 = 0;
+    for (name[0..8]) |digit| {
+        const value: u32 = switch (digit) {
+            '0'...'9' => digit - '0',
+            'a'...'f' => digit - 'a' + 10,
+            else => return null,
+        };
+        hash = hash * 16 + value;
+    }
+    const digits = name[9..];
+    if (digits.len > 1 and digits[0] == '0') return null;
+    for (digits) |digit| {
+        if (!std.ascii.isDigit(digit)) return null;
+    }
+    const suffix = std.fmt.parseInt(u32, digits, 10) catch return null;
+    return .{ .hash = hash, .suffix = suffix };
 }
 
 /// One TLSA record as the caller sees it: the fields of the DNSSEC RR that
@@ -470,10 +492,17 @@ pub const SslContext = struct {
         return file_loaded or dirs_loaded;
     }
 
-    /// Eagerly load every certificate of the hashed directories in the
-    /// openssl-rehash(1) layout: each `<hash>.<n>` entry loads into the
-    /// store now, so verification never consults the filesystem. Entries
-    /// that do not parse are skipped, the same outcome the lazy lookup
+    /// Eagerly load every reachable certificate of the hashed directories
+    /// in the openssl-rehash(1) layout, so verification never consults the
+    /// filesystem. Reachable is exactly what the lazy CApath lookup could
+    /// find, determined on OpenSSL 3.5.9: the lookup constructs
+    /// `%08lx.%d` names, so only lowercase canonical names exist for it;
+    /// the chain starts at `<hash>.0` and stops at the first missing
+    /// suffix, so entries behind a gap are unreachable; an entry that
+    /// exists but does not parse does not stop the chain; and a
+    /// certificate inside an entry is found only when the entry sits
+    /// under its own subject hash. Entries and certificates failing any
+    /// of these rules are skipped, the same outcome the lazy lookup
     /// reports for them at verification time.
     fn loadVerifyDirs(self: *SslContext, dirs: []const u8) bool {
         var loaded = false;
@@ -490,14 +519,49 @@ pub const SslContext = struct {
 
         var loaded = false;
         var entries = dir.iterate();
-        while (entries.next() catch null) |entry| {
-            if (!isHashedCertificateName(entry.name)) continue;
-            if (self.loadVerifyDirEntry(path, entry.name)) loaded = true;
+        while (true) {
+            const entry = entries.next() catch |err| {
+                const log = std.log.scoped(.ssl);
+                log.warn(
+                    "trust directory {s}: iteration failed ({}); anchors may be missing",
+                    .{ path, err },
+                );
+                break;
+            } orelse break;
+            const parsed = parseHashedEntryName(entry.name) orelse continue;
+            if (!suffixChainReachable(dir, entry.name[0..8], parsed.suffix)) continue;
+            if (self.loadVerifyDirEntry(path, entry.name, parsed.hash)) loaded = true;
         }
         return loaded;
     }
 
-    fn loadVerifyDirEntry(self: *SslContext, dir_path: []const u8, name: []const u8) bool {
+    /// True when every chain link below `suffix` exists: `<hash>.0`
+    /// through `<hash>.<suffix-1>`. Existence is all the lazy walk needs
+    /// to continue past a link, so unreadable or unparseable links still
+    /// make the later ones reachable, exactly as probed on OpenSSL 3.5.9.
+    fn suffixChainReachable(dir: std.fs.Dir, hash_hex: []const u8, suffix: u32) bool {
+        var buf: [32]u8 = undefined;
+        var index: u32 = 0;
+        while (index < suffix) : (index += 1) {
+            const link = std.fmt.bufPrint(&buf, "{s}.{d}", .{ hash_hex, index }) catch return false;
+            dir.access(link, .{}) catch return false;
+        }
+        return true;
+    }
+
+    /// Load one reachable entry, true when it supplied at least one
+    /// anchor. Only certificates whose own subject hash equals the
+    /// entry's hash are added: the lazy lookup reads an entry only when
+    /// probing that hash, so a certificate stored under any other name is
+    /// never found and must not be trusted here either. The entry's
+    /// certificates are reference-counted by the store on a successful
+    /// add and always released by this walk.
+    fn loadVerifyDirEntry(
+        self: *SslContext,
+        dir_path: []const u8,
+        name: []const u8,
+        want_hash: u32,
+    ) bool {
         var buf: [1024]u8 = undefined;
         const len = dir_path.len + 1 + name.len;
         if (len >= buf.len) return false;
@@ -505,7 +569,20 @@ pub const SslContext = struct {
         buf[dir_path.len] = '/';
         @memcpy(buf[dir_path.len + 1 ..][0..name.len], name);
         buf[len] = 0;
-        return c.SSL_CTX_load_verify_file(self.ctx, buf[0..len :0]) == 1;
+
+        const bio = c.BIO_new_file(buf[0..len :0], "r") orelse return false;
+        defer _ = c.BIO_free(bio);
+
+        var loaded = false;
+        const store = c.SSL_CTX_get_cert_store(self.ctx);
+        while (c.PEM_read_bio_X509(bio, null, null, null)) |cert| {
+            defer c.X509_free(cert);
+            if (c.X509_subject_name_hash(cert) != want_hash) continue;
+            // Duplicates report success without error on OpenSSL 3.x, so
+            // overlapping anchors cost nothing (probed on 3.5.9).
+            if (c.X509_STORE_add_cert(store, cert) == 1) loaded = true;
+        }
+        return loaded;
     }
 
     /// Add every CA certificate of one PEM bundle file to this context's
@@ -911,6 +988,67 @@ fn verifyLeafOnlyChain(ctx: *SslContext, leaf: *c.X509) bool {
     return c.X509_verify_cert(store_ctx) == 1;
 }
 
+/// Rig in `dir`: the CA and leaf of the shared fixture, plus the CA's
+/// subject hash in the lowercase hex form openssl-rehash(1) writes.
+/// Caller owns the returned slice.
+fn genRigWithHash(alloc: std.mem.Allocator, dir: std.fs.Dir) ![]u8 {
+    try test_support.genDaneTaRig(alloc, dir);
+    const argv = [_][]const u8{ "openssl", "x509", "-in", "ca.pem", "-noout", "-hash" };
+    const out = try test_support.capture(alloc, dir, &argv);
+    defer alloc.free(out);
+    return try alloc.dupe(u8, std.mem.trim(u8, out, &std.ascii.whitespace));
+}
+
+/// Write `contents` as `certs/<hash>.<suffix>` inside `dir`.
+fn writeHashedEntry(
+    alloc: std.mem.Allocator,
+    dir: std.fs.Dir,
+    hash: []const u8,
+    suffix: u32,
+    contents: []const u8,
+) !void {
+    const name = try std.fmt.allocPrint(alloc, "certs/{s}.{d}", .{ hash, suffix });
+    defer alloc.free(name);
+    try test_support.writeFile(dir, name, contents);
+}
+
+/// The absolute path of `dir`'s `certs` subdirectory. Caller owns the
+/// returned slice.
+fn certsPath(alloc: std.mem.Allocator, dir: std.fs.Dir) ![]u8 {
+    const base = try dir.realpathAlloc(alloc, ".");
+    defer alloc.free(base);
+    return try std.fmt.allocPrint(alloc, "{s}/certs", .{base});
+}
+
+/// Whether `dir`'s leaf verifies against the context's store when
+/// presented alone.
+fn leafVerifies(alloc: std.mem.Allocator, ctx: *SslContext, dir: std.fs.Dir) !bool {
+    const leaf_pem = try dir.readFileAlloc(alloc, "leaf.pem", 64 * 1024);
+    defer alloc.free(leaf_pem);
+    const leaf = pemCertForTest(leaf_pem) orelse return error.BadPemFixture;
+    defer c.X509_free(leaf);
+    return verifyLeafOnlyChain(ctx, leaf);
+}
+
+test "parseHashedEntryName accepts only the canonical lookup form" {
+    const parsed = parseHashedEntryName("63d66383.0") orelse return error.TestUnexpectedResult;
+    try std.testing.expectEqual(@as(u32, 0x63d66383), parsed.hash);
+    try std.testing.expectEqual(@as(u32, 0), parsed.suffix);
+    const later = parseHashedEntryName("63d66383.12") orelse return error.TestUnexpectedResult;
+    try std.testing.expectEqual(@as(u32, 12), later.suffix);
+
+    // Uppercase hex, leading-zero suffixes, CRL entries and non-digit
+    // suffixes are all names the lazy lookup never constructs, so they are
+    // unreachable and rejected here (probed on OpenSSL 3.5.9).
+    try std.testing.expect(parseHashedEntryName("63D66383.0") == null);
+    try std.testing.expect(parseHashedEntryName("63d66383.00") == null);
+    try std.testing.expect(parseHashedEntryName("63d66383.01") == null);
+    try std.testing.expect(parseHashedEntryName("63d66383.r0") == null);
+    try std.testing.expect(parseHashedEntryName("63d66383.x") == null);
+    try std.testing.expect(parseHashedEntryName("63d6638.0") == null);
+    try std.testing.expect(parseHashedEntryName("63d66383") == null);
+}
+
 test "SslContext: initServer fails with bad cert path" {
     const result = SslContext.initServer("/nonexistent/cert.pem", "/nonexistent/key.pem");
     try std.testing.expectError(SslError.CertLoadFailed, result);
@@ -998,47 +1136,31 @@ test "SslContext: hashed-directory anchors verify after the directory is gone" {
     var tmp = std.testing.tmpDir(.{});
     defer tmp.cleanup();
 
-    try test_support.genDaneTaRig(alloc, tmp.dir);
-
-    // The openssl-rehash layout: the CA certificate under its subject hash,
-    // the only shape the store walk picks up.
-    const hash_argv = [_][]const u8{ "openssl", "x509", "-in", "ca.pem", "-noout", "-hash" };
-    const hash_out = try test_support.capture(alloc, tmp.dir, &hash_argv);
-    defer alloc.free(hash_out);
-    const hash = std.mem.trim(u8, hash_out, &std.ascii.whitespace);
+    const hash = try genRigWithHash(alloc, tmp.dir);
+    defer alloc.free(hash);
     try tmp.dir.makeDir("certs");
-    const entry = try std.fmt.allocPrint(alloc, "certs/{s}.0", .{hash});
-    defer alloc.free(entry);
     const ca_pem = try tmp.dir.readFileAlloc(alloc, "ca.pem", 64 * 1024);
     defer alloc.free(ca_pem);
-    try test_support.writeFile(tmp.dir, entry, ca_pem);
+    try writeHashedEntry(alloc, tmp.dir, hash, 0, ca_pem);
 
-    const base = try tmp.dir.realpathAlloc(alloc, ".");
-    defer alloc.free(base);
-    const certs = try std.fmt.allocPrint(alloc, "{s}/certs", .{base});
+    const certs = try certsPath(alloc, tmp.dir);
     defer alloc.free(certs);
-
     var ctx = try SslContext.initDaneVerifier();
     defer ctx.deinit();
     try std.testing.expect(ctx.loadVerifyDirs(certs));
-
-    const leaf_pem = try tmp.dir.readFileAlloc(alloc, "leaf.pem", 64 * 1024);
-    defer alloc.free(leaf_pem);
-    const leaf = pemCertForTest(leaf_pem) orelse return error.BadPemFixture;
-    defer c.X509_free(leaf);
 
     // Nothing verifies before this point on purpose: a positive lookup
     // caches its anchor in memory, so a verification ahead of the deletion
     // would let even a lazy lookup pass the one after it. The chain builds
     // here only when the anchor was in memory from the start.
     try tmp.dir.deleteTree("certs");
-    try std.testing.expect(verifyLeafOnlyChain(&ctx, leaf));
+    try std.testing.expect(try leafVerifies(alloc, &ctx, tmp.dir));
 
     // Control: the same chain against an empty store cannot verify, so the
     // success above is the store and not a vacuous pass.
     var empty = try SslContext.initDaneVerifier();
     defer empty.deinit();
-    try std.testing.expect(!verifyLeafOnlyChain(&empty, leaf));
+    try std.testing.expect(!try leafVerifies(alloc, &empty, tmp.dir));
 }
 
 test "SslContext: hashed-directory loading skips entries that are not certificates" {
@@ -1061,4 +1183,167 @@ test "SslContext: hashed-directory loading skips entries that are not certificat
     var ctx = try SslContext.initDaneVerifier();
     defer ctx.deinit();
     try std.testing.expect(!ctx.loadVerifyDirs(certs));
+}
+
+test "SslContext: a hashed entry with no chain start is not imported" {
+    const alloc = std.testing.allocator;
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+
+    // `<hash>.1` with no `<hash>.0`: the lazy chain starts at suffix zero,
+    // so a missing zero makes every later suffix unreachable.
+    const hash = try genRigWithHash(alloc, tmp.dir);
+    defer alloc.free(hash);
+    try tmp.dir.makeDir("certs");
+    const ca_pem = try tmp.dir.readFileAlloc(alloc, "ca.pem", 64 * 1024);
+    defer alloc.free(ca_pem);
+    try writeHashedEntry(alloc, tmp.dir, hash, 1, ca_pem);
+
+    const certs = try certsPath(alloc, tmp.dir);
+    defer alloc.free(certs);
+    var ctx = try SslContext.initDaneVerifier();
+    defer ctx.deinit();
+    try std.testing.expect(!ctx.loadVerifyDirs(certs));
+    try std.testing.expect(!try leafVerifies(alloc, &ctx, tmp.dir));
+}
+
+test "SslContext: a hashed entry behind a suffix gap is not imported" {
+    const alloc = std.testing.allocator;
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+
+    // `<hash>.0` exists, `<hash>.1` does not, `<hash>.2` holds the CA: the
+    // lazy chain stops at the first missing suffix, so the valid entry
+    // behind the gap is unreachable.
+    const hash = try genRigWithHash(alloc, tmp.dir);
+    defer alloc.free(hash);
+    try tmp.dir.makeDir("certs");
+    const ca_pem = try tmp.dir.readFileAlloc(alloc, "ca.pem", 64 * 1024);
+    defer alloc.free(ca_pem);
+    try writeHashedEntry(alloc, tmp.dir, hash, 0, "not a certificate\n");
+    try writeHashedEntry(alloc, tmp.dir, hash, 2, ca_pem);
+
+    const certs = try certsPath(alloc, tmp.dir);
+    defer alloc.free(certs);
+    var ctx = try SslContext.initDaneVerifier();
+    defer ctx.deinit();
+    try std.testing.expect(!ctx.loadVerifyDirs(certs));
+    try std.testing.expect(!try leafVerifies(alloc, &ctx, tmp.dir));
+}
+
+test "SslContext: a certificate under a foreign hash is not imported" {
+    const alloc = std.testing.allocator;
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+
+    // The CA under deadbeef.0 while its subject hashes elsewhere: the lazy
+    // lookup only reads an entry when probing the entry's hash, so this
+    // certificate is never found and must not be trusted.
+    const hash = try genRigWithHash(alloc, tmp.dir);
+    defer alloc.free(hash);
+    try tmp.dir.makeDir("certs");
+    const ca_pem = try tmp.dir.readFileAlloc(alloc, "ca.pem", 64 * 1024);
+    defer alloc.free(ca_pem);
+    const foreign = if (std.mem.eql(u8, hash, "deadbeef")) "deadbee0" else "deadbeef";
+    try writeHashedEntry(alloc, tmp.dir, foreign, 0, ca_pem);
+
+    const certs = try certsPath(alloc, tmp.dir);
+    defer alloc.free(certs);
+    var ctx = try SslContext.initDaneVerifier();
+    defer ctx.deinit();
+    try std.testing.expect(!ctx.loadVerifyDirs(certs));
+    try std.testing.expect(!try leafVerifies(alloc, &ctx, tmp.dir));
+}
+
+test "SslContext: the suffix chain continues past an unparseable entry" {
+    const alloc = std.testing.allocator;
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+
+    // `<hash>.0` exists but is not a certificate: the lazy walk continues
+    // to `<hash>.1`, so the valid entry there is reachable. Existence, not
+    // parseability, carries the chain.
+    const hash = try genRigWithHash(alloc, tmp.dir);
+    defer alloc.free(hash);
+    try tmp.dir.makeDir("certs");
+    const ca_pem = try tmp.dir.readFileAlloc(alloc, "ca.pem", 64 * 1024);
+    defer alloc.free(ca_pem);
+    try writeHashedEntry(alloc, tmp.dir, hash, 0, "not a certificate\n");
+    try writeHashedEntry(alloc, tmp.dir, hash, 1, ca_pem);
+
+    const certs = try certsPath(alloc, tmp.dir);
+    defer alloc.free(certs);
+    var ctx = try SslContext.initDaneVerifier();
+    defer ctx.deinit();
+    try std.testing.expect(ctx.loadVerifyDirs(certs));
+    try std.testing.expect(try leafVerifies(alloc, &ctx, tmp.dir));
+}
+
+test "SslContext: a multi-certificate entry yields only its matching certificates" {
+    const alloc = std.testing.allocator;
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+
+    // One entry holding the CA behind a foreign certificate: the lazy
+    // lookup scans every certificate of an entry it reads, so the CA is
+    // reachable, but the foreign certificate is not trusted under this
+    // hash. Exactly one anchor lands in memory.
+    const hash = try genRigWithHash(alloc, tmp.dir);
+    defer alloc.free(hash);
+    try tmp.dir.makeDir("certs");
+    const ca_pem = try tmp.dir.readFileAlloc(alloc, "ca.pem", 64 * 1024);
+    defer alloc.free(ca_pem);
+    try tmp.dir.makeDir("foreign");
+    var foreign_dir = try tmp.dir.openDir("foreign", .{});
+    defer foreign_dir.close();
+    try test_support.genSelfSigned(alloc, foreign_dir);
+    const foreign = try foreign_dir.readFileAlloc(alloc, "cert.pem", 64 * 1024);
+    defer alloc.free(foreign);
+    const bundle = try std.fmt.allocPrint(alloc, "{s}{s}", .{ foreign, ca_pem });
+    defer alloc.free(bundle);
+    try writeHashedEntry(alloc, tmp.dir, hash, 0, bundle);
+
+    const certs = try certsPath(alloc, tmp.dir);
+    defer alloc.free(certs);
+    var ctx = try SslContext.initDaneVerifier();
+    defer ctx.deinit();
+    try std.testing.expect(ctx.loadVerifyDirs(certs));
+    try std.testing.expect(try leafVerifies(alloc, &ctx, tmp.dir));
+
+    const objects = c.X509_STORE_get0_objects(c.SSL_CTX_get_cert_store(ctx.ctx));
+    try std.testing.expectEqual(@as(c_int, 1), c.OPENSSL_sk_num(@ptrCast(objects)));
+}
+
+test "SslContext: a duplicate anchor still counts as loaded" {
+    const alloc = std.testing.allocator;
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+
+    // The certctl overlap shape: the same anchor in the bundle file and in
+    // the hashed directory. The directory walk adds nothing new, yet the
+    // anchor is in memory, so the directory counts as loaded exactly as
+    // SSL_CTX_load_verify_file would report it.
+    const hash = try genRigWithHash(alloc, tmp.dir);
+    defer alloc.free(hash);
+    try tmp.dir.makeDir("certs");
+    const ca_pem = try tmp.dir.readFileAlloc(alloc, "ca.pem", 64 * 1024);
+    defer alloc.free(ca_pem);
+    try writeHashedEntry(alloc, tmp.dir, hash, 0, ca_pem);
+    try writeHashedEntry(alloc, tmp.dir, hash, 1, ca_pem);
+
+    const certs = try certsPath(alloc, tmp.dir);
+    defer alloc.free(certs);
+    const base = try tmp.dir.realpathAlloc(alloc, ".");
+    defer alloc.free(base);
+    const ca_file = try std.fmt.allocPrint(alloc, "{s}/ca.pem", .{base});
+    defer alloc.free(ca_file);
+
+    var ctx = try SslContext.initDaneVerifier();
+    defer ctx.deinit();
+    try ctx.loadVerifyFile(ca_file);
+
+    // Every directory add now meets a certificate the store already holds.
+    // The walk still reports loaded, and verification uses the anchor.
+    try std.testing.expect(ctx.loadVerifyDirs(certs));
+    try std.testing.expect(try leafVerifies(alloc, &ctx, tmp.dir));
 }
