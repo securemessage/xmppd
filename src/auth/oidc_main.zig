@@ -293,11 +293,16 @@ pub fn main() !void {
     log.info("xmppd-auth-oidc shutdown complete", .{});
 }
 
-/// The OIDC store as configured, HTTPS client started. The trust
-/// probe's scratch derives from the daemon socket's own runtime
-/// directory; a socket path without a directory component leaves the
-/// probe to fail closed rather than writing anywhere the operator
-/// never chose.
+/// The probe scratch directory: the runtime directory of the socket
+/// the daemon actually binds, which is the OIDC-specific override when
+/// one is configured. A socket path without a directory component
+/// leaves the probe to fail closed rather than writing anywhere the
+/// operator never chose.
+fn oidcProbeDir(v: *const schema.Sections) []const u8 {
+    return std.fs.path.dirname(schema.oidcSocket(v)) orelse "";
+}
+
+/// The OIDC store as configured, HTTPS client started.
 fn initOidcStore(allocator: Allocator, v: *const schema.Sections) !OidcStore {
     var store = OidcStore.init(allocator, OidcConfig{
         .issuer = v.oidc.issuer,
@@ -312,7 +317,7 @@ fn initOidcStore(allocator: Allocator, v: *const schema.Sections) !OidcStore {
         .localpart_claim_prefix = v.oidc.localpart_claim_prefix,
         .localpart_auto_suffix = v.oidc.localpart_auto_suffix,
         .jwks_min_refresh_ms = v.oidc.jwks_min_refresh.ms,
-        .probe_dir = std.fs.path.dirname(v.auth.socket) orelse "",
+        .probe_dir = oidcProbeDir(v),
     });
     errdefer store.deinit();
     store.start() catch {
@@ -2853,6 +2858,29 @@ test "OIDC forwarded values beat the file and lose to CLI flags" {
     defer cli.deinit();
     try std.testing.expectEqualStrings("/cli/db", cli.values.server.db_path);
     try std.testing.expectEqualStrings("/cli.sock", schema.oidcSocket(&cli.values));
+}
+
+test "OIDC probe scratch follows the resolved socket override" {
+    const allocator = std.testing.allocator;
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const path = try writeTmpConfig(allocator, &tmp, "[auth]\nsocket = /run/auth/auth.sock\n");
+    defer allocator.free(path);
+    var diag: conf.Diag = .{};
+
+    var inherited = try schema.OidcLoader.load(allocator, .{
+        .path = path,
+        .conf_fd = (try conf.ConfFd.create("")).fd,
+    }, &diag);
+    defer inherited.deinit();
+    try std.testing.expectEqualStrings("/run/auth", oidcProbeDir(&inherited.values));
+
+    var overridden = try schema.OidcLoader.load(allocator, .{
+        .path = path,
+        .conf_fd = (try conf.ConfFd.create("--oidc.socket=/run/oidc/oidc.sock\n")).fd,
+    }, &diag);
+    defer overridden.deinit();
+    try std.testing.expectEqualStrings("/run/oidc", oidcProbeDir(&overridden.values));
 }
 
 test "OIDC aliases and shared auth maxima survive master forwarding" {

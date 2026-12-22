@@ -222,20 +222,27 @@ fn capathChainSemantics(scratch_dir: []const u8) error{CapathProbeFailed}!Capath
 
 /// Determine the chain-walk semantics of the linked OpenSSL by feeding
 /// its own lazy lookup discriminating fixtures in a private scratch
-/// tree, one directory per question:
+/// tree, one directory per question. Each directory carries two
+/// independent chains: the discriminant chain of the probe certificate
+/// and a control chain of the decoy certificate.
 ///
-/// - `ctl`: a foreign certificate at `<hash>.0` ahead of the probe
-///   certificate at `<hash>.1`. Every chain variant must find the
-///   issuer here, and finding it requires reading `.1`: when this
-///   control fails the probe itself is broken - a write or read fault,
-///   an injection - and no negative discriminant result means anything,
-///   so the probe reports failure instead of a classification.
-/// - `lf`: garbage at `<hash>.0` ahead of the probe certificate at
-///   `<hash>.1`. Found exactly when a load failure does not end the
-///   chain.
-/// - `bl`: a dangling symlink at `<hash>.0` ahead of the probe
-///   certificate at `<hash>.1`. Found exactly when a broken link does
-///   not end the chain.
+/// - discriminant `<hashA>.0` is garbage (`lf`) or a dangling symlink
+///   (`bl`), with the probe certificate at both `<hashA>.1` and
+///   `<hashA>.2`. Found exactly when the chain continues past the
+///   unusable start. The copy at `.2` is what a negative answer means:
+///   a library that continues past unusable entries treats an
+///   unreadable `.1` as one more entry to skip and still reaches `.2`,
+///   so a negative requires the chain genuinely ending at `.0` - or a
+///   read fault broad enough to hit every copy, which the control is
+///   there to refuse.
+/// - control `<hashB>.0` holds the probe certificate ahead of the decoy
+///   at `<hashB>.1`. The probe certificate never matches the decoy's
+///   issuer lookup, so every correct chain walk must read `<hashB>.1`
+///   to answer, in the same directory sweep as the discriminant. When
+///   the control does not find its issuer the directory is unreadable
+///   in practice - a write or read fault, an injection - and no
+///   negative discriminant from it means anything, so the probe fails
+///   instead of publishing a misclassification.
 ///
 /// The certificates are generated in memory (no fixed point in the
 /// filesystem matters) and the probe costs two EC key generations at
@@ -262,49 +269,75 @@ fn probeCapathChainSemantics(
     const root = root_buf[0..root_len];
     defer cleanupProbeTree(root);
 
-    const hash: u32 = @truncate(c.X509_subject_name_hash(xa));
     const pem_a = try pemEncodeProbeCert(xa);
     defer std.heap.c_allocator.free(pem_a);
     const pem_b = try pemEncodeProbeCert(xb);
     defer std.heap.c_allocator.free(pem_b);
 
-    try writeProbeFixtures(root, hash, pem_a, pem_b);
-    return classifyProbeResults(xa, root);
+    try writeProbeFixtures(root, xa, xb, pem_a, pem_b);
+    return classifyProbeResults(xa, xb, root);
 }
 
-/// Write the three discriminating fixture directories: `ctl` holds a
-/// foreign certificate at `<hash>.0` ahead of the probe certificate at
-/// `<hash>.1`, so every correct chain walk must read `.1` to answer;
-/// `lf` puts garbage at `<hash>.0`; `bl` a dangling symlink.
+/// The subject hash of one probe certificate, truncated to the 32 bits
+/// the rehash filename format uses.
+fn probeSubjectHash(x: *c.X509) u32 {
+    return @truncate(c.X509_subject_name_hash(x));
+}
+
+/// Write the two discriminating fixture directories, each holding the
+/// discriminant chain of the probe certificate beside the control chain
+/// of the decoy. `lf` puts garbage at the discriminant start, `bl` a
+/// dangling symlink.
 fn writeProbeFixtures(
     root: []const u8,
-    hash: u32,
+    xa: *c.X509,
+    xb: *c.X509,
     pem_a: []const u8,
     pem_b: []const u8,
 ) error{CapathProbeFailed}!void {
-    try writeProbeEntry(root, "ctl", hash, 0, pem_b);
-    try writeProbeEntry(root, "ctl", hash, 1, pem_a);
-    try writeProbeEntry(root, "lf", hash, 0, "not a certificate\n");
-    try writeProbeEntry(root, "lf", hash, 1, pem_a);
-    try writeProbeLink(root, "bl", hash);
-    try writeProbeEntry(root, "bl", hash, 1, pem_a);
+    const hash_a = probeSubjectHash(xa);
+    const hash_b = probeSubjectHash(xb);
+    for ([_][]const u8{ "lf", "bl" }) |sub| {
+        try writeProbeEntry(root, sub, hash_a, 1, pem_a);
+        try writeProbeEntry(root, sub, hash_a, 2, pem_a);
+        try writeProbeEntry(root, sub, hash_b, 0, pem_a);
+        try writeProbeEntry(root, sub, hash_b, 1, pem_b);
+    }
+    try writeProbeEntry(root, "lf", hash_a, 0, "not a certificate\n");
+    try writeProbeLink(root, "bl", hash_a);
 }
 
 /// Ask the linked library's lazy lookup the discriminating questions.
-/// The control must find the issuer through `.1` of its directory: when
-/// it does not, the probe itself is broken - a write or read fault, an
-/// injection - and no negative discriminant means anything, so the probe
-/// fails rather than publishing a misclassification.
+/// Each negative is accepted only with discriminator-specific evidence:
+/// the control chain of the same directory must find its issuer through
+/// `<hashB>.1`, proving the sweep read the directory's entries, or the
+/// negative is ambiguous - termination and read fault are indistinguishable -
+/// and the probe fails rather than publishing a misclassification.
 fn classifyProbeResults(
-    x: *c.X509,
+    xa: *c.X509,
+    xb: *c.X509,
     root: []const u8,
 ) error{CapathProbeFailed}!CapathChainSemantics {
-    if (!(try capathProbeLookupFindsIssuer(x, root, "ctl")))
-        return error.CapathProbeFailed;
+    const skip_broken_link = try probeDimension(xa, xb, root, "bl");
+    const skip_load_failure = try probeDimension(xa, xb, root, "lf");
     return .{
-        .skip_broken_link = try capathProbeLookupFindsIssuer(x, root, "bl"),
-        .skip_load_failure = try capathProbeLookupFindsIssuer(x, root, "lf"),
+        .skip_broken_link = skip_broken_link,
+        .skip_load_failure = skip_load_failure,
     };
+}
+
+/// One dimension of the probe: the discriminant lookup of the probe
+/// certificate in the named directory, exonerated by the control lookup
+/// of the decoy in the same directory.
+fn probeDimension(
+    xa: *c.X509,
+    xb: *c.X509,
+    root: []const u8,
+    sub: []const u8,
+) error{CapathProbeFailed}!bool {
+    if (!(try capathProbeLookupFindsIssuer(xb, root, sub)))
+        return error.CapathProbeFailed;
+    return capathProbeLookupFindsIssuer(xa, root, sub);
 }
 
 /// Remove the probe tree, reporting a removal failure instead of
@@ -563,15 +596,20 @@ const HashWalkState = struct {
 /// cannot be opened, holds no certificate or ends on a fatal error.
 /// Plain and TRUSTED blocks both read through the AUX reader, so trust
 /// and reject metadata survives on the objects.
-fn loadTrustBundle(store: *c.X509_STORE, path: [*:0]const u8) bool {
+fn loadTrustBundle(store: *c.X509_STORE, path: [*:0]const u8) error{OutOfMemory}!bool {
     const bio = c.BIO_new_file(path, "r") orelse return false;
     defer _ = c.BIO_free(bio);
 
     var certs: u32 = 0;
     while (c.PEM_read_bio_X509_AUX(bio, null, null, null)) |cert| {
         certs += 1;
-        // Duplicates report success without error on OpenSSL 3.x.
-        _ = c.X509_STORE_add_cert(store, cert);
+        // Duplicates report success without error on OpenSSL 3.x, so a
+        // failure here is genuine: the anchor did not reach the store,
+        // and reporting the file as loaded behind that is not an option.
+        if (c.X509_STORE_add_cert(store, cert) != 1) {
+            c.X509_free(cert);
+            return error.OutOfMemory;
+        }
         c.X509_free(cert);
     }
     if (certs == 0) return false;
@@ -667,8 +705,10 @@ fn walkHashChain(
 
     for (yields.items) |cert| {
         // Duplicates report success without error on OpenSSL 3.x, so
-        // overlapping anchors cost nothing (probed on 3.5.9).
-        _ = c.X509_STORE_add_cert(store, cert);
+        // overlapping anchors cost nothing (probed on 3.5.9) and a
+        // failure here is genuine: the certificate did not reach the
+        // store and the walk must not report it as inserted.
+        if (c.X509_STORE_add_cert(store, cert) != 1) return error.OutOfMemory;
     }
     return .{ .counted = counted, .yielded = yields.items.len > 0 };
 }
@@ -1185,7 +1225,7 @@ pub const SslContext = struct {
         _ = c.ERR_set_mark();
         defer _ = c.ERR_pop_to_mark();
 
-        const file_loaded = loadTrustBundle(staging, location.file);
+        const file_loaded = try loadTrustBundle(staging, location.file);
         const dirs = std.mem.span(location.dirs);
         const dirs_loaded = try loadVerifyDirs(staging, dirs, probe_dir, null);
         return file_loaded or dirs_loaded;
@@ -2522,6 +2562,42 @@ test "SslContext: the probed production path agrees with the cold lazy control" 
         const control = coldLazyControlVerify(base_z, leaf);
         try std.testing.expectEqual(control, production);
     }
+
+    // The cross-directory fatal case of the round-8 review: a wrong-key
+    // CA of the same subject retained before a fatal load error in one
+    // directory, the real CA in the next. Whether the first directory
+    // owns the hash depends on the probed semantics of the linked
+    // library, so the comparison itself is the pin: production and the
+    // cold lazy control must agree whatever that semantics is.
+    try genShadowCa(alloc, tmp.dir);
+    const wrong_pem = try tmp.dir.readFileAlloc(alloc, "shadow_ca.pem", 64 * 1024);
+    defer alloc.free(wrong_pem);
+    const malformed = "-----BEGIN CERTIFICATE-----\n!!!!\n-----END CERTIFICATE-----\n";
+    const fatal_zero = try std.fmt.allocPrint(alloc, "{s}{s}", .{ wrong_pem, malformed });
+    defer alloc.free(fatal_zero);
+    for ([_][]const u8{ "cfatal", "cgood" }) |name| try tmp.dir.makeDir(name);
+    var fatal_dir = try tmp.dir.openDir("cfatal", .{});
+    defer fatal_dir.close();
+    var good_dir = try tmp.dir.openDir("cgood", .{});
+    defer good_dir.close();
+    try writeEntryIn(alloc, fatal_dir, hash, 0, fatal_zero);
+    try writeEntryIn(alloc, fatal_dir, hash, 1, ca_pem);
+    try writeEntryIn(alloc, good_dir, hash, 0, ca_pem);
+    const fatal_base = try fatal_dir.realpathAlloc(alloc, ".");
+    defer alloc.free(fatal_base);
+    const good_base = try good_dir.realpathAlloc(alloc, ".");
+    defer alloc.free(good_base);
+    const both_dirs = try std.fmt.allocPrint(alloc, "{s}:{s}", .{ fatal_base, good_base });
+    defer alloc.free(both_dirs);
+    const both_z = try alloc.dupeZ(u8, both_dirs);
+    defer alloc.free(both_z);
+
+    var cross_ctx = try SslContext.initDaneVerifier();
+    defer cross_ctx.deinit();
+    _ = try loadDirsProbed(alloc, &cross_ctx, both_dirs, tmp.dir);
+    const cross_production = verifyLeafOnlyChain(&cross_ctx, leaf);
+    const cross_control = coldLazyControlVerify(both_z, leaf);
+    try std.testing.expectEqual(cross_control, cross_production);
 }
 
 test "SslContext: a failed probe after a bundle load commits nothing" {
