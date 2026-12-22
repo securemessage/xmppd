@@ -101,6 +101,36 @@ fn alwaysAcceptVerify(_: c_int, _: ?*c.X509_STORE_CTX) callconv(.c) c_int {
     return 1; // Always OK
 }
 
+/// Where one trust store lives: a PEM bundle and a list of directories in
+/// the hashed format of openssl-rehash(1), separated by the path delimiter.
+const TrustLocation = struct {
+    file: [*:0]const u8,
+    dirs: [*:0]const u8,
+};
+
+/// The certctl(8) store of the FreeBSD base system. OpenSSL from ports
+/// looks under /usr/local/openssl, which holds no CA certificate by
+/// default.
+const freebsd_trust_location: TrustLocation = .{
+    .file = "/etc/ssl/cert.pem",
+    .dirs = "/etc/ssl/certs",
+};
+
+/// The variable's value, or null when it is unset or the process runs
+/// with elevated privileges, where OpenSSL ignores its environment too.
+fn trustEnv(name: [*:0]const u8) ?[*:0]const u8 {
+    if (c.OPENSSL_issetugid() != 0) return null;
+    return std.c.getenv(name);
+}
+
+/// `<8 hex digits>.<number>`; `<hash>.r<number>` is a CRL.
+fn isHashedCertificateName(name: []const u8) bool {
+    if (name.len < 10 or name[8] != '.') return false;
+    for (name[0..8]) |digit| if (!std.ascii.isHex(digit)) return false;
+    for (name[9..]) |digit| if (!std.ascii.isDigit(digit)) return false;
+    return true;
+}
+
 /// One TLSA record as the caller sees it: the fields of the DNSSEC RR that
 /// participate in verification (RFC 6698 section 2.1).
 pub const DaneRecord = struct {
@@ -400,12 +430,82 @@ pub const SslContext = struct {
     /// Load the system PKIX trust store into this context, once, at setup.
     /// Needed to verify TLSA usages 0 and 1 and for the PKIX fallback when
     /// a peer publishes no usable records; usages 2 and 3 never consult it.
-    /// The module resolves the store location: the linked OpenSSL's
-    /// defaults or SSL_CERT_FILE/SSL_CERT_DIR, falling back to the FreeBSD
-    /// base system store in /etc/ssl. Returns error.NoTrustAnchors when no
+    /// The store locations are the linked OpenSSL's defaults or those named
+    /// by SSL_CERT_FILE/SSL_CERT_DIR, falling back to the FreeBSD base
+    /// system store in /etc/ssl. Returns error.NoTrustAnchors when no
     /// location holds a CA certificate, in which case nothing was loaded.
-    pub fn loadSystemTrust(self: *SslContext) dane_openssl.TrustStoreError!void {
-        return dane_openssl.pkixFallbackContext(@ptrCast(self.ctx));
+    ///
+    /// Every anchor lands in memory here, including the hashed-directory
+    /// anchors. A directory registered through SSL_CTX_load_verify_dir is a
+    /// lazy lookup OpenSSL consults during verification, negative results
+    /// are never cached, and no public API removes a registered lookup, so
+    /// preloading can never suppress it: a chain missing its issuer would
+    /// cost filesystem I/O on whatever thread verifies, and inbound chains
+    /// verify on the s2s event loop. The walk therefore happens once at
+    /// setup and the lazy lookup is never registered.
+    pub fn loadSystemTrust(self: *SslContext) error{NoTrustAnchors}!void {
+        const file_env = trustEnv(c.X509_get_default_cert_file_env());
+        const dirs_env = trustEnv(c.X509_get_default_cert_dir_env());
+        if (self.loadTrustLocation(.{
+            .file = file_env orelse c.X509_get_default_cert_file(),
+            .dirs = dirs_env orelse c.X509_get_default_cert_dir(),
+        })) return;
+
+        const configured = file_env != null or dirs_env != null;
+        if (builtin.os.tag == .freebsd and !configured) {
+            if (self.loadTrustLocation(freebsd_trust_location)) return;
+        }
+        return error.NoTrustAnchors;
+    }
+
+    /// Add one store location to the context, true when it supplied at
+    /// least one anchor. A missing file or directory is an expected
+    /// outcome, so the failures stay off the error queue.
+    fn loadTrustLocation(self: *SslContext, location: TrustLocation) bool {
+        _ = c.ERR_set_mark();
+        defer _ = c.ERR_pop_to_mark();
+
+        const file_loaded = c.SSL_CTX_load_verify_file(self.ctx, location.file) == 1;
+        const dirs_loaded = self.loadVerifyDirs(std.mem.span(location.dirs));
+        return file_loaded or dirs_loaded;
+    }
+
+    /// Eagerly load every certificate of the hashed directories in the
+    /// openssl-rehash(1) layout: each `<hash>.<n>` entry loads into the
+    /// store now, so verification never consults the filesystem. Entries
+    /// that do not parse are skipped, the same outcome the lazy lookup
+    /// reports for them at verification time.
+    fn loadVerifyDirs(self: *SslContext, dirs: []const u8) bool {
+        var loaded = false;
+        var paths = std.mem.tokenizeScalar(u8, dirs, std.fs.path.delimiter);
+        while (paths.next()) |path| {
+            if (self.loadVerifyDir(path)) loaded = true;
+        }
+        return loaded;
+    }
+
+    fn loadVerifyDir(self: *SslContext, path: []const u8) bool {
+        var dir = std.fs.cwd().openDir(path, .{ .iterate = true }) catch return false;
+        defer dir.close();
+
+        var loaded = false;
+        var entries = dir.iterate();
+        while (entries.next() catch null) |entry| {
+            if (!isHashedCertificateName(entry.name)) continue;
+            if (self.loadVerifyDirEntry(path, entry.name)) loaded = true;
+        }
+        return loaded;
+    }
+
+    fn loadVerifyDirEntry(self: *SslContext, dir_path: []const u8, name: []const u8) bool {
+        var buf: [1024]u8 = undefined;
+        const len = dir_path.len + 1 + name.len;
+        if (len >= buf.len) return false;
+        @memcpy(buf[0..dir_path.len], dir_path);
+        buf[dir_path.len] = '/';
+        @memcpy(buf[dir_path.len + 1 ..][0..name.len], name);
+        buf[len] = 0;
+        return c.SSL_CTX_load_verify_file(self.ctx, buf[0..len :0]) == 1;
     }
 
     /// Add every CA certificate of one PEM bundle file to this context's
@@ -788,6 +888,29 @@ pub const SslConn = struct {
 // Tests
 // ============================================================================
 
+const test_support = @import("test_support");
+
+/// Parse the first PEM certificate in `pem`; the fixture helper for the
+/// store tests, which verify chains below the TLS layer.
+fn pemCertForTest(pem: []const u8) ?*c.X509 {
+    const bio = c.BIO_new_mem_buf(pem.ptr, @intCast(pem.len)) orelse return null;
+    defer _ = c.BIO_free(bio);
+    return c.PEM_read_bio_X509(bio, null, null, null);
+}
+
+/// Verify `leaf` presented alone against the context's store: the issuer
+/// is not presented, so the chain can only build through an anchor the
+/// store already holds. The shape the s2s inbound verifier sees for a peer
+/// that sends only its own certificate.
+fn verifyLeafOnlyChain(ctx: *SslContext, leaf: *c.X509) bool {
+    const store_ctx = c.X509_STORE_CTX_new() orelse return false;
+    defer c.X509_STORE_CTX_free(store_ctx);
+    c.ERR_clear_error();
+    const store = c.SSL_CTX_get_cert_store(ctx.ctx);
+    if (c.X509_STORE_CTX_init(store_ctx, store, leaf, null) != 1) return false;
+    return c.X509_verify_cert(store_ctx) == 1;
+}
+
 test "SslContext: initServer fails with bad cert path" {
     const result = SslContext.initServer("/nonexistent/cert.pem", "/nonexistent/key.pem");
     try std.testing.expectError(SslError.CertLoadFailed, result);
@@ -868,4 +991,74 @@ test "IoResult: want_read and want_write are distinct" {
     const wr: IoResult = .want_read;
     const ww: IoResult = .want_write;
     try std.testing.expect(std.meta.activeTag(wr) != std.meta.activeTag(ww));
+}
+
+test "SslContext: hashed-directory anchors verify after the directory is gone" {
+    const alloc = std.testing.allocator;
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+
+    try test_support.genDaneTaRig(alloc, tmp.dir);
+
+    // The openssl-rehash layout: the CA certificate under its subject hash,
+    // the only shape the store walk picks up.
+    const hash_argv = [_][]const u8{ "openssl", "x509", "-in", "ca.pem", "-noout", "-hash" };
+    const hash_out = try test_support.capture(alloc, tmp.dir, &hash_argv);
+    defer alloc.free(hash_out);
+    const hash = std.mem.trim(u8, hash_out, &std.ascii.whitespace);
+    try tmp.dir.makeDir("certs");
+    const entry = try std.fmt.allocPrint(alloc, "certs/{s}.0", .{hash});
+    defer alloc.free(entry);
+    const ca_pem = try tmp.dir.readFileAlloc(alloc, "ca.pem", 64 * 1024);
+    defer alloc.free(ca_pem);
+    try test_support.writeFile(tmp.dir, entry, ca_pem);
+
+    const base = try tmp.dir.realpathAlloc(alloc, ".");
+    defer alloc.free(base);
+    const certs = try std.fmt.allocPrint(alloc, "{s}/certs", .{base});
+    defer alloc.free(certs);
+
+    var ctx = try SslContext.initDaneVerifier();
+    defer ctx.deinit();
+    try std.testing.expect(ctx.loadVerifyDirs(certs));
+
+    const leaf_pem = try tmp.dir.readFileAlloc(alloc, "leaf.pem", 64 * 1024);
+    defer alloc.free(leaf_pem);
+    const leaf = pemCertForTest(leaf_pem) orelse return error.BadPemFixture;
+    defer c.X509_free(leaf);
+
+    // Nothing verifies before this point on purpose: a positive lookup
+    // caches its anchor in memory, so a verification ahead of the deletion
+    // would let even a lazy lookup pass the one after it. The chain builds
+    // here only when the anchor was in memory from the start.
+    try tmp.dir.deleteTree("certs");
+    try std.testing.expect(verifyLeafOnlyChain(&ctx, leaf));
+
+    // Control: the same chain against an empty store cannot verify, so the
+    // success above is the store and not a vacuous pass.
+    var empty = try SslContext.initDaneVerifier();
+    defer empty.deinit();
+    try std.testing.expect(!verifyLeafOnlyChain(&empty, leaf));
+}
+
+test "SslContext: hashed-directory loading skips entries that are not certificates" {
+    const alloc = std.testing.allocator;
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+
+    // One garbage entry with a well-formed hashed name, one entry whose
+    // name only resembles the layout: neither supplies an anchor, and the
+    // walk reports the directory as not loaded rather than failing.
+    try tmp.dir.makeDir("certs");
+    try test_support.writeFile(tmp.dir, "certs/deadbeef.0", "not a certificate\n");
+    try test_support.writeFile(tmp.dir, "certs/deadbeef.r0", "not a crl either\n");
+
+    const base = try tmp.dir.realpathAlloc(alloc, ".");
+    defer alloc.free(base);
+    const certs = try std.fmt.allocPrint(alloc, "{s}/certs", .{base});
+    defer alloc.free(certs);
+
+    var ctx = try SslContext.initDaneVerifier();
+    defer ctx.deinit();
+    try std.testing.expect(!ctx.loadVerifyDirs(certs));
 }

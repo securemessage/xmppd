@@ -422,9 +422,33 @@ pub fn build(b: *std.Build) void {
         .root_module = tls_test_mod,
     });
 
+    // Test-only PKI rigs driven by the openssl CLI. Modules with certificate
+    // fixtures import it; production modules never analyze the test blocks
+    // that reference it, so the files carrying those tests compile unchanged
+    // into the daemons.
+    const test_support_mod = b.createModule(.{
+        .root_source_file = b.path("test/support/pki.zig"),
+        .target = target,
+        .optimize = optimize,
+    });
+
+    // ssl tests get their own module rather than ssl_mod: the trust-store
+    // tests use the openssl CLI rigs, an import nothing production may need.
+    const ssl_test_mod = b.createModule(.{
+        .root_source_file = b.path("lib/tls/ssl.zig"),
+        .target = target,
+        .optimize = optimize,
+        .link_libc = true,
+    });
+    ssl_test_mod.linkSystemLibrary("ssl", .{});
+    ssl_test_mod.linkSystemLibrary("crypto", .{});
+    ssl_test_mod.addImport("dane", dane_mod);
+    ssl_test_mod.addImport("dane-openssl", dane_openssl_mod);
+    ssl_test_mod.addImport("test_support", test_support_mod);
+
     const ssl_tests = b.addTest(.{
         .name = "ssl-tests",
-        .root_module = ssl_mod,
+        .root_module = ssl_test_mod,
     });
 
     const dns_tests = b.addTest(.{
@@ -440,14 +464,6 @@ pub fn build(b: *std.Build) void {
     const xmppc_tests = b.addTest(.{
         .name = "xmppc-tests",
         .root_module = xmppc_test_mod,
-    });
-
-    // xmppc socketpair harness: Engine/Session driven against a scripted fake
-    // server (T-6871B4C7). Needs xmppc public module + the ssl wrapper.
-    const test_support_mod = b.createModule(.{
-        .root_source_file = b.path("test/support/pki.zig"),
-        .target = target,
-        .optimize = optimize,
     });
 
     const socketpair_test_mod = b.createModule(.{
