@@ -53,8 +53,8 @@ fn kev(ident: usize, filter: i16, flags: u16, udata: usize) Kevent {
 /// Load the system PKIX trust store onto a shared context. Never fatal: a
 /// host without CA certificates loses TLSA usages 0/1 and the PKIX
 /// fallback, while usages 2 and 3 verify exactly as before.
-fn loadSystemTrustWarn(ctx: *ssl.SslContext, what: []const u8) void {
-    ctx.loadSystemTrust() catch |err| {
+fn loadSystemTrustWarn(ctx: *ssl.SslContext, what: []const u8, probe_dir: []const u8) void {
+    ctx.loadSystemTrust(probe_dir) catch |err| {
         log.warn("no CA trust store for the {s} context ({}): TLSA usages 0/1 and the PKIX fallback will fail; usages 2/3 are unaffected", .{ what, err });
     };
 }
@@ -586,7 +586,17 @@ pub const Engine = struct {
         return q;
     }
 
-    pub fn init(allocator: std.mem.Allocator) !Engine {
+    /// Engine for tests: the trust probe's scratch is the cache area,
+    /// never a system temp. Shared by the xmppc test suites. The cache
+    /// root exists in every zig-driven test run, so nothing creates it.
+    pub fn initTest(a: std.mem.Allocator) !Engine {
+        return init(a, ".zig-cache");
+    }
+
+    /// probe_dir is a private writable scratch directory for the trust
+    /// store's chain-semantics probe during setup, supplied by the
+    /// embedding application.
+    pub fn init(allocator: std.mem.Allocator, probe_dir: []const u8) !Engine {
         const kq = posix.kqueue() catch return error.KqueueInit;
         errdefer posix.close(kq);
         const wake_pipe = posix.pipe2(.{ .NONBLOCK = true, .CLOEXEC = true }) catch return error.WakePipeInit;
@@ -618,9 +628,9 @@ pub const Engine = struct {
         // creation failure leaves the context null, and verified sessions
         // fail per-session exactly as a TLS misconfiguration does.
         self.tls_ctx_ca = ssl.SslContext.initClientVerified() catch null;
-        if (self.tls_ctx_ca) |*ctx| loadSystemTrustWarn(ctx, "PKIX client");
+        if (self.tls_ctx_ca) |*ctx| loadSystemTrustWarn(ctx, "PKIX client", probe_dir);
         self.tls_ctx_dane = ssl.SslContext.initClientDane() catch null;
-        if (self.tls_ctx_dane) |*ctx| loadSystemTrustWarn(ctx, "DANE client");
+        if (self.tls_ctx_dane) |*ctx| loadSystemTrustWarn(ctx, "DANE client", probe_dir);
         return self;
     }
 
@@ -1805,7 +1815,7 @@ fn allocSlotThread(engine: *Engine, result: *SlotThreadResult) void {
 
 test "engine: slot chunk allocation does not hold slots_lock (T290)" {
     var blocking = BlockingAlloc{ .inner = std.testing.allocator };
-    var engine = try Engine.init(blocking.allocator());
+    var engine = try Engine.initTest(blocking.allocator());
     defer engine.deinit();
 
     blocking.arm(1);
@@ -1833,7 +1843,7 @@ fn postStartThread(engine: *Engine, result: *ErrorThreadResult) void {
 
 test "engine: command node allocation does not hold cmd_lock (T290)" {
     var blocking = BlockingAlloc{ .inner = std.testing.allocator };
-    var engine = try Engine.init(blocking.allocator());
+    var engine = try Engine.initTest(blocking.allocator());
     defer engine.deinit();
 
     blocking.arm(1);
@@ -1858,7 +1868,7 @@ fn queueDeriveThread(engine: *Engine, result: *ErrorThreadResult) void {
 
 test "engine: crypto job allocation does not hold crypto_mutex (T290)" {
     var blocking = BlockingAlloc{ .inner = std.testing.allocator };
-    var engine = try Engine.init(blocking.allocator());
+    var engine = try Engine.initTest(blocking.allocator());
     defer engine.deinit();
 
     // Allocation order in queueDerive: password copy, salt copy, then the
@@ -1879,7 +1889,7 @@ test "engine: crypto job allocation does not hold crypto_mutex (T290)" {
 
 test "engine: repeated stops coalesce and control survives a full data queue" {
     const alloc = std.testing.allocator;
-    var engine = try Engine.init(alloc);
+    var engine = try Engine.initTest(alloc);
     defer engine.deinit();
 
     const h = try engine.allocSlot();
@@ -1947,7 +1957,7 @@ const CloseProbe = struct {
 
 test "engine: slot reuse preserves stop order and close reason" {
     const alloc = std.testing.allocator;
-    var engine = try Engine.init(alloc);
+    var engine = try Engine.initTest(alloc);
     defer engine.deinit();
     engine.resolver.?.setServer(try std.net.Address.parseIp("127.0.0.1", 9));
 
@@ -2009,7 +2019,7 @@ fn stopSessionThread(engine: *Engine, h: Handle, reason: []const u8) void {
 
 test "engine: failed stop allocation cannot discard a coalesced stop" {
     var blocking = BlockingAlloc{ .inner = std.testing.allocator };
-    var engine = try Engine.init(std.testing.allocator);
+    var engine = try Engine.initTest(std.testing.allocator);
     defer engine.deinit();
 
     const h = try engine.allocSlot();
@@ -2062,7 +2072,7 @@ fn postStanzaPressureThread(ctx: *StanzaPressureCtx) void {
 
 test "engine: concurrent stanza pressure respects node cap and leaves control headroom" {
     const alloc = std.testing.allocator;
-    var engine = try Engine.init(alloc);
+    var engine = try Engine.initTest(alloc);
     defer engine.deinit();
 
     const h = try engine.allocSlot();
@@ -2093,7 +2103,7 @@ fn parkedCryptoWorker(release: *std.atomic.Value(bool)) void {
 
 test "engine: crypto derivation admission is capped with a visible refusal" {
     const alloc = std.testing.allocator;
-    var engine = try Engine.init(alloc);
+    var engine = try Engine.initTest(alloc);
     defer engine.deinit();
 
     // Park a dummy in the worker slot so the admission path is deterministic:
@@ -2114,7 +2124,7 @@ test "engine: crypto derivation admission is capped with a visible refusal" {
 
 test "engine: SM unacked queue track/ack/drop incl. sequence wrap (T-9BC4D065)" {
     const alloc = std.testing.allocator;
-    var engine = try Engine.init(alloc);
+    var engine = try Engine.initTest(alloc);
     defer engine.deinit();
 
     try engine.smRegisterFresh("s1");
@@ -2147,7 +2157,7 @@ test "engine: SM unacked queue track/ack/drop incl. sequence wrap (T-9BC4D065)" 
 
 test "engine: startSession from a foreign thread launches via the mailbox (T237)" {
     const alloc = std.testing.allocator;
-    var eng = try Engine.init(alloc);
+    var eng = try Engine.initTest(alloc);
     defer eng.deinit();
 
     const Probe = struct {
@@ -2179,7 +2189,7 @@ test "engine: startSession from a foreign thread launches via the mailbox (T237)
 
 test "engine: deinit with one live session never hangs (T252)" {
     const alloc = std.testing.allocator;
-    var eng = try Engine.init(alloc);
+    var eng = try Engine.initTest(alloc);
 
     // A live, never-touched session: the loop thread parks in kevent.
     var fds: [2]std.posix.fd_t = undefined;
@@ -2203,7 +2213,7 @@ test "engine: deinit with one live session never hangs (T252)" {
 
 test "engine: the wake pipe is created and staged at init (T286/T291)" {
     const alloc = std.testing.allocator;
-    var eng = try Engine.init(alloc);
+    var eng = try Engine.initTest(alloc);
     defer eng.deinit();
 
     try std.testing.expect(eng.wake_pipe[0] >= 0);
@@ -2223,7 +2233,7 @@ test "engine: the wake pipe is created and staged at init (T286/T291)" {
 
 test "engine: wake pipe never blocks on un-read staged changes (T236)" {
     const alloc = std.testing.allocator;
-    var eng = try Engine.init(alloc);
+    var eng = try Engine.initTest(alloc);
     defer eng.deinit();
 
     // No loop is running: with a blocking write end the 16 KiB pipe fills
@@ -2263,7 +2273,7 @@ fn countingTimerCb(ctx: ?*anyopaque, engine: *Engine) void {
 
 test "engine: a connecting fd arms write before read (T297)" {
     const alloc = std.testing.allocator;
-    var eng = try Engine.init(alloc);
+    var eng = try Engine.initTest(alloc);
     defer eng.deinit();
 
     var fds: [2]posix.fd_t = undefined;
@@ -2312,7 +2322,7 @@ test "engine: a connecting fd arms write before read (T297)" {
 
 test "engine: schedule rejects a negative delay without arming anything" {
     const alloc = std.testing.allocator;
-    var eng = try Engine.init(alloc);
+    var eng = try Engine.initTest(alloc);
     defer eng.deinit();
     var fired: usize = 0;
     eng.changes_lock.lock();
@@ -2327,7 +2337,7 @@ test "engine: schedule rejects a negative delay without arming anything" {
 
 test "engine: timer EV_ERROR receipt drops the timer without firing it" {
     const alloc = std.testing.allocator;
-    var eng = try Engine.init(alloc);
+    var eng = try Engine.initTest(alloc);
     defer eng.deinit();
     var fired: usize = 0;
     const rejected = try eng.schedule(10, countingTimerCb, &fired);
@@ -2357,7 +2367,7 @@ test "engine: the resolver is built at init, never on the loop" {
     // Engine.init keeps that file I/O off the event loop for every
     // later launchSession.
     const alloc = std.testing.allocator;
-    var eng = try Engine.init(alloc);
+    var eng = try Engine.initTest(alloc);
     defer eng.deinit();
     try std.testing.expect(eng.resolver != null);
 }
@@ -2368,7 +2378,7 @@ test "engine: the verified TLS contexts are trust-loaded at init, never on the l
     // every later begin_tls, so a first verified session cannot stall the
     // sessions that never consult the store (same rule as the resolver).
     const alloc = std.testing.allocator;
-    var eng = try Engine.init(alloc);
+    var eng = try Engine.initTest(alloc);
     defer eng.deinit();
     try std.testing.expect(eng.tls_ctx_ca != null);
     try std.testing.expect(eng.tls_ctx_dane != null);
@@ -2376,7 +2386,7 @@ test "engine: the verified TLS contexts are trust-loaded at init, never on the l
 
 test "engine: a full slot map releases the prepared session (T283)" {
     const alloc = std.testing.allocator;
-    var eng = try Engine.init(alloc);
+    var eng = try Engine.initTest(alloc);
     defer eng.deinit();
 
     eng.hi.store(Engine.CHUNK * Engine.MAX_CHUNKS, .monotonic);
@@ -2396,7 +2406,7 @@ test "engine: resolver counters reach the xmppc dump after a lookup" {
     // readers without exposing the engine-owned plain fields. Method: seed
     // the resolver, run the real launch path, and format the public dump.
     const alloc = std.testing.allocator;
-    var eng = try Engine.init(alloc);
+    var eng = try Engine.initTest(alloc);
     defer eng.deinit();
     eng.resolver.?.setServer(try std.net.Address.parseIp("127.0.0.1", 9));
     eng.resolver.?.stale_serves = 1;
@@ -2434,7 +2444,7 @@ test "engine: resolver counters reach the xmppc dump after a lookup" {
 
 test "engine: the resolver watch registers its kqueue, not a tick" {
     const alloc = std.testing.allocator;
-    var eng = try Engine.init(alloc);
+    var eng = try Engine.initTest(alloc);
     defer eng.deinit();
 
     eng.resolver = Resolver.init(alloc);
@@ -2466,7 +2476,7 @@ test "engine: the resolver watch registers its kqueue, not a tick" {
 }
 test "engine: a session that dies mid-resolve frees the resolver job" {
     const alloc = std.testing.allocator;
-    var eng = try Engine.init(alloc);
+    var eng = try Engine.initTest(alloc);
     defer eng.deinit();
 
     eng.resolver = Resolver.init(alloc);
@@ -2492,7 +2502,7 @@ test "engine: a session that dies mid-resolve frees the resolver job" {
 
 test "engine: a DNS answer for a reaped session is freed, not leaked" {
     const alloc = std.testing.allocator;
-    var eng = try Engine.init(alloc);
+    var eng = try Engine.initTest(alloc);
     defer eng.deinit();
 
     eng.resolver = Resolver.init(alloc);
@@ -2527,7 +2537,7 @@ test "engine: a DNS answer for a reaped session is freed, not leaked" {
 
 test "engine: a generation bump right after run stops the loop (T252)" {
     const alloc = std.testing.allocator;
-    var eng = try Engine.init(alloc);
+    var eng = try Engine.initTest(alloc);
     var fired: usize = 0;
     // A long pending timer keeps the loop alive: a loop that snapshots the
     // generation after the bump below parks in kevent() until the timer
@@ -2580,7 +2590,7 @@ test "engine: a generation bump right after run stops the loop (T252)" {
 
 test "engine: loopOnce with a stale generation returns before the wait (T252)" {
     const alloc = std.testing.allocator;
-    var eng = try Engine.init(alloc);
+    var eng = try Engine.initTest(alloc);
     defer eng.deinit();
 
     // A pending timer keeps the call eligible to wait.
@@ -2718,7 +2728,7 @@ fn stopPolicyDns(srv: *PolicyDns) void {
 
 test "engine: pkix_only resolution sends zero TLSA queries" {
     const alloc = std.testing.allocator;
-    var eng = try Engine.init(alloc);
+    var eng = try Engine.initTest(alloc);
     defer eng.deinit();
     eng.default_tls_policy = .pkix_only;
 

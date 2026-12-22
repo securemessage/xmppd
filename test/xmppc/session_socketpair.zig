@@ -338,7 +338,7 @@ fn setupPolicyNamed(
     cur_mutex.unlock();
 
     const engine = try alloc.create(Engine);
-    engine.* = try Engine.init(alloc);
+    engine.* = try xmppc.Engine.initTest(alloc);
     engine.setEventHandler(onEvent, null);
     if (use_tls) try engine.useTls(null);
 
@@ -394,7 +394,7 @@ fn setupPolicySrv(
     cur_mutex.unlock();
 
     const engine = try alloc.create(Engine);
-    engine.* = try Engine.init(alloc);
+    engine.* = try xmppc.Engine.initTest(alloc);
     engine.setEventHandler(onEvent, null);
     try engine.useTls(null);
 
@@ -554,7 +554,7 @@ test "socketpair: two SCRAM logins on one engine derive once (SaltedPassword cac
     cur_mutex.unlock();
 
     const engine = try alloc.create(Engine);
-    engine.* = try Engine.init(alloc);
+    engine.* = try xmppc.Engine.initTest(alloc);
     defer {
         engine.deinit();
         alloc.destroy(engine);
@@ -1698,7 +1698,7 @@ test "engine: consumer timer fires with no sessions and the loop exits" {
     const alloc = std.testing.allocator;
     var probe: TimerProbe = .{};
     const engine = try alloc.create(Engine);
-    engine.* = try Engine.init(alloc);
+    engine.* = try xmppc.Engine.initTest(alloc);
     // Scheduling before run(): the map entry must keep the loop alive.
     _ = try engine.schedule(25, timerCb, &probe);
     try engine.run();
@@ -1714,7 +1714,7 @@ test "engine: cancelTimer drops a pending timer" {
     const alloc = std.testing.allocator;
     var probe: TimerProbe = .{};
     const engine = try alloc.create(Engine);
-    engine.* = try Engine.init(alloc);
+    engine.* = try xmppc.Engine.initTest(alloc);
     probe.long_token = try engine.schedule(10_000, canceledTimerCb, &probe);
     _ = try engine.schedule(10, cancelingTimerCb, &probe);
     try engine.run();
@@ -1738,7 +1738,7 @@ test "engine: schedule/cancelTimer from foreign threads while the loop runs" {
     const alloc = std.testing.allocator;
     var probe: TimerProbe = .{};
     const engine = try alloc.create(Engine);
-    engine.* = try Engine.init(alloc);
+    engine.* = try xmppc.Engine.initTest(alloc);
     // Keep-alive so the loop is running while foreign threads touch timers.
     const keepalive = try engine.schedule(60_000, canceledTimerCb, &probe);
     try engine.run();

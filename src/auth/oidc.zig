@@ -53,6 +53,11 @@ pub const OidcConfig = struct {
     introspection_endpoint: ?[]const u8 = null,
     /// CA file for TLS verification (null = system default).
     ca_file: ?[]const u8 = null,
+    /// Private writable scratch directory for the trust store's
+    /// chain-semantics probe; the daemon passes its runtime directory.
+    /// Irrelevant whenever ca_file is set, because the probe only runs
+    /// for the system-store path.
+    probe_dir: []const u8 = "",
     /// Claim supplying the first-login localpart suggestion
     /// ("preferred_username", "email", or "sub"; "" disables
     /// auto-provisioning: every login needs an operator link).
@@ -416,7 +421,8 @@ pub const OidcStore = struct {
     /// Create the shared HTTPS client before the IdP workers start.
     pub fn start(self: *OidcStore) error{TlsInitFailed}!void {
         std.debug.assert(self.http_client == null);
-        self.http_client = http.Client.init(self.config.ca_file) catch return error.TlsInitFailed;
+        const client = http.Client.init(self.config.ca_file, self.config.probe_dir);
+        self.http_client = client catch return error.TlsInitFailed;
     }
 
     pub fn dumpResolverCounters(self: *OidcStore) void {
@@ -1851,6 +1857,7 @@ fn testStore(allocator: Allocator, extra: struct {
         .introspection_endpoint = extra.introspection_endpoint,
         .ca_file = extra.ca_file,
         .user_domain = extra.user_domain,
+        .probe_dir = ".zig-cache",
     });
 }
 
@@ -1869,6 +1876,7 @@ test "OidcStore: init and deinit" {
         .client_secret = "secret",
         .token_endpoint = "https://auth.example.com/token",
         .jwks_uri = "https://auth.example.com/certs",
+        .probe_dir = ".zig-cache",
     });
     defer store.deinit();
 

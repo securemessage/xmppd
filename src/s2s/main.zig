@@ -87,8 +87,8 @@ fn resolveHandshakeThreads(v: *const schema.Sections) usize {
 /// Never fatal: a host without CA certificates loses TLSA usages 0/1 and
 /// the PKIX fallback for the connections involved, while usages 2 and 3
 /// verify exactly as before, so the warning says precisely what degrades.
-fn loadSystemTrustWarn(ctx: *SslContext, what: []const u8) void {
-    ctx.loadSystemTrust() catch |err| {
+fn loadSystemTrustWarn(ctx: *SslContext, what: []const u8, probe_dir: []const u8) void {
+    ctx.loadSystemTrust(probe_dir) catch |err| {
         log.warn("no CA trust store for the {s} context ({}): TLSA usages 0/1 and the PKIX fallback will fail; usages 2/3 are unaffected", .{ what, err });
     };
 }
@@ -96,10 +96,10 @@ fn loadSystemTrustWarn(ctx: *SslContext, what: []const u8) void {
 /// Load the system trust store onto every shared context that verifies:
 /// the outbound DANE client, the outbound PKIX client and the inbound
 /// DANE verifier.
-fn loadDaemonTrustStores(daemon: *S2sDaemon) void {
-    loadSystemTrustWarn(&daemon.tls_client_ctx_dane.?, "outbound DANE client");
-    loadSystemTrustWarn(&daemon.tls_client_ctx_ca.?, "outbound PKIX client");
-    loadSystemTrustWarn(&daemon.dane_verify_ctx.?, "inbound DANE verifier");
+fn loadDaemonTrustStores(daemon: *S2sDaemon, probe_dir: []const u8) void {
+    loadSystemTrustWarn(&daemon.tls_client_ctx_dane.?, "outbound DANE client", probe_dir);
+    loadSystemTrustWarn(&daemon.tls_client_ctx_ca.?, "outbound PKIX client", probe_dir);
+    loadSystemTrustWarn(&daemon.dane_verify_ctx.?, "inbound DANE verifier", probe_dir);
 }
 
 /// Start the handshake pool lanes and log their shape. The pool's threads
@@ -192,7 +192,14 @@ pub fn main() !void {
     // store; usages 2 and 3 never consult it. A host without CA
     // certificates keeps the daemon up with a loud warning rather than
     // failing startup: its usage 2/3 federation is unaffected.
-    loadDaemonTrustStores(&daemon);
+    // The chain-semantics probe needs a private writable scratch
+    // directory for the few milliseconds of trust loading: the IPC
+    // socket's directory is the daemon's own runtime area, writable by
+    // the same identity that binds the socket. A socket path without a
+    // directory component leaves the probe without scratch: the chain
+    // semantics probe then fails closed rather than writing into a
+    // directory the operator never chose.
+    loadDaemonTrustStores(&daemon, std.fs.path.dirname(v.s2s.socket) orelse "");
     try startHandshakePoolLanes(&handshake_pool, v);
 
     try openDaemonSockets(&daemon, listen_fd, port, address, core_socket);

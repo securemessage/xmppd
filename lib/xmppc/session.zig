@@ -1391,7 +1391,7 @@ test "session init: every partial allocation failure is unwound (T284)" {
 
 test "write path: write_buf never moves while a TLS write is pending" {
     const a = std.testing.allocator;
-    var engine = try Engine.init(a);
+    var engine = try Engine.initTest(a);
     defer engine.deinit();
     var s = try Session.init(a);
     s.engine = &engine;
@@ -1421,7 +1421,7 @@ test "write path: write_buf never moves while a TLS write is pending" {
 
 test "write path: partial pinned progress keeps overflow in place (T295)" {
     const a = std.testing.allocator;
-    var engine = try Engine.init(a);
+    var engine = try Engine.initTest(a);
     defer engine.deinit();
     var s = try Session.init(a);
     s.engine = &engine;
@@ -1446,7 +1446,7 @@ test "write path: partial pinned progress keeps overflow in place (T295)" {
 
 test "write path: drained capacity stays at the high watermark (T294)" {
     const a = std.testing.allocator;
-    var engine = try Engine.init(a);
+    var engine = try Engine.initTest(a);
     defer engine.deinit();
     var s = try Session.init(a);
     s.engine = &engine;
@@ -1465,7 +1465,7 @@ test "write path: drained capacity stays at the high watermark (T294)" {
 
 test "write path: appending in place during a pending TLS write keeps the buffer" {
     const a = std.testing.allocator;
-    var engine = try Engine.init(a);
+    var engine = try Engine.initTest(a);
     defer engine.deinit();
     var s = try Session.init(a);
     s.engine = &engine;
@@ -1485,7 +1485,7 @@ test "write path: appending in place during a pending TLS write keeps the buffer
 
 test "write path: buffer grows normally when no TLS write is pending" {
     const a = std.testing.allocator;
-    var engine = try Engine.init(a);
+    var engine = try Engine.initTest(a);
     defer engine.deinit();
     var s = try Session.init(a);
     s.engine = &engine;
@@ -1501,7 +1501,7 @@ test "write path: buffer grows normally when no TLS write is pending" {
 
 test "establishment: allocator failure fails the session (T233)" {
     const a = std.testing.allocator;
-    var engine = try Engine.init(a);
+    var engine = try Engine.initTest(a);
     defer engine.deinit();
     var s = try Session.init(a);
     s.engine = &engine;
@@ -1523,7 +1523,7 @@ test "establishment: allocator failure fails the session (T233)" {
 
 test "connect: a lookup_failed TLSA target is never dialed" {
     const a = std.testing.allocator;
-    var engine = try Engine.init(a);
+    var engine = try Engine.initTest(a);
     defer engine.deinit();
     var s = try Session.init(a);
     s.engine = &engine;
@@ -1549,7 +1549,7 @@ test "connect: a lookup_failed TLSA target is never dialed" {
 
 test "connect: a lookup_failed target falls through to the next target" {
     const a = std.testing.allocator;
-    var engine = try Engine.init(a);
+    var engine = try Engine.initTest(a);
     defer engine.deinit();
     var s = try Session.init(a);
     s.engine = &engine;
@@ -1604,7 +1604,7 @@ fn loopbackListener() !struct { fd: posix.fd_t, port: u16 } {
 
 test "connect: pkix_only dials a lookup_failed TLSA target" {
     const a = std.testing.allocator;
-    var engine = try Engine.init(a);
+    var engine = try Engine.initTest(a);
     defer engine.deinit();
     var s = try Session.init(a);
     s.engine = &engine;
@@ -1630,7 +1630,7 @@ test "connect: pkix_only dials a lookup_failed TLSA target" {
 
 test "connect: a later connect failure keeps the tlsa-lookup-failed reason" {
     const a = std.testing.allocator;
-    var engine = try Engine.init(a);
+    var engine = try Engine.initTest(a);
     defer engine.deinit();
     var s = try Session.init(a);
     s.engine = &engine;
@@ -1671,7 +1671,7 @@ test "connect: a later connect failure keeps the tlsa-lookup-failed reason" {
 
 test "tls policy: the verification path comes from the usable record set" {
     const a = std.testing.allocator;
-    var engine = try Engine.init(a);
+    var engine = try Engine.initTest(a);
     defer engine.deinit();
     var s = try Session.init(a);
     s.engine = &engine;
@@ -1733,7 +1733,7 @@ test "tls policy: an RRset past the module cap fails instead of truncating" {
     // reach the module: it rejects an oversized set, and a rejection fails
     // the session rather than handshaking over a truncated one.
     const a = std.testing.allocator;
-    var engine = try Engine.init(a);
+    var engine = try Engine.initTest(a);
     defer engine.deinit();
     var s = try Session.init(a);
     s.engine = &engine;
@@ -1762,7 +1762,7 @@ test "tls policy: an RRset past the module cap fails instead of truncating" {
 
 test "connect: none dials a lookup_failed TLSA target" {
     const a = std.testing.allocator;
-    var engine = try Engine.init(a);
+    var engine = try Engine.initTest(a);
     defer engine.deinit();
     var s = try Session.init(a);
     s.engine = &engine;
