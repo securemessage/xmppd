@@ -226,6 +226,15 @@ pub fn peerCred(fd: posix.fd_t, errno_out: ?*u32) error{ NotUnixSocket, Unexpect
             else => error.Unexpected,
         };
     }
+    // A successful call is not proof of a unix peer: on inet sockets level
+    // 0 is IPPROTO_IP and optname 1 is IP_OPTIONS there, which the kernel
+    // answers without writing a byte. The credential is a fixed-size
+    // structure, so anything but a complete copy is not one; never
+    // validate bytes the kernel did not write.
+    if (len < @sizeOf(xucred)) {
+        if (errno_out) |out| out.* = @intFromEnum(posix.E.PROTO);
+        return error.NotUnixSocket;
+    }
     // cru2x caps cr_ngroups at XU_NGROUPS=16 (kern_prot.c), so the count
     // never exceeds 16 and a count of exactly 16 may be a truncated set.
     return credFromXucred(cred) orelse {
@@ -582,6 +591,18 @@ test "peerCred: a wrong xucred version is rejected" {
         .pid_union = .{ .pid = 42 },
     };
     try std.testing.expect(credFromXucred(xc) == null);
+}
+
+test "peerCred: a TCP socket is NotUnixSocket even though the kernel answers" {
+    // On inet sockets level 0 is IPPROTO_IP and optname 1 is IP_OPTIONS,
+    // which the kernel answers successfully with a zero-length option.
+    // The copy length check is what keeps that answer from decoding as
+    // credentials.
+    const fd = try posix.socket(posix.AF.INET, posix.SOCK.STREAM | posix.SOCK.CLOEXEC, 0);
+    defer posix.close(fd);
+    var errno_out: u32 = 0;
+    try std.testing.expectError(error.NotUnixSocket, peerCred(fd, &errno_out));
+    try std.testing.expect(errno_out != 0);
 }
 
 test "bindTcp: IPv6 literal binds and accepts on ::1" {
