@@ -183,6 +183,16 @@ const CapathChainSemantics = struct {
     /// an entry and the walk continues past it, keeping whatever
     /// certificates were read before the failure.
     skip_load_failure: bool,
+    /// The broken-link dimension is unproven: the walk stops at broken
+    /// links not because the library is known to, but because
+    /// continuation could not be proven. A chain that meets one before
+    /// counting any entry has an undecidable owner and is omitted from
+    /// every directory. Always false in the forced test presets, which
+    /// emulate one library exactly.
+    unproven_broken_link: bool = false,
+    /// The load-failure dimension is unproven, with the same omission
+    /// rule as unproven_broken_link.
+    unproven_load_failure: bool = false,
 
     /// Upstream OpenSSL before 3.5.8.
     const legacy: CapathChainSemantics = .{
@@ -193,6 +203,15 @@ const CapathChainSemantics = struct {
     const modern: CapathChainSemantics = .{
         .skip_broken_link = true,
         .skip_load_failure = true,
+    };
+    /// The production fallback when neither dimension could be proven:
+    /// the walk stops at every unusable entry and ambiguous ownership
+    /// is omitted rather than handed to the next directory.
+    const unproven: CapathChainSemantics = .{
+        .skip_broken_link = false,
+        .skip_load_failure = false,
+        .unproven_broken_link = true,
+        .unproven_load_failure = true,
     };
 };
 
@@ -213,6 +232,8 @@ fn decodeChainSemantics(value: u8) CapathChainSemantics {
     return .{
         .skip_broken_link = value & proven_skip_broken_link != 0,
         .skip_load_failure = value & proven_skip_load_failure != 0,
+        .unproven_broken_link = value & proven_skip_broken_link == 0,
+        .unproven_load_failure = value & proven_skip_load_failure == 0,
     };
 }
 
@@ -237,15 +258,17 @@ fn capathChainSemantics(scratch_dir: []const u8) error{CapathProbeFailed}!Capath
     if (proven & proven_skip_broken_link == 0)
         log.warn(
             "capath probe: continuation of hash chains past broken links is unproven; " ++
-                "the trust walk stops at them (exact on OpenSSL before 3.5.8, but on " ++
-                "later libraries anchors behind such entries may not be loaded)",
+                "the trust walk stops at them and a hash whose owner that leaves " ++
+                "undecidable is omitted from every directory (exact only on a genuinely " ++
+                "terminating library; on a continuing one anchors may be missing)",
             .{},
         );
     if (proven & proven_skip_load_failure == 0)
         log.warn(
             "capath probe: continuation of hash chains past unloadable entries is unproven; " ++
-                "the trust walk stops at them (exact on OpenSSL before 3.5.8, but on " ++
-                "later libraries anchors behind such entries may not be loaded)",
+                "the trust walk stops at them and a hash whose owner that leaves " ++
+                "undecidable is omitted from every directory (exact only on a genuinely " ++
+                "terminating library; on a continuing one anchors may be missing)",
             .{},
         );
     return decodeChainSemantics(proven);
@@ -592,6 +615,14 @@ fn readHashedEntries(path: []const u8, alloc: std.mem.Allocator) error{OutOfMemo
 const HashWalkState = struct {
     inserted: bool = false,
     claimed: bool = false,
+    /// Ownership of the hash is undecidable: an unproven dimension's
+    /// unusable entry ended a chain before the directory counted any
+    /// entry, so whether a continuing library would have claimed the
+    /// hash here cannot be known. The hash is omitted from every
+    /// directory rather than handed to the next one: a wrong-key
+    /// certificate of the same subject must never gain the trust the
+    /// real issuer loses to the omission.
+    poisoned: bool = false,
 };
 
 /// Load every CA certificate of one PEM bundle file into the store,
@@ -654,6 +685,10 @@ fn classifyVerifyDirEntry(dir_path: []const u8, name: []const u8) EntryPresence 
 const ChainWalk = struct {
     counted: u32,
     yielded: bool,
+    /// The chain met an unproven dimension's unusable entry before
+    /// counting anything: whether the directory would own the hash on a
+    /// continuing library is undecidable.
+    owner_undecidable: bool = false,
 };
 
 /// Walk one hash's chain in one directory in ascending suffix order,
@@ -683,12 +718,17 @@ fn walkHashChain(
 
     var expected: u32 = 0;
     var counted: u32 = 0;
+    var undecidable = false;
     for (entries) |entry| {
         if (entry.suffix != expected) break;
         switch (classifyVerifyDirEntry(dir_path, entry.name)) {
             .missing => break,
             .dangling => {
-                if (!semantics.skip_broken_link) break;
+                if (!semantics.skip_broken_link) {
+                    if (semantics.unproven_broken_link and counted == 0)
+                        undecidable = true;
+                    break;
+                }
                 expected += 1;
                 counted += 1;
                 continue;
@@ -701,29 +741,42 @@ fn walkHashChain(
                     entries[0].hash,
                     &yields,
                 );
-                if (!load_ok and !semantics.skip_load_failure) break;
+                if (!load_ok and !semantics.skip_load_failure) {
+                    if (semantics.unproven_load_failure and counted == 0)
+                        undecidable = true;
+                    break;
+                }
                 expected += 1;
                 counted += 1;
             },
         }
     }
 
-    for (yields.items) |cert| {
-        // Duplicates report success without error on OpenSSL 3.x, so
-        // overlapping anchors cost nothing (probed on 3.5.9) and a
-        // failure here is genuine: the certificate did not reach the
-        // store and the walk must not report it as inserted.
-        if (c.X509_STORE_add_cert(store, cert) != 1) return error.OutOfMemory;
+    // An undecidable hash is omitted, not inserted: even certificates
+    // retained before a fatal load error stay out, since an omitted
+    // hash must contribute no anchor at all.
+    if (!undecidable) {
+        for (yields.items) |cert| {
+            // Duplicates report success without error on OpenSSL 3.x, so
+            // overlapping anchors cost nothing (probed on 3.5.9) and a
+            // failure here is genuine: the certificate did not reach the
+            // store and the walk must not report it as inserted.
+            if (c.X509_STORE_add_cert(store, cert) != 1) return error.OutOfMemory;
+        }
     }
-    return .{ .counted = counted, .yielded = yields.items.len > 0 };
+    return .{
+        .counted = counted,
+        .yielded = yields.items.len > 0 and !undecidable,
+        .owner_undecidable = undecidable,
+    };
 }
 
 /// Eagerly load every reachable certificate of the hashed directories
 /// in the openssl-rehash(1) layout into the store, so verification never
 /// consults the filesystem. Reachable is what the lazy CApath lookup
 /// could find on a cold lookup, under the chain-walk semantics of the
-/// linked OpenSSL itself, probed behaviourally once per process rather
-/// than inferred from a version number: upstream OpenSSL 3.5.8 changed
+/// linked OpenSSL itself, probed behaviourally rather than inferred
+/// from a version number: upstream OpenSSL 3.5.8 changed
 /// whether a broken symlink or an unusable entry ends the `<hash>.<n>`
 /// chain, and downstreams backport either change independently. The
 /// probe runs only when some directory actually holds canonical
@@ -751,7 +804,14 @@ fn walkHashChain(
 /// including a certificate an earlier directory retained before a fatal
 /// load error without ever counting an entry. A directory that counts
 /// nothing, or whose consult would miss, does not own the hash and the
-/// next directory is consulted.
+/// next directory is consulted. One exception owns nothing and stops
+/// the list: when a dimension is unproven and a chain meets one of its
+/// unusable entries before the directory has counted any entry, whether
+/// a continuing library would have claimed the hash there is
+/// undecidable, and handing the hash to the next directory could
+/// substitute one anchor of the subject for another. The hash is then
+/// omitted from every directory with a warning naming it, so an
+/// inconclusive probe can drop anchors but never exchange them.
 ///
 /// The cold-lookup qualification is deliberate: the lazy lookup reads
 /// whole entries into the store cache, so once a shared store has
@@ -829,8 +889,18 @@ fn walkHashGroup(
 ) error{OutOfMemory}!bool {
     const gop = try states.getOrPut(group[0].hash);
     if (!gop.found_existing) gop.value_ptr.* = .{};
-    if (gop.value_ptr.claimed) return false;
+    if (gop.value_ptr.claimed or gop.value_ptr.poisoned) return false;
     const walk = try walkHashChain(store, path, group, semantics, alloc);
+    if (walk.owner_undecidable) {
+        gop.value_ptr.poisoned = true;
+        const log = std.log.scoped(.ssl);
+        log.warn(
+            "trust directory {s}: hash {x:0>8} omitted from every directory: an unusable " ++
+                "chain entry before any counted entry and continuation unproven leave its owner undecidable",
+            .{ path, group[0].hash },
+        );
+        return false;
+    }
     if (walk.yielded) gop.value_ptr.inserted = true;
     if (walk.counted > 0 and gop.value_ptr.inserted)
         gop.value_ptr.claimed = true;
@@ -1732,6 +1802,21 @@ fn writeEntryIn(
     try test_support.writeFile(dir, name, contents);
 }
 
+/// The number of certificate anchors in the context's store: ownership
+/// regressions pin which anchors made it in, not only the verdict.
+fn countStoreCerts(ctx: *SslContext) usize {
+    const objects = c.X509_STORE_get0_objects(c.SSL_CTX_get_cert_store(ctx.ctx));
+    const count = c.OPENSSL_sk_num(@ptrCast(objects));
+    var certs: usize = 0;
+    var index: c_int = 0;
+    while (index < count) : (index += 1) {
+        const obj: ?*c.X509_OBJECT = @ptrCast(c.OPENSSL_sk_value(@ptrCast(objects), index));
+        const object = obj orelse continue;
+        if (c.X509_OBJECT_get_type(object) == c.X509_LU_X509) certs += 1;
+    }
+    return certs;
+}
+
 /// Load hashed directories into the context's store with explicit chain
 /// semantics. The scenario tests pin behaviour per variant, so they must
 /// not depend on which library the host happens to link: forcing the
@@ -2412,7 +2497,7 @@ test "SslContext: chain continuation past unusable entries follows the given sem
     }
 }
 
-test "capathChainSemantics probes the linked OpenSSL once and stably" {
+test "capathChainSemantics returns a stable per-process answer" {
     const alloc = std.testing.allocator;
     var tmp = std.testing.tmpDir(.{});
     defer tmp.cleanup();
@@ -2423,15 +2508,109 @@ test "capathChainSemantics probes the linked OpenSSL once and stably" {
     try std.testing.expectEqual(first, second);
 }
 
+/// Build the directory-order ownership shape in `dir`: two ordered
+/// directories, the first carrying an unusable `<hash>.0` of the chosen
+/// kind ahead of the shadow CA at `.1`, the second the real CA alone at
+/// `.0`. Returns the colon-joined directory list, caller frees. The
+/// same-subject different-key pair is what makes ownership decisive:
+/// which directory claims the hash picks which anchor of the subject is
+/// trusted.
+fn ownershipShape(
+    alloc: std.mem.Allocator,
+    dir: std.fs.Dir,
+    hash: []const u8,
+    dangling: bool,
+) ![]u8 {
+    const ca_pem = try dir.readFileAlloc(alloc, "ca.pem", 64 * 1024);
+    defer alloc.free(ca_pem);
+    const shadow_pem = try dir.readFileAlloc(alloc, "shadow_ca.pem", 64 * 1024);
+    defer alloc.free(shadow_pem);
+    for ([_][]const u8{ "first", "second" }) |name| try dir.makeDir(name);
+    var first = try dir.openDir("first", .{});
+    defer first.close();
+    var second = try dir.openDir("second", .{});
+    defer second.close();
+    if (dangling) {
+        const link = try std.fmt.allocPrint(alloc, "{s}.0", .{hash});
+        defer alloc.free(link);
+        try first.symLink("/nonexistent-target", link, .{});
+    } else {
+        try writeEntryIn(alloc, first, hash, 0, "not a certificate\n");
+    }
+    try writeEntryIn(alloc, first, hash, 1, shadow_pem);
+    try writeEntryIn(alloc, second, hash, 0, ca_pem);
+    const first_base = try first.realpathAlloc(alloc, ".");
+    defer alloc.free(first_base);
+    const second_base = try second.realpathAlloc(alloc, ".");
+    defer alloc.free(second_base);
+    return std.fmt.allocPrint(alloc, "{s}:{s}", .{ first_base, second_base });
+}
+
+/// One ownership-shape outcome: the leaf verdict and the anchor count of
+/// a fresh store loaded with the given semantics.
+fn ownershipOutcome(
+    alloc: std.mem.Allocator,
+    dirs: []const u8,
+    dir: std.fs.Dir,
+    semantics: CapathChainSemantics,
+) !struct { verifies: bool, anchors: usize } {
+    var ctx = try SslContext.initDaneVerifier();
+    defer ctx.deinit();
+    _ = try loadDirsExplicit(&ctx, dirs, semantics);
+    return .{
+        .verifies = try leafVerifies(alloc, &ctx, dir),
+        .anchors = countStoreCerts(&ctx),
+    };
+}
+
+test "SslContext: an unproven chain start omits the hash rather than handing it on" {
+    const alloc = std.testing.allocator;
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+
+    // The directory-order ownership shape, per unusable-start flavour.
+    // Proven continuation: the first directory counts both entries, the
+    // shadow CA claims the hash and the real issuer never loads, so the
+    // leaf is rejected. Genuine termination: the chain ends at the
+    // unusable start with nothing counted, the second directory owns the
+    // hash and the leaf verifies - the substitution an inconclusive
+    // probe would cause if it handed the hash on. Unproven: the owner is
+    // undecidable, so the hash is omitted from every directory instead -
+    // no anchor of the subject loads anywhere and the leaf is rejected
+    // by omission, never by substitution.
+    const hash = try genRigWithHash(alloc, tmp.dir);
+    defer alloc.free(hash);
+    try genShadowCa(alloc, tmp.dir);
+
+    for ([_]bool{ false, true }) |dangling| {
+        const dirs = try ownershipShape(alloc, tmp.dir, hash, dangling);
+        defer alloc.free(dirs);
+
+        const proven = try ownershipOutcome(alloc, dirs, tmp.dir, CapathChainSemantics.modern);
+        try std.testing.expect(!proven.verifies);
+        try std.testing.expectEqual(@as(usize, 1), proven.anchors);
+
+        const terminating = try ownershipOutcome(alloc, dirs, tmp.dir, CapathChainSemantics.legacy);
+        try std.testing.expect(terminating.verifies);
+
+        const unproven = try ownershipOutcome(alloc, dirs, tmp.dir, CapathChainSemantics.unproven);
+        try std.testing.expect(!unproven.verifies);
+        try std.testing.expectEqual(@as(usize, 0), unproven.anchors);
+
+        try tmp.dir.deleteTree("first");
+        try tmp.dir.deleteTree("second");
+    }
+}
+
 test "SslContext: a fatal entry neither counts nor claims; the next directory still owns the hash" {
     const alloc = std.testing.allocator;
     var tmp = std.testing.tmpDir(.{});
     defer tmp.cleanup();
 
-    // The round-8 review fixture: fatal/<hash>.0 holds a wrong-key CA of
-    // the same subject followed by a malformed PEM block, so its load
-    // fails fatally after retaining the certificate; fatal/<hash>.1 is
-    // the real CA, and good/<hash>.0 is the real CA alone. Under legacy
+    // fatal/<hash>.0 holds a wrong-key CA of the same subject followed
+    // by a malformed PEM block, so its load fails fatally after
+    // retaining the certificate; fatal/<hash>.1 is the real CA, and
+    // good/<hash>.0 is the real CA alone. Under legacy
     // semantics the fatal chain ends at .0 without a single counted
     // entry, so the fatal directory cannot claim the hash: the lazy
     // lookup moves on and finds the anchor in good. The eager walk must
@@ -2573,9 +2752,11 @@ test "SslContext: the probed production path agrees with the cold lazy control" 
     // The cross-directory fatal shape: a wrong-key CA of the same
     // subject retained before a fatal load error in one directory, the
     // real CA in the next. Whether the first directory owns the hash
-    // depends on the probed semantics of the linked library, so the
-    // comparison itself is the pin: production and the cold lazy
-    // control must agree whatever that semantics is.
+    // depends on the probed semantics of the linked library. Where the
+    // probe proves continuation the verdicts must agree exactly; where
+    // it cannot, ownership is undecidable and production omits the hash
+    // by design, so the pin relaxes to the invariant the omission keeps:
+    // production never trusts what the control omits.
     try genShadowCa(alloc, tmp.dir);
     const wrong_pem = try tmp.dir.readFileAlloc(alloc, "shadow_ca.pem", 64 * 1024);
     defer alloc.free(wrong_pem);
@@ -2604,7 +2785,13 @@ test "SslContext: the probed production path agrees with the cold lazy control" 
     _ = try loadDirsProbed(alloc, &cross_ctx, both_dirs, tmp.dir);
     const cross_production = verifyLeafOnlyChain(&cross_ctx, leaf);
     const cross_control = coldLazyControlVerify(both_z, leaf);
-    try std.testing.expectEqual(cross_control, cross_production);
+    const probe_dir = try tmp.dir.realpathAlloc(alloc, ".");
+    defer alloc.free(probe_dir);
+    if ((try capathChainSemantics(probe_dir)).skip_load_failure) {
+        try std.testing.expectEqual(cross_control, cross_production);
+    } else if (cross_production) {
+        try std.testing.expect(cross_control);
+    }
 }
 
 test "SslContext: a failed probe after a bundle load commits nothing" {
