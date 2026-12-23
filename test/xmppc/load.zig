@@ -61,6 +61,12 @@
 const std = @import("std");
 const xmppc = @import("xmppc");
 const Engine = xmppc.Engine;
+
+/// The trust probe's scratch for a standalone tool: the configured
+/// TMPDIR, fail-closed empty when unset, never a hardcoded temp path.
+fn probeScratch() []const u8 {
+    return std.posix.getenv("TMPDIR") orelse "";
+}
 const Event = xmppc.Event;
 const Handle = xmppc.Handle;
 
@@ -752,7 +758,7 @@ pub fn main() !void {
 
     const engines = try std.heap.c_allocator.alloc(Engine, o.engines);
     for (engines, 0..) |*e, ei| {
-        e.* = try Engine.init(std.heap.c_allocator);
+        e.* = try Engine.init(std.heap.c_allocator, probeScratch());
         try e.useTls(null); // lab rig on lo0: userland TLS (PR 296498)
         e.default_tls_policy = .none;
         // ctx = engine ordinal for the composite key (small int in a ptr).

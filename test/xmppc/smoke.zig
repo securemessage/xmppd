@@ -18,6 +18,12 @@
 const std = @import("std");
 const xmppc = @import("xmppc");
 const Engine = xmppc.Engine;
+
+/// The trust probe's scratch for a standalone tool: the configured
+/// TMPDIR, fail-closed empty when unset, never a hardcoded temp path.
+fn probeScratch() []const u8 {
+    return std.posix.getenv("TMPDIR") orelse "";
+}
 const Session = xmppc.Session;
 const SessionConfig = xmppc.SessionConfig;
 const Event = xmppc.Event;
@@ -242,7 +248,7 @@ pub fn main() !void {
     };
     if (o.count == 0) o.count = 1;
 
-    var engine = try Engine.init(std.heap.page_allocator);
+    var engine = try Engine.init(std.heap.page_allocator, probeScratch());
     defer engine.deinit();
     try engine.useTls(if (o.ktls) true else null);
     engine.default_tls_policy = std.meta.stringToEnum(@TypeOf(engine.default_tls_policy), o.tls_policy) orelse {

@@ -47,7 +47,7 @@
 //! ## Usage
 //!
 //! ```zig
-//! var client = try http.Client.init(null); // or a CA bundle path
+//! var client = try http.Client.init(null, probe_dir); // or a CA bundle path
 //! defer client.deinit();
 //! const options = http.RequestOptions{
 //!     .deadline_ns = http.monotonicNs() + 10 * std.time.ns_per_s,
@@ -205,9 +205,11 @@ const PathLog = struct {
 /// daemon, parsing the CA bundle once instead of per request (T357/S8).
 pub const Client = struct {
     ssl_ctx: *c.SSL_CTX,
-    /// Empty-store verification context armed per request with the
-    /// target's TLSA records; kept separate from ssl_ctx so a present
-    /// RRset can never be satisfied by a PKIX anchor (fail closed).
+    /// Verification context armed per request with the target's TLSA
+    /// records; kept separate from ssl_ctx so which store a request
+    /// verifies against is never ambiguous. Its store authenticates only
+    /// TLSA usages 0 and 1: usages 2 and 3 anchor on TLSA-matched
+    /// certificates only, never on a store anchor.
     dane_ctx: ssl.SslContext,
     /// Which (host, port) last logged which verification path at info;
     /// mutated under its own mutex.
@@ -225,13 +227,29 @@ pub const Client = struct {
     /// emitted, so tests count emissions instead of scraping stderr.
     test_info_hook: if (builtin.is_test) ?*const InfoHook else void = if (builtin.is_test) null else {},
 
-    pub fn init(ca_file: ?[]const u8) HttpError!Client {
+    /// probe_dir is a private writable scratch directory the trust
+    /// store's chain-semantics probe uses during setup; the embedding
+    /// application supplies it (a runtime directory, or a validated
+    /// TMPDIR for standalone tools).
+    pub fn init(ca_file: ?[]const u8, probe_dir: []const u8) HttpError!Client {
         const ctx = initTlsClient(ca_file) orelse return HttpError.TlsInitFailed;
         errdefer c.SSL_CTX_free(ctx);
         var dane_ctx = ssl.SslContext.initClientDane() catch return HttpError.TlsInitFailed;
         // initClientDane arms kernel TLS like every shared initializer;
         // this client stays userland (module header).
         dane_ctx.disableKtls();
+        // TLSA usages 0 and 1 verify against the trust store: the
+        // configured CA bundle when one is set, the system store
+        // otherwise. Never fatal: usages 2 and 3 verify either way.
+        if (ca_file) |path| {
+            dane_ctx.loadVerifyFile(path) catch |err| {
+                log.warn("https: CA bundle {s} not loaded onto the DANE context ({}): TLSA usages 0/1 will fail; usages 2/3 are unaffected", .{ path, err });
+            };
+        } else {
+            dane_ctx.loadSystemTrust(probe_dir) catch |err| {
+                log.warn("https: no CA trust store for the DANE context ({}): TLSA usages 0/1 will fail; usages 2/3 are unaffected", .{err});
+            };
+        }
         return .{ .ssl_ctx = ctx, .dane_ctx = dane_ctx, .path_log = .{} };
     }
 
@@ -878,10 +896,14 @@ fn handshakeTarget(
     const path_name: []const u8 = if (conn_wrap) |*cw| blk: {
         const v = cw.daneVerdict(dane_prepared, &dane_state.?);
         switch (v.outcome) {
-            .verified => break :blk danePathName(v.matched.?.usage),
             // session.zig finishDane fails closed on both: a mismatch and
-            // an armed handshake that proved nothing.
-            .no_usable_records => {
+            // an armed handshake that proved nothing. The fallback verdict
+            // (.verified with matched == null) is the same case: OpenSSL
+            // accepted none of the set and validated against traditional
+            // anchors alone, so no TLSA record participated and the peer
+            // is not DANE-authenticated.
+            .verified, .no_usable_records => {
+                if (v.matched) |m| break :blk danePathName(m.usage);
                 log.warn("https: {s}:{d} TLSA set held no usable record, refusing", .{ parsed.host, parsed.port });
                 return HttpError.TlsHandshakeFailed;
             },
@@ -1549,6 +1571,12 @@ fn testOptions(deadline_ms: u64, connect_timeout_ms: u32) RequestOptions {
     };
 }
 
+fn initTestClient(ca_file: ?[]const u8) !Client {
+    // The probe scratch is the cache area, never a system temp; the
+    // cache root exists in every zig-driven test run.
+    return Client.init(ca_file, ".zig-cache");
+}
+
 test "parseUrl: basic https" {
     const p = parseUrl("https://auth.example.com/auth/v1/.well-known/openid-configuration").?;
     try std.testing.expectEqualStrings("auth.example.com", p.host);
@@ -1628,7 +1656,7 @@ test "OIDC request-local resolver counters reach the daemon dump" {
     // Goal: a finished request folds every local resolver counter into the
     // per-daemon dump. Method: run the real resolveTargets defer with a
     // literal address and seeded local counters, then format its snapshot.
-    var client = try Client.init(null);
+    var client = try initTestClient(null);
     defer client.deinit();
     client.test_resolver_hook = seedResolverCounters;
 
@@ -1702,7 +1730,7 @@ test "a server that accepts and never answers hits the connect deadline" {
     const p = port.load(.acquire);
     try std.testing.expect(p != 0);
 
-    var client = try Client.init(null);
+    var client = try initTestClient(null);
     defer client.deinit();
 
     var url_buf: [128]u8 = undefined;
@@ -1731,7 +1759,7 @@ test "a refused connection is ConnectionFailed" {
     const port = std.mem.bigToNative(u16, addr.port);
     posix.close(listen_fd);
 
-    var client = try Client.init(null);
+    var client = try initTestClient(null);
     defer client.deinit();
 
     var url_buf: [128]u8 = undefined;
@@ -1855,7 +1883,7 @@ test "closing the cancel pipe aborts an in-flight request" {
     );
     defer closer.join();
 
-    var client = try Client.init(null);
+    var client = try initTestClient(null);
     defer client.deinit();
 
     var url_buf: [128]u8 = undefined;
@@ -2005,7 +2033,7 @@ test "TLS: hostname check pins the certificate identity to the URL host (T357)" 
     const good_url = try std.fmt.bufPrint(&url_buf, "https://localhost:{d}/", .{p});
     const dns_srv = try startFakeDns(.{});
     defer stopFakeDns(dns_srv);
-    var client = try Client.init(cert_path);
+    var client = try initTestClient(cert_path);
     defer client.deinit();
     useFakeDns(&client, dns_srv);
     var resp = try client.get(std.testing.allocator, good_url, testOptions(5000, 2000));
@@ -2058,7 +2086,7 @@ test "TLS: the in-process server keeps serving across a pause between requests" 
 
     const dns_srv = try startFakeDns(.{});
     defer stopFakeDns(dns_srv);
-    var client = try Client.init(cert_path);
+    var client = try initTestClient(cert_path);
     defer client.deinit();
     useFakeDns(&client, dns_srv);
     var first_buf: [128]u8 = undefined;
@@ -2124,7 +2152,7 @@ test "TLS: the verification path logs at info once per endpoint" {
 
     const dns_srv = try startFakeDns(.{});
     defer stopFakeDns(dns_srv);
-    var client = try Client.init(cert_path);
+    var client = try initTestClient(cert_path);
     defer client.deinit();
     useFakeDns(&client, dns_srv);
     info_hook_count = 0;
@@ -2310,7 +2338,7 @@ test "TLS: keep-alive reuses one connection for two GETs to an endpoint" {
 
     const dns_srv = try startFakeDns(.{});
     defer stopFakeDns(dns_srv);
-    var client = try Client.init(cert_path);
+    var client = try initTestClient(cert_path);
     defer client.deinit();
     defer drainIdlePool();
     useFakeDns(&client, dns_srv);
@@ -2368,7 +2396,7 @@ test "TLS: keep-alive retries a GET once when a reused conn dies mid-exchange" {
 
     const dns_srv = try startFakeDns(.{});
     defer stopFakeDns(dns_srv);
-    var client = try Client.init(cert_path);
+    var client = try initTestClient(cert_path);
     defer client.deinit();
     defer drainIdlePool();
     useFakeDns(&client, dns_srv);
@@ -2428,7 +2456,7 @@ test "TLS: keep-alive discards a parked conn the server already closed" {
 
     const dns_srv = try startFakeDns(.{});
     defer stopFakeDns(dns_srv);
-    var client = try Client.init(cert_path);
+    var client = try initTestClient(cert_path);
     defer client.deinit();
     defer drainIdlePool();
     useFakeDns(&client, dns_srv);
@@ -2523,7 +2551,7 @@ test "TLS: keep-alive discards a parked conn holding unread bytes in OpenSSL" {
 
     const dns_srv = try startFakeDns(.{});
     defer stopFakeDns(dns_srv);
-    var client = try Client.init(cert_path);
+    var client = try initTestClient(cert_path);
     defer client.deinit();
     defer drainIdlePool();
     useFakeDns(&client, dns_srv);
@@ -2595,7 +2623,7 @@ test "TLS: keep-alive never parks a conn with unread bytes in OpenSSL" {
 
     const dns_srv = try startFakeDns(.{});
     defer stopFakeDns(dns_srv);
-    var client = try Client.init(cert_path);
+    var client = try initTestClient(cert_path);
     defer client.deinit();
     defer drainIdlePool();
     useFakeDns(&client, dns_srv);
@@ -2673,7 +2701,7 @@ test "TLS: keep-alive never retries a POST" {
 
     const dns_srv = try startFakeDns(.{});
     defer stopFakeDns(dns_srv);
-    var client = try Client.init(cert_path);
+    var client = try initTestClient(cert_path);
     defer client.deinit();
     defer drainIdlePool();
     useFakeDns(&client, dns_srv);
@@ -3131,7 +3159,7 @@ test "TLS: a huge Content-Length errors instead of panicking the worker" {
 
     const dns_srv = try startFakeDns(.{});
     defer stopFakeDns(dns_srv);
-    var client = try Client.init(cert_path);
+    var client = try initTestClient(cert_path);
     defer client.deinit();
     useFakeDns(&client, dns_srv);
     try std.testing.expectError(
@@ -3173,7 +3201,7 @@ test "TLS: a body shorter than Content-Length is InvalidResponse" {
 
     const dns_srv = try startFakeDns(.{});
     defer stopFakeDns(dns_srv);
-    var client = try Client.init(cert_path);
+    var client = try initTestClient(cert_path);
     defer client.deinit();
     useFakeDns(&client, dns_srv);
     try std.testing.expectError(
@@ -3214,7 +3242,7 @@ test "TLS: bytes past Content-Length are not part of the body" {
 
     const dns_srv = try startFakeDns(.{});
     defer stopFakeDns(dns_srv);
-    var client = try Client.init(cert_path);
+    var client = try initTestClient(cert_path);
     defer client.deinit();
     useFakeDns(&client, dns_srv);
     var resp = try client.get(std.testing.allocator, url, testOptions(5000, 2000));
@@ -3262,7 +3290,7 @@ test "TLS: a Content-Length body comes back exactly" {
     const url = try std.fmt.bufPrint(&url_buf, "https://localhost:{d}/", .{p});
     const dns_srv = try startFakeDns(.{});
     defer stopFakeDns(dns_srv);
-    var client = try Client.init(cert_path);
+    var client = try initTestClient(cert_path);
     defer client.deinit();
     useFakeDns(&client, dns_srv);
     var resp = try client.get(std.testing.allocator, url, testOptions(5000, 2000));
@@ -3304,7 +3332,7 @@ test "TLS: a chunked body is decoded exactly" {
 
     const dns_srv = try startFakeDns(.{});
     defer stopFakeDns(dns_srv);
-    var client = try Client.init(cert_path);
+    var client = try initTestClient(cert_path);
     defer client.deinit();
     useFakeDns(&client, dns_srv);
     var resp = try client.get(std.testing.allocator, url, testOptions(5000, 2000));
@@ -3605,7 +3633,7 @@ test "TLS: a published TLSA record authenticates the peer with an empty CA bundl
 
     var url_buf: [128]u8 = undefined;
     const url = try std.fmt.bufPrint(&url_buf, "https://localhost:{d}/", .{p});
-    var client = try Client.init(empty_path);
+    var client = try initTestClient(empty_path);
     defer client.deinit();
     useFakeDns(&client, dns_srv);
     var resp = try client.get(std.testing.allocator, url, testOptions(5000, 2000));
@@ -3650,7 +3678,66 @@ test "TLS: a TLSA set that does not match is refused even when PKIX would accept
     const url = try std.fmt.bufPrint(&url_buf, "https://localhost:{d}/", .{p});
     // The CA bundle WOULD verify this cert: the refusal must come from
     // DANE failing closed, never from PKIX.
-    var client = try Client.init(cert_path);
+    var client = try initTestClient(cert_path);
+    defer client.deinit();
+    useFakeDns(&client, dns_srv);
+    try std.testing.expectError(
+        HttpError.TlsHandshakeFailed,
+        client.get(std.testing.allocator, url, testOptions(5000, 2000)),
+    );
+}
+
+test "TLS: a TLSA record OpenSSL cannot load fails closed instead of claiming a DANE peer" {
+    // The record's algorithm OID parses, so the module's usability filter
+    // keeps it, but its key material does not decode, so SSL_dane_tlsa_add
+    // rejects it: prepareDane then reports .no_usable_records and the
+    // handshake verifies against the CA bundle alone. That fallback verdict
+    // (.verified, no matched record) must be refused like the unusable-set
+    // case, never read as a DANE authentication.
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    genTestCert(tmp.dir) catch return error.SkipZigTest;
+    const base = try tmp.dir.realpathAlloc(std.testing.allocator, ".");
+    defer std.testing.allocator.free(base);
+    const cert_path = try std.fmt.allocPrintSentinel(std.testing.allocator, "{s}/cert.pem", .{base}, 0);
+    defer std.testing.allocator.free(cert_path);
+    const key_path = try std.fmt.allocPrintSentinel(std.testing.allocator, "{s}/key.pem", .{base}, 0);
+    defer std.testing.allocator.free(key_path);
+
+    // Wire format: usage 3 (DANE-EE), selector 1 (SPKI), matching type 0
+    // (full), then the undecodable SPKI.
+    const spki = [_]u8{
+        0x30, 0x14, 0x30, 0x0e, 0x06, 0x07, 0x2a, 0x86, 0x48, 0xce, 0x3d, 0x02, 0x01,
+        0x06, 0x03, 0x2a, 0x03, 0x04, 0x03, 0x02, 0x00, 0x04,
+    };
+    var tlsa_rdata: [3 + spki.len]u8 = undefined;
+    tlsa_rdata[0] = 3;
+    tlsa_rdata[1] = 1;
+    tlsa_rdata[2] = 0;
+    @memcpy(tlsa_rdata[3..], &spki);
+
+    var port = std.atomic.Value(usize).init(0);
+    const th = try std.Thread.spawn(
+        .{},
+        serveTlsResponses,
+        .{ cert_path.ptr, key_path.ptr, &port },
+    );
+    defer th.join();
+    const dl = std.time.milliTimestamp() + 3000;
+    while (port.load(.acquire) == 0 and std.time.milliTimestamp() < dl) {
+        std.Thread.sleep(std.time.ns_per_ms);
+    }
+    const p = port.load(.acquire);
+    try std.testing.expect(p != 0);
+
+    const dns_srv = try startFakeDns(.{ .tlsa_mode = .record, .tlsa_rdata = &tlsa_rdata });
+    defer stopFakeDns(dns_srv);
+
+    var url_buf: [128]u8 = undefined;
+    const url = try std.fmt.bufPrint(&url_buf, "https://localhost:{d}/", .{p});
+    // The CA bundle verifies this cert, so the handshake itself completes:
+    // the refusal must come from the verdict boundary, not a TLS alert.
+    var client = try initTestClient(cert_path);
     defer client.deinit();
     useFakeDns(&client, dns_srv);
     try std.testing.expectError(
@@ -3685,7 +3772,7 @@ test "TLS: no TLSA published falls back to PKIX with the CA bundle" {
 
     var url_buf: [128]u8 = undefined;
     const url = try std.fmt.bufPrint(&url_buf, "https://localhost:{d}/", .{p});
-    var client = try Client.init(cert_path);
+    var client = try initTestClient(cert_path);
     defer client.deinit();
     useFakeDns(&client, dns_srv);
     var resp = try client.get(std.testing.allocator, url, testOptions(5000, 2000));
@@ -3721,7 +3808,7 @@ test "TLS: a host that only publishes AAAA connects over IPv6" {
 
     var url_buf: [128]u8 = undefined;
     const url = try std.fmt.bufPrint(&url_buf, "https://localhost:{d}/", .{p});
-    var client = try Client.init(cert_path);
+    var client = try initTestClient(cert_path);
     defer client.deinit();
     useFakeDns(&client, dns_srv);
     var resp = try client.get(std.testing.allocator, url, testOptions(5000, 2000));
@@ -3733,7 +3820,7 @@ test "DNS: a dead nameserver fails inside the absolute deadline" {
     // Nobody answers on this UDP port: the resolver's waits are all
     // bounded by the request's connect deadline, so the request fails
     // with Timeout rather than hanging on the nameserver.
-    var client = try Client.init(null);
+    var client = try initTestClient(null);
     defer client.deinit();
     const dead = try posix.socket(posix.AF.INET, posix.SOCK.DGRAM | posix.SOCK.CLOEXEC, 0);
     const laddr = try std.net.Address.parseIp("127.0.0.1", 0);

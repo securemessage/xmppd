@@ -88,7 +88,7 @@ test "alloc-bound: steady-state 1:1 stanza path stays under the ratchet ceiling 
 
     const engine = try std.testing.allocator.create(Engine);
     defer std.testing.allocator.destroy(engine);
-    engine.* = try Engine.init(alloc);
+    engine.* = try xmppc.Engine.initTest(alloc);
     defer engine.deinit();
     engine.setEventHandler(onEvent, null);
 

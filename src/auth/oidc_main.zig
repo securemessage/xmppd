@@ -155,13 +155,9 @@ pub fn main() !void {
     };
     const issuer = v.oidc.issuer;
     const client_id = v.oidc.client_id;
-    const client_secret = v.oidc.client_secret;
     const token_endpoint = v.oidc.token_endpoint;
     const jwks_uri = v.oidc.jwks_uri;
-    const ca_file: ?[]const u8 = if (v.oidc.ca_file.len != 0) v.oidc.ca_file else null;
-    const introspection_endpoint: ?[]const u8 = if (v.oidc.introspection_endpoint.len != 0) v.oidc.introspection_endpoint else null;
     const user_domain: ?[]const u8 = if (v.oidc.user_domain.len != 0) v.oidc.user_domain else null;
-    const localpart_claim = v.oidc.localpart_claim;
     const localpart_claim_prefix = v.oidc.localpart_claim_prefix;
     const localpart_auto_suffix = v.oidc.localpart_auto_suffix;
     const socket_path = schema.oidcSocket(v);
@@ -182,26 +178,8 @@ pub fn main() !void {
         pool_options.timeout_ms,
     });
 
-    // Initialize OIDC store
-    var oidc_store = OidcStore.init(allocator, OidcConfig{
-        .issuer = issuer,
-        .client_id = client_id,
-        .client_secret = client_secret,
-        .token_endpoint = token_endpoint,
-        .jwks_uri = jwks_uri,
-        .introspection_endpoint = introspection_endpoint,
-        .ca_file = ca_file,
-        .user_domain = user_domain,
-        .localpart_claim = localpart_claim,
-        .localpart_claim_prefix = localpart_claim_prefix,
-        .localpart_auto_suffix = localpart_auto_suffix,
-        .jwks_min_refresh_ms = v.oidc.jwks_min_refresh.ms,
-    });
+    var oidc_store = try initOidcStore(allocator, v);
     defer oidc_store.deinit();
-    oidc_store.start() catch {
-        log.err("OIDC HTTPS client init failed, refusing to start", .{});
-        return error.TlsInitFailed;
-    };
 
     // The shared [auth] policy and old [oidc] aliases resolve before
     // the limiter is built; invalid values have already refused startup.
@@ -313,6 +291,40 @@ pub fn main() !void {
     daemon.run();
 
     log.info("xmppd-auth-oidc shutdown complete", .{});
+}
+
+/// The probe scratch directory: the runtime directory of the socket
+/// the daemon actually binds, which is the OIDC-specific override when
+/// one is configured. A socket path without a directory component
+/// leaves the probe to fail closed rather than writing anywhere the
+/// operator never chose.
+fn oidcProbeDir(v: *const schema.Sections) []const u8 {
+    return std.fs.path.dirname(schema.oidcSocket(v)) orelse "";
+}
+
+/// The OIDC store as configured, HTTPS client started.
+fn initOidcStore(allocator: Allocator, v: *const schema.Sections) !OidcStore {
+    var store = OidcStore.init(allocator, OidcConfig{
+        .issuer = v.oidc.issuer,
+        .client_id = v.oidc.client_id,
+        .client_secret = v.oidc.client_secret,
+        .token_endpoint = v.oidc.token_endpoint,
+        .jwks_uri = v.oidc.jwks_uri,
+        .introspection_endpoint = if (v.oidc.introspection_endpoint.len != 0) v.oidc.introspection_endpoint else null,
+        .ca_file = if (v.oidc.ca_file.len != 0) v.oidc.ca_file else null,
+        .user_domain = if (v.oidc.user_domain.len != 0) v.oidc.user_domain else null,
+        .localpart_claim = v.oidc.localpart_claim,
+        .localpart_claim_prefix = v.oidc.localpart_claim_prefix,
+        .localpart_auto_suffix = v.oidc.localpart_auto_suffix,
+        .jwks_min_refresh_ms = v.oidc.jwks_min_refresh.ms,
+        .probe_dir = oidcProbeDir(v),
+    });
+    errdefer store.deinit();
+    store.start() catch {
+        log.err("OIDC HTTPS client init failed, refusing to start", .{});
+        return error.TlsInitFailed;
+    };
+    return store;
 }
 
 fn requireOidcConfig(v: *const schema.Sections) error{InvalidArgs}!void {
@@ -1219,6 +1231,7 @@ const DaemonFixture = struct {
             .jwks_uri = token_endpoint,
             .introspection_endpoint = introspection_endpoint,
             .ca_file = ca_file,
+            .probe_dir = ".zig-cache",
         });
         try self.store.start();
         errdefer self.store.deinit();
@@ -2845,6 +2858,29 @@ test "OIDC forwarded values beat the file and lose to CLI flags" {
     defer cli.deinit();
     try std.testing.expectEqualStrings("/cli/db", cli.values.server.db_path);
     try std.testing.expectEqualStrings("/cli.sock", schema.oidcSocket(&cli.values));
+}
+
+test "OIDC probe scratch follows the resolved socket override" {
+    const allocator = std.testing.allocator;
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const path = try writeTmpConfig(allocator, &tmp, "[auth]\nsocket = /run/auth/auth.sock\n");
+    defer allocator.free(path);
+    var diag: conf.Diag = .{};
+
+    var inherited = try schema.OidcLoader.load(allocator, .{
+        .path = path,
+        .conf_fd = (try conf.ConfFd.create("")).fd,
+    }, &diag);
+    defer inherited.deinit();
+    try std.testing.expectEqualStrings("/run/auth", oidcProbeDir(&inherited.values));
+
+    var overridden = try schema.OidcLoader.load(allocator, .{
+        .path = path,
+        .conf_fd = (try conf.ConfFd.create("--oidc.socket=/run/oidc/oidc.sock\n")).fd,
+    }, &diag);
+    defer overridden.deinit();
+    try std.testing.expectEqualStrings("/run/oidc", oidcProbeDir(&overridden.values));
 }
 
 test "OIDC aliases and shared auth maxima survive master forwarding" {

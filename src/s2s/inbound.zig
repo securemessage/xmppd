@@ -48,6 +48,7 @@ const drainTlsPeer = @import("testrig.zig").drainTlsPeer;
 const ensureTestTlsContexts = @import("testrig.zig").ensureTestTlsContexts;
 const initTestPeerCtx = @import("testrig.zig").initTestPeerCtx;
 const initTestTlsContextsFrom = @import("testrig.zig").initTestTlsContextsFrom;
+const installTrustFileCtx = @import("testrig.zig").installTrustFileCtx;
 const makeS2sTestTcpPair = @import("testrig.zig").makeS2sTestTcpPair;
 const moveRawTlsFlight = @import("testrig.zig").moveRawTlsFlight;
 const nsFixtureSocket = @import("testrig.zig").nsFixtureSocket;
@@ -1464,15 +1465,17 @@ pub fn applyInboundDaneResult(self: *S2sDaemon, session: *S2sSession, status: dn
                 for (recs.items) |r| self.allocator.free(r.association_data);
                 recs.deinit(self.allocator);
             }
-            // The resolver's own rule (lib/dns/async.zig): parsed records
-            // are .present; an answer whose TLSA records all failed to
-            // parse or append is .lookup_failed (a temporary failure,
-            // never proof of absence); no TLSA records at all is .absent.
+            // The resolver's own rule (lib/dns/async.zig): any TLSA RR
+            // the answer carried is .present, with wire bytes the record
+            // grammar rejects arriving as malformed placeholders the
+            // verifier's record set counts but never matches;
+            // .lookup_failed means nothing carried (allocation failure)
+            // and no TLSA records at all is .absent.
             var saw = false;
             for (res.?.rrs) |rr| {
                 if (rr.rtype != @intFromEnum(dns_async.RType.tlsa)) continue;
                 saw = true;
-                const rec = dns.parseTlsaRdata(rr.rdata, self.allocator) catch continue;
+                const rec = dns.parseTlsaRdataOrMalformed(rr.rdata, self.allocator) catch continue;
                 recs.append(self.allocator, rec) catch {
                     self.allocator.free(rec.association_data);
                     continue;
@@ -3104,6 +3107,81 @@ test "S2sDaemon: inbound DANE admits a chain anchored at the TLSA DANE-TA" {
     const verdict = (try runTestInboundDane(&daemon, tmp.dir, "localhost", &tlsa)).?;
     try std.testing.expectEqual(ssl.Outcome.verified, verdict.outcome);
     try std.testing.expectEqual(ssl.Usage.dane_ta, verdict.matched.?.usage);
+}
+
+test "S2sDaemon: inbound DANE admits a PKIX-TA record when the store anchors the chain" {
+    const alloc = std.testing.allocator;
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    try test_support.genDaneTaRig(alloc, tmp.dir);
+
+    const ca_der = try test_support.readCertDer(alloc, tmp.dir, "ca.pem");
+    defer alloc.free(ca_der);
+
+    var daemon = try S2sDaemon.init(alloc, "us.example");
+    defer daemon.deinit();
+    try installTrustFileCtx(&daemon, tmp.dir, "ca.pem", .verifier);
+
+    const tlsa = [_]dns.TlsaRecord{.{
+        .usage = 0,
+        .selector = 0,
+        .matching_type = 0,
+        .association_data = ca_der,
+    }};
+    const verdict = (try runTestInboundDane(&daemon, tmp.dir, "localhost", &tlsa)).?;
+    try std.testing.expectEqual(ssl.Outcome.verified, verdict.outcome);
+    try std.testing.expectEqual(ssl.Usage.pkix_ta, verdict.matched.?.usage);
+}
+
+test "S2sDaemon: inbound DANE refuses a PKIX usage no store can anchor" {
+    const alloc = std.testing.allocator;
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    try test_support.genDaneTaRig(alloc, tmp.dir);
+
+    const ca_der = try test_support.readCertDer(alloc, tmp.dir, "ca.pem");
+    defer alloc.free(ca_der);
+
+    var daemon = try S2sDaemon.init(alloc, "us.example");
+    defer daemon.deinit();
+    // The verifier context keeps its store empty. Inbound verification runs
+    // after the handshake, so the connection exists either way and the
+    // verdict is the rejection.
+    const tlsa = [_]dns.TlsaRecord{.{
+        .usage = 0,
+        .selector = 0,
+        .matching_type = 0,
+        .association_data = ca_der,
+    }};
+    const verdict = (try runTestInboundDane(&daemon, tmp.dir, "localhost", &tlsa)).?;
+    try std.testing.expectEqual(ssl.Outcome.failed, verdict.outcome);
+    try std.testing.expectEqual(ssl.Failure.pkix_failed, verdict.failure.?);
+}
+
+test "S2sDaemon: inbound verification never falls back to the store without a usable record" {
+    const alloc = std.testing.allocator;
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    try test_support.genDaneTaRig(alloc, tmp.dir);
+
+    var daemon = try S2sDaemon.init(alloc, "us.example");
+    defer daemon.deinit();
+    // The verifier trusts the fixture CA, so the peer chain validates to
+    // the store. The RRset carries nothing usable: one malformed
+    // placeholder and one parseable record whose SHA-256 is a byte short.
+    // PKIX validation of a present-but-unusable set is the outbound
+    // fallback; inbound it never runs, store or no store, so the peer
+    // keeps dialback. A change that lets the fallback fire here turns the
+    // null verdict into a verification.
+    try installTrustFileCtx(&daemon, tmp.dir, "ca.pem", .verifier);
+
+    var short_hash: [31]u8 = undefined;
+    @memset(&short_hash, 0x5a);
+    const tlsa = [_]dns.TlsaRecord{
+        .{ .usage = 255, .selector = 255, .matching_type = 255, .association_data = "" },
+        .{ .usage = 3, .selector = 0, .matching_type = 1, .association_data = &short_hash },
+    };
+    try std.testing.expect((try runTestInboundDane(&daemon, tmp.dir, "localhost", &tlsa)) == null);
 }
 
 test "S2sDaemon: inbound DANE refuses a forged anchor (case 6)" {
