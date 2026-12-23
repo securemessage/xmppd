@@ -166,10 +166,15 @@ extern "c" fn mkdtemp(template: [*:0]u8) ?[*:0]u8;
 /// backport one change without the other, so they are probed separately
 /// and carried separately. Which semantics a build links is not a
 /// function of the OpenSSL version number, since downstreams backport,
-/// so they are probed behaviourally once per process, never inferred.
-/// Every combination is supported: the walk applies whichever the probe
-/// finds, and when the probe cannot run or its result is ambiguous the
-/// trust load fails closed instead of guessing.
+/// so they are probed behaviourally, never inferred. Proven dimensions
+/// are cached for the process; an unproven dimension is probed again at
+/// the next setup, so a transient scratch fault does not degrade the
+/// process permanently.
+/// Every combination is supported: the walk continues past unusable
+/// entries in a dimension only when the probe has positively proven the
+/// continuation, and stops otherwise - the conservative outcome, and
+/// the exact one on a genuinely terminating library. A probe that
+/// cannot execute at all still fails the trust load closed.
 const CapathChainSemantics = struct {
     /// A broken symlink does not end the chain: it counts as an entry
     /// and the walk continues past it.
@@ -191,71 +196,94 @@ const CapathChainSemantics = struct {
     };
 };
 
-// 0 = unprobed; bit 0 set once probed, bit 1 = skip_broken_link, bit 2 =
-// skip_load_failure. A racing second probe is benign: it writes only
-// inside its own private directory and both racers publish the same
-// value, so the cache holds the first successful probe's result without
-// enforcing single execution.
+// Per-dimension proof bits: bit 1 = chain continuation past broken
+// links proven, bit 2 = continuation past load failures proven. Bits
+// accumulate monotonically with fetchOr and are never cleared: a proof
+// is a fact about the linked library, while the absence of a bit is
+// not a fact at all - it means the dimension has not been proven yet,
+// so a later setup probes it again. A racing second probe is benign:
+// it writes only inside its own private directory and whatever it
+// proves merges into the same bits.
 var probed_chain_semantics = std.atomic.Value(u8).init(0);
 
-fn encodeChainSemantics(semantics: CapathChainSemantics) u8 {
-    var value: u8 = 1;
-    if (semantics.skip_broken_link) value |= 2;
-    if (semantics.skip_load_failure) value |= 4;
-    return value;
-}
+const proven_skip_broken_link: u8 = 2;
+const proven_skip_load_failure: u8 = 4;
 
 fn decodeChainSemantics(value: u8) CapathChainSemantics {
     return .{
-        .skip_broken_link = value & 2 != 0,
-        .skip_load_failure = value & 4 != 0,
+        .skip_broken_link = value & proven_skip_broken_link != 0,
+        .skip_load_failure = value & proven_skip_load_failure != 0,
     };
 }
 
+/// The chain-walk semantics the trust load applies, per dimension:
+/// continuation where the probe has proven it, termination everywhere
+/// else. Termination is the conservative outcome in both dimensions -
+/// it can omit anchors, never widen trust - and it is exactly correct
+/// on a library that genuinely terminates chains, so an unproven
+/// dimension degrades to it with a warning rather than being published
+/// as a classification of the library.
 fn capathChainSemantics(scratch_dir: []const u8) error{CapathProbeFailed}!CapathChainSemantics {
-    const cached = probed_chain_semantics.load(.acquire);
-    if (cached != 0) return decodeChainSemantics(cached);
-    const probed = try probeCapathChainSemantics(scratch_dir);
-    probed_chain_semantics.store(encodeChainSemantics(probed), .release);
-    return probed;
+    const both = proven_skip_broken_link | proven_skip_load_failure;
+    var proven = probed_chain_semantics.load(.acquire);
+    if (proven & both == both) return decodeChainSemantics(proven);
+    const evidence = try probeCapathChainSemantics(scratch_dir);
+    var bits: u8 = 0;
+    if (evidence.skip_broken_link) bits |= proven_skip_broken_link;
+    if (evidence.skip_load_failure) bits |= proven_skip_load_failure;
+    if (bits != 0)
+        proven = probed_chain_semantics.fetchOr(bits, .acq_rel) | bits;
+    const log = std.log.scoped(.ssl);
+    if (proven & proven_skip_broken_link == 0)
+        log.warn(
+            "capath probe: continuation of hash chains past broken links is unproven; " ++
+                "the trust walk stops at them (exact on OpenSSL before 3.5.8, but on " ++
+                "later libraries anchors behind such entries may not be loaded)",
+            .{},
+        );
+    if (proven & proven_skip_load_failure == 0)
+        log.warn(
+            "capath probe: continuation of hash chains past unloadable entries is unproven; " ++
+                "the trust walk stops at them (exact on OpenSSL before 3.5.8, but on " ++
+                "later libraries anchors behind such entries may not be loaded)",
+            .{},
+        );
+    return decodeChainSemantics(proven);
 }
 
-/// Determine the chain-walk semantics of the linked OpenSSL by feeding
-/// its own lazy lookup discriminating fixtures in a private scratch
-/// tree, one directory per question. Each directory carries two
-/// independent chains: the discriminant chain of the probe certificate
-/// and a control chain of the decoy certificate.
+/// Probe the chain-walk behaviour of the linked OpenSSL by feeding its
+/// own lazy lookup discriminating fixtures in a private scratch tree,
+/// one directory per dimension. Each directory's discriminant chain
+/// puts garbage (`lf`) or a dangling symlink (`bl`) at `<hashA>.0`,
+/// with the probe certificate at both `<hashA>.1` and `<hashA>.2`.
 ///
-/// - discriminant `<hashA>.0` is garbage (`lf`) or a dangling symlink
-///   (`bl`), with the probe certificate at both `<hashA>.1` and
-///   `<hashA>.2`. Found exactly when the chain continues past the
-///   unusable start. The copy at `.2` is what a negative answer means:
-///   a library that continues past unusable entries treats an
-///   unreadable `.1` as one more entry to skip and still reaches `.2`,
-///   so a negative requires the chain genuinely ending at `.0` - or a
-///   read fault broad enough to hit every copy, which the control is
-///   there to refuse.
-/// - control `<hashB>.0` holds the probe certificate ahead of the decoy
-///   at `<hashB>.1`. The probe certificate never matches the decoy's
-///   issuer lookup, so every correct chain walk must read `<hashB>.1`
-///   to answer, in the same directory sweep as the discriminant. When
-///   the control does not find its issuer the directory is unreadable
-///   in practice - a write or read fault, an injection - and no
-///   negative discriminant from it means anything, so the probe fails
-///   instead of publishing a misclassification.
+/// Only a positive answer is evidence: finding the issuer behind the
+/// unusable start proves the library continues chains past it, and no
+/// fault can produce that positive falsely - it requires the library
+/// itself to open, parse and match the certificate. The copy at `.2`
+/// strengthens the proof against read faults: a library that continues
+/// treats an unreadable `.1` as one more entry to skip and still
+/// reaches `.2`. A negative answer proves nothing, because a scratch
+/// fault can terminate the walk exactly the way a genuinely
+/// terminating library does (in upstream 3.5.9 any failed metadata
+/// lookup ends the suffix walk, not only a missing name, so even a
+/// faulted stat on one entry is indistinguishable from termination).
+/// The caller therefore treats negatives as inconclusive and never
+/// publishes them as a classification.
 ///
-/// The certificates are generated in memory (no fixed point in the
-/// filesystem matters) and the probe costs two EC key generations at
-/// most once per process. `scratch_dir` must be a directory the caller
-/// trusts for private scratch; the tree below it is removed again
-/// before the probe returns, and a removal failure surfaces in the log.
+/// The certificate is generated in memory (no fixed point in the
+/// filesystem matters) and the probe costs one EC key generation per
+/// execution. `scratch_dir` must be a directory the caller trusts for
+/// private scratch; the tree below it is removed again before the
+/// probe returns, and a removal failure surfaces in the log. A probe
+/// that cannot execute at all - no scratch, no key generation, no
+/// fixture writes - fails closed, since nothing about the environment
+/// can be trusted then.
 fn probeCapathChainSemantics(
     scratch_dir: []const u8,
 ) error{CapathProbeFailed}!CapathChainSemantics {
     const xa = try genCapathProbeCert("xmppd-capath-probe");
     defer c.X509_free(xa);
-    const xb = try genCapathProbeCert("xmppd-capath-probe-decoy");
-    defer c.X509_free(xb);
 
     if (scratch_dir.len == 0 or scratch_dir.len > 180) return error.CapathProbeFailed;
     var root_buf: [256]u8 = undefined;
@@ -271,11 +299,9 @@ fn probeCapathChainSemantics(
 
     const pem_a = try pemEncodeProbeCert(xa);
     defer std.heap.c_allocator.free(pem_a);
-    const pem_b = try pemEncodeProbeCert(xb);
-    defer std.heap.c_allocator.free(pem_b);
 
-    try writeProbeFixtures(root, xa, xb, pem_a, pem_b);
-    return classifyProbeResults(xa, xb, root);
+    try writeProbeFixtures(root, xa, pem_a);
+    return classifyProbeResults(xa, root);
 }
 
 /// The subject hash of one probe certificate, truncated to the 32 bits
@@ -285,59 +311,34 @@ fn probeSubjectHash(x: *c.X509) u32 {
 }
 
 /// Write the two discriminating fixture directories, each holding the
-/// discriminant chain of the probe certificate beside the control chain
-/// of the decoy. `lf` puts garbage at the discriminant start, `bl` a
-/// dangling symlink.
+/// discriminant chain of the probe certificate: `lf` puts garbage at
+/// the chain start, `bl` a dangling symlink, and the certificate waits
+/// behind both at `.1` and `.2`.
 fn writeProbeFixtures(
     root: []const u8,
     xa: *c.X509,
-    xb: *c.X509,
     pem_a: []const u8,
-    pem_b: []const u8,
 ) error{CapathProbeFailed}!void {
     const hash_a = probeSubjectHash(xa);
-    const hash_b = probeSubjectHash(xb);
     for ([_][]const u8{ "lf", "bl" }) |sub| {
         try writeProbeEntry(root, sub, hash_a, 1, pem_a);
         try writeProbeEntry(root, sub, hash_a, 2, pem_a);
-        try writeProbeEntry(root, sub, hash_b, 0, pem_a);
-        try writeProbeEntry(root, sub, hash_b, 1, pem_b);
     }
     try writeProbeEntry(root, "lf", hash_a, 0, "not a certificate\n");
     try writeProbeLink(root, "bl", hash_a);
 }
 
 /// Ask the linked library's lazy lookup the discriminating questions.
-/// Each negative is accepted only with discriminator-specific evidence:
-/// the control chain of the same directory must find its issuer through
-/// `<hashB>.1`, proving the sweep read the directory's entries, or the
-/// negative is ambiguous - termination and read fault are indistinguishable -
-/// and the probe fails rather than publishing a misclassification.
+/// True answers are proof of continuation; false answers are not proof
+/// of termination and simply mean the dimension stays unproven.
 fn classifyProbeResults(
     xa: *c.X509,
-    xb: *c.X509,
     root: []const u8,
 ) error{CapathProbeFailed}!CapathChainSemantics {
-    const skip_broken_link = try probeDimension(xa, xb, root, "bl");
-    const skip_load_failure = try probeDimension(xa, xb, root, "lf");
     return .{
-        .skip_broken_link = skip_broken_link,
-        .skip_load_failure = skip_load_failure,
+        .skip_broken_link = try capathProbeLookupFindsIssuer(xa, root, "bl"),
+        .skip_load_failure = try capathProbeLookupFindsIssuer(xa, root, "lf"),
     };
-}
-
-/// One dimension of the probe: the discriminant lookup of the probe
-/// certificate in the named directory, exonerated by the control lookup
-/// of the decoy in the same directory.
-fn probeDimension(
-    xa: *c.X509,
-    xb: *c.X509,
-    root: []const u8,
-    sub: []const u8,
-) error{CapathProbeFailed}!bool {
-    if (!(try capathProbeLookupFindsIssuer(xb, root, sub)))
-        return error.CapathProbeFailed;
-    return capathProbeLookupFindsIssuer(xa, root, sub);
 }
 
 /// Remove the probe tree, reporting a removal failure instead of
@@ -408,9 +409,9 @@ fn probeSubdir(buf: []u8, root: []const u8, sub: []const u8) error{CapathProbeFa
     return path;
 }
 
-/// Write one probe fixture file, checking the open, the write, the flush
-/// and the close: an unchecked failure anywhere in the chain could leave
-/// a truncated fixture that the control then cannot exonerate.
+/// Write one probe fixture file, checking the open, the write and the
+/// flush: a truncated fixture would silently weaken the probe's
+/// evidence.
 fn writeProbeEntry(
     root: []const u8,
     sub: []const u8,
@@ -445,7 +446,9 @@ fn writeProbeLink(root: []const u8, sub: []const u8, hash: u32) error{CapathProb
 /// True when the linked library's own lazy lookup, fed only the named
 /// probe fixture directory, finds the issuer of the self-signed probe
 /// certificate. The lookup runs in a fresh store so no earlier probe
-/// directory's cache can leak into the answer.
+/// directory's cache can leak into the answer. False covers the miss
+/// and the internal-error outcome alike: neither is evidence of
+/// anything.
 fn capathProbeLookupFindsIssuer(
     x: *c.X509,
     root: []const u8,
@@ -468,9 +471,11 @@ fn capathProbeLookupFindsIssuer(
     // The fixture lookups leave PEM parse errors of the garbage entry on
     // the queue; they must not leak into the handshake error reporting.
     c.ERR_clear_error();
-    if (found == 1) return true;
-    if (found == 0) return false;
-    return error.CapathProbeFailed;
+    // Only the positive is evidence. A miss and an internal lookup error
+    // are both the absence of evidence - a scratch fault produces them
+    // exactly the way a genuinely terminating library does - so they
+    // share the inconclusive outcome rather than failing the probe.
+    return found == 1;
 }
 
 /// One canonical hashed-directory entry collected for grouping: the hash
@@ -721,10 +726,12 @@ fn walkHashChain(
 /// than inferred from a version number: upstream OpenSSL 3.5.8 changed
 /// whether a broken symlink or an unusable entry ends the `<hash>.<n>`
 /// chain, and downstreams backport either change independently. The
-/// probe runs at most once per process and only when some directory
-/// actually holds canonical entries, so a bundle-only configuration
-/// never needs the scratch directory at all. `forced` overrides the
-/// probe and exists for the test-suite; production passes null.
+/// probe runs only when some directory actually holds canonical
+/// entries, so a bundle-only configuration never needs the scratch
+/// directory at all, and a dimension it cannot prove stays unproven
+/// rather than cached, so the next setup probes it again. `forced`
+/// overrides the probe and exists for the test-suite; production
+/// passes null.
 ///
 /// The lookup constructs `%08lx.%d` names, so only lowercase canonical
 /// names exist for it; the chain starts at `<hash>.0` and walks
@@ -2563,12 +2570,12 @@ test "SslContext: the probed production path agrees with the cold lazy control" 
         try std.testing.expectEqual(control, production);
     }
 
-    // The cross-directory fatal case of the round-8 review: a wrong-key
-    // CA of the same subject retained before a fatal load error in one
-    // directory, the real CA in the next. Whether the first directory
-    // owns the hash depends on the probed semantics of the linked
-    // library, so the comparison itself is the pin: production and the
-    // cold lazy control must agree whatever that semantics is.
+    // The cross-directory fatal shape: a wrong-key CA of the same
+    // subject retained before a fatal load error in one directory, the
+    // real CA in the next. Whether the first directory owns the hash
+    // depends on the probed semantics of the linked library, so the
+    // comparison itself is the pin: production and the cold lazy
+    // control must agree whatever that semantics is.
     try genShadowCa(alloc, tmp.dir);
     const wrong_pem = try tmp.dir.readFileAlloc(alloc, "shadow_ca.pem", 64 * 1024);
     defer alloc.free(wrong_pem);
