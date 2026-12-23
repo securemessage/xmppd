@@ -172,9 +172,11 @@ extern "c" fn mkdtemp(template: [*:0]u8) ?[*:0]u8;
 /// process permanently.
 /// Every combination is supported: the walk continues past unusable
 /// entries in a dimension only when the probe has positively proven the
-/// continuation, and stops otherwise - the conservative outcome, and
-/// the exact one on a genuinely terminating library. A probe that
-/// cannot execute at all still fails the trust load closed.
+/// continuation, and stops otherwise - exact on a genuinely
+/// terminating library, and paired with the omission of undecidable
+/// ownership so the stop cannot move a hash to another directory.
+/// A probe that cannot execute at all still fails the trust load
+/// closed.
 const CapathChainSemantics = struct {
     /// A broken symlink does not end the chain: it counts as an entry
     /// and the walk continues past it.
@@ -186,8 +188,9 @@ const CapathChainSemantics = struct {
     /// The broken-link dimension is unproven: the walk stops at broken
     /// links not because the library is known to, but because
     /// continuation could not be proven. A chain that meets one before
-    /// counting any entry has an undecidable owner and is omitted from
-    /// every directory. Always false in the forced test presets, which
+    /// the truncated walk has established the directory as the hash's
+    /// owner has an undecidable owner and is omitted from every
+    /// directory. Always false in the forced test presets, which
     /// emulate one library exactly.
     unproven_broken_link: bool = false,
     /// The load-failure dimension is unproven, with the same omission
@@ -239,11 +242,15 @@ fn decodeChainSemantics(value: u8) CapathChainSemantics {
 
 /// The chain-walk semantics the trust load applies, per dimension:
 /// continuation where the probe has proven it, termination everywhere
-/// else. Termination is the conservative outcome in both dimensions -
-/// it can omit anchors, never widen trust - and it is exactly correct
-/// on a library that genuinely terminates chains, so an unproven
-/// dimension degrades to it with a warning rather than being published
-/// as a classification of the library.
+/// else. Termination alone is not conservative across an ordered
+/// directory list - which directory owns a hash can depend on where
+/// the chain stopped - so the walk pairs it with the omission of
+/// undecidable ownership, and that pair is the fail-closed outcome in
+/// both dimensions: it can drop anchors behind unusable entries, never
+/// move a subject's trust from one anchor of it to another. It is also
+/// exactly correct on a library that genuinely terminates chains, so
+/// an unproven dimension degrades to it with a warning rather than
+/// being published as a classification of the library.
 fn capathChainSemantics(scratch_dir: []const u8) error{CapathProbeFailed}!CapathChainSemantics {
     const both = proven_skip_broken_link | proven_skip_load_failure;
     var proven = probed_chain_semantics.load(.acquire);
@@ -616,12 +623,12 @@ const HashWalkState = struct {
     inserted: bool = false,
     claimed: bool = false,
     /// Ownership of the hash is undecidable: an unproven dimension's
-    /// unusable entry ended a chain before the directory counted any
-    /// entry, so whether a continuing library would have claimed the
-    /// hash here cannot be known. The hash is omitted from every
-    /// directory rather than handed to the next one: a wrong-key
-    /// certificate of the same subject must never gain the trust the
-    /// real issuer loses to the omission.
+    /// unusable entry ended a chain before the truncated walk had
+    /// established the directory as the owner, so whether a continuing
+    /// library would have claimed the hash here cannot be known. The
+    /// hash is omitted from every directory rather than handed to the
+    /// next one: a wrong-key certificate of the same subject must
+    /// never gain the trust the real issuer loses to the omission.
     poisoned: bool = false,
 };
 
@@ -685,11 +692,22 @@ fn classifyVerifyDirEntry(dir_path: []const u8, name: []const u8) EntryPresence 
 const ChainWalk = struct {
     counted: u32,
     yielded: bool,
-    /// The chain met an unproven dimension's unusable entry before
-    /// counting anything: whether the directory would own the hash on a
-    /// continuing library is undecidable.
+    /// The chain met an unproven dimension's unusable entry before the
+    /// truncated walk established this directory as the owner: whether
+    /// a continuing library would have owned the hash here is
+    /// undecidable.
     owner_undecidable: bool = false,
 };
+
+/// Whether the truncated walk has already established the directory as
+/// the owner of the hash, gated exactly the way the cache consult is:
+/// at least one counted entry here and a matching certificate visible,
+/// retained by this chain or inserted by an earlier directory's walk.
+/// Once ownership is established a later stop can only drop anchors of
+/// the suffixes past it; the owner is the same under every semantics.
+fn walkOwnershipEstablished(counted: u32, prior_inserted: bool, chain_yields: usize) bool {
+    return counted > 0 and (prior_inserted or chain_yields > 0);
+}
 
 /// Walk one hash's chain in one directory in ascending suffix order,
 /// inserting the certificates the lazy lookup would retain. The chain
@@ -703,11 +721,19 @@ const ChainWalk = struct {
 /// never does. Insertion happens in walk order, so where a certificate
 /// appears at several suffixes the earliest one supplies the effective
 /// trust policy, exactly as the lazy lookup's insertion order does.
+///
+/// `prior_inserted` is the cross-directory visibility of the shared
+/// object cache: a matching certificate an earlier directory retained.
+/// A counted entry alone does not establish ownership, because a
+/// correctly parsed entry can count while yielding no certificate of
+/// the hash - a foreign subject sharing the entry, or an unusable
+/// entry skipped under a proven continuation dimension.
 fn walkHashChain(
     store: *c.X509_STORE,
     dir_path: []const u8,
     entries: []const HashedEntry,
     semantics: CapathChainSemantics,
+    prior_inserted: bool,
     alloc: std.mem.Allocator,
 ) error{OutOfMemory}!ChainWalk {
     var yields: std.ArrayList(*c.X509) = .empty;
@@ -725,7 +751,8 @@ fn walkHashChain(
             .missing => break,
             .dangling => {
                 if (!semantics.skip_broken_link) {
-                    if (semantics.unproven_broken_link and counted == 0)
+                    if (semantics.unproven_broken_link and
+                        !walkOwnershipEstablished(counted, prior_inserted, yields.items.len))
                         undecidable = true;
                     break;
                 }
@@ -741,8 +768,13 @@ fn walkHashChain(
                     entries[0].hash,
                     &yields,
                 );
+                // Ownership is judged after the scan, so the
+                // certificates a fatally failing entry retains count
+                // toward visibility exactly as the lazy lookup's cache
+                // consult counts them.
                 if (!load_ok and !semantics.skip_load_failure) {
-                    if (semantics.unproven_load_failure and counted == 0)
+                    if (semantics.unproven_load_failure and
+                        !walkOwnershipEstablished(counted, prior_inserted, yields.items.len))
                         undecidable = true;
                     break;
                 }
@@ -770,6 +802,16 @@ fn walkHashChain(
         .owner_undecidable = undecidable,
     };
 }
+
+/// What one location's hashed directories produced: whether at least
+/// one anchor loaded, and whether any hash was omitted as undecidable.
+/// The distinction matters to the trust-source selection: a location
+/// emptied by deliberate omission is present, not absent, so the
+/// absence signal must never be derived from the load count alone.
+const DirsLoad = struct {
+    loaded: bool,
+    omitted: bool,
+};
 
 /// Eagerly load every reachable certificate of the hashed directories
 /// in the openssl-rehash(1) layout into the store, so verification never
@@ -806,12 +848,21 @@ fn walkHashChain(
 /// nothing, or whose consult would miss, does not own the hash and the
 /// next directory is consulted. One exception owns nothing and stops
 /// the list: when a dimension is unproven and a chain meets one of its
-/// unusable entries before the directory has counted any entry, whether
-/// a continuing library would have claimed the hash there is
-/// undecidable, and handing the hash to the next directory could
-/// substitute one anchor of the subject for another. The hash is then
-/// omitted from every directory with a warning naming it, so an
-/// inconclusive probe can drop anchors but never exchange them.
+/// unusable entries before the truncated walk has satisfied that
+/// ownership gate, whether a continuing library would have claimed the
+/// hash there is undecidable - the counted prefix alone does not
+/// decide it, because an entry can count while yielding no certificate
+/// of the hash. Handing the hash to the next directory could then
+/// substitute one anchor of the subject for another, so the hash is
+/// omitted from every directory instead, with a warning naming it.
+///
+/// Parity with the lazy lookup is therefore exact only where the probe
+/// has positively proven both continuation dimensions; where it has
+/// not, the walk is the terminating walk with the omission above, and
+/// the anchors it can drop are the ones past unusable entries and the
+/// hashes whose ownership is undecidable. Substitution is what the
+/// omission exists to prevent: an inconclusive probe must never move
+/// the trust of a subject from one anchor of it to another.
 ///
 /// The cold-lookup qualification is deliberate: the lazy lookup reads
 /// whole entries into the store cache, so once a shared store has
@@ -826,7 +877,7 @@ fn loadVerifyDirs(
     dirs: []const u8,
     probe_dir: []const u8,
     forced: ?CapathChainSemantics,
-) error{ OutOfMemory, CapathProbeFailed }!bool {
+) error{ OutOfMemory, CapathProbeFailed }!DirsLoad {
     var states = std.AutoHashMap(u32, HashWalkState).init(std.heap.c_allocator);
     defer states.deinit();
 
@@ -836,7 +887,12 @@ fn loadVerifyDirs(
     while (paths.next()) |path| {
         if (try loadVerifyDir(store, path, &states, &semantics, probe_dir)) loaded = true;
     }
-    return loaded;
+    var omitted = false;
+    var it = states.valueIterator();
+    while (it.next()) |state| {
+        if (state.poisoned) omitted = true;
+    }
+    return .{ .loaded = loaded, .omitted = omitted };
 }
 
 fn loadVerifyDir(
@@ -890,13 +946,13 @@ fn walkHashGroup(
     const gop = try states.getOrPut(group[0].hash);
     if (!gop.found_existing) gop.value_ptr.* = .{};
     if (gop.value_ptr.claimed or gop.value_ptr.poisoned) return false;
-    const walk = try walkHashChain(store, path, group, semantics, alloc);
+    const walk = try walkHashChain(store, path, group, semantics, gop.value_ptr.inserted, alloc);
     if (walk.owner_undecidable) {
         gop.value_ptr.poisoned = true;
         const log = std.log.scoped(.ssl);
         log.warn(
-            "trust directory {s}: hash {x:0>8} omitted from every directory: an unusable " ++
-                "chain entry before any counted entry and continuation unproven leave its owner undecidable",
+            "trust directory {s}: hash {x:0>8} omitted from every directory: continuation " ++
+                "unproven and an unusable chain entry stopped the walk before ownership was established",
             .{ path, group[0].hash },
         );
         return false;
@@ -1208,8 +1264,13 @@ pub const SslContext = struct {
     /// a peer publishes no usable records; usages 2 and 3 never consult it.
     /// The store locations are the linked OpenSSL's defaults or those named
     /// by SSL_CERT_FILE/SSL_CERT_DIR, falling back to the FreeBSD base
-    /// system store in /etc/ssl. Returns error.NoTrustAnchors when no
-    /// location holds a CA certificate, in which case nothing was loaded.
+    /// system store in /etc/ssl only when the primary location is
+    /// genuinely absent - nothing to load and nothing deliberately
+    /// omitted. Probe uncertainty never selects the fallback: a primary
+    /// location emptied by omission is committed as the trust source
+    /// without those hashes, with a warning. Returns
+    /// error.NoTrustAnchors when no location holds a CA certificate, in
+    /// which case nothing was loaded.
     ///
     /// Every anchor lands in memory here, including the hashed-directory
     /// anchors. A directory registered through SSL_CTX_load_verify_dir is a
@@ -1228,38 +1289,57 @@ pub const SslContext = struct {
         if (try self.stageAndCommit(.{
             .file = file_env orelse c.X509_get_default_cert_file(),
             .dirs = dirs_env orelse c.X509_get_default_cert_dir(),
-        }, probe_dir)) return;
+        }, probe_dir, null)) return;
 
         const configured = file_env != null or dirs_env != null;
         if (builtin.os.tag == .freebsd and !configured) {
-            if (try self.stageAndCommit(freebsd_trust_location, probe_dir)) return;
+            if (try self.stageAndCommit(freebsd_trust_location, probe_dir, null)) return;
         }
         return error.NoTrustAnchors;
     }
 
     /// Stage one store location in a scratch X509_STORE and commit it
-    /// atomically on success. True when the location supplied at least
-    /// one anchor. The transaction is what the startup warning means:
-    /// when this returns an error the context's store is untouched, so
-    /// "usages 0/1 and the PKIX fallback will fail" is exactly true -
-    /// not a bundle that made it in before the failure while the
-    /// diagnostic claims otherwise. Pre-existing anchors are copied into
-    /// the staging store first, so a successful load never narrows what
-    /// was already trusted. A missing file or directory is an expected
-    /// outcome and stays off the error queue; bookkeeping allocation
-    /// failures and a failed chain-semantics probe propagate.
+    /// atomically on success. True when the location is present - it
+    /// supplied at least one anchor, or deliberate omission decided
+    /// what it contributes. The transaction is what the startup warning
+    /// means: when this returns an error the context's store is
+    /// untouched, so "usages 0/1 and the PKIX fallback will fail" is
+    /// exactly true - not a bundle that made it in before the failure
+    /// while the diagnostic claims otherwise. Pre-existing anchors are
+    /// copied into the staging store first, so a successful load never
+    /// narrows what was already trusted. A missing file or directory is
+    /// an expected outcome and stays off the error queue; bookkeeping
+    /// allocation failures and a failed chain-semantics probe
+    /// propagate.
+    ///
+    /// The omission case commits rather than reporting absence: when
+    /// probe uncertainty empties the location of every anchor it could
+    /// have supplied, the location is still the configured trust
+    /// source, so the store is committed without those hashes - with a
+    /// warning - instead of letting the caller select another trust
+    /// source. Absence is only the genuine kind: nothing to load and
+    /// nothing omitted.
     fn stageAndCommit(
         self: *SslContext,
         location: TrustLocation,
         probe_dir: []const u8,
+        forced: ?CapathChainSemantics,
     ) error{ OutOfMemory, CapathProbeFailed }!bool {
         const staging = c.X509_STORE_new() orelse return error.OutOfMemory;
         var committed = false;
         defer if (!committed) c.X509_STORE_free(staging);
 
         try self.copyStoreAnchorsInto(staging);
-        const loaded = try stageTrustLocation(staging, location, probe_dir);
-        if (!loaded) return false;
+        const outcome = try stageTrustLocation(staging, location, probe_dir, forced);
+        if (!outcome.loaded and !outcome.omitted) return false;
+        if (!outcome.loaded) {
+            const log = std.log.scoped(.ssl);
+            log.warn(
+                "trust location {s}: no anchor loads outside the hashes omitted as " ++
+                    "undecidable; committing it without them rather than consulting another trust source",
+                .{std.mem.span(location.dirs)},
+            );
+        }
         // Ownership of the staging store passes to the context here and
         // the previous store is released inside OpenSSL.
         c.SSL_CTX_set_cert_store(self.ctx, staging);
@@ -1291,21 +1371,25 @@ pub const SslContext = struct {
         }
     }
 
-    /// Add one store location to the staging store, true when it
-    /// supplied at least one anchor. Nothing leaves the staging store
-    /// here: the commit is stageAndCommit's store swap alone.
+    /// Add one store location to the staging store. Nothing leaves the
+    /// staging store here: the commit is stageAndCommit's store swap
+    /// alone.
     fn stageTrustLocation(
         staging: *c.X509_STORE,
         location: TrustLocation,
         probe_dir: []const u8,
-    ) error{ OutOfMemory, CapathProbeFailed }!bool {
+        forced: ?CapathChainSemantics,
+    ) error{ OutOfMemory, CapathProbeFailed }!DirsLoad {
         _ = c.ERR_set_mark();
         defer _ = c.ERR_pop_to_mark();
 
         const file_loaded = try loadTrustBundle(staging, location.file);
         const dirs = std.mem.span(location.dirs);
-        const dirs_loaded = try loadVerifyDirs(staging, dirs, probe_dir, null);
-        return file_loaded or dirs_loaded;
+        const outcome = try loadVerifyDirs(staging, dirs, probe_dir, forced);
+        return .{
+            .loaded = file_loaded or outcome.loaded,
+            .omitted = outcome.omitted,
+        };
     }
 
     /// Add every CA certificate of one PEM bundle file to this context's
@@ -1828,7 +1912,7 @@ fn loadDirsExplicit(
     semantics: CapathChainSemantics,
 ) error{ OutOfMemory, CapathProbeFailed }!bool {
     const store = c.SSL_CTX_get_cert_store(ctx.ctx) orelse return error.OutOfMemory;
-    return loadVerifyDirs(store, dirs, "", semantics);
+    return (try loadVerifyDirs(store, dirs, "", semantics)).loaded;
 }
 
 /// Load hashed directories through the production probing path, exactly
@@ -1843,7 +1927,7 @@ fn loadDirsProbed(
     const probe_dir = scratch_base.realpathAlloc(alloc, ".") catch return error.OutOfMemory;
     defer alloc.free(probe_dir);
     const store = c.SSL_CTX_get_cert_store(ctx.ctx) orelse return error.OutOfMemory;
-    return loadVerifyDirs(store, dirs, probe_dir, null);
+    return (try loadVerifyDirs(store, dirs, probe_dir, null)).loaded;
 }
 
 test "parseHashedEntryName accepts only the canonical lookup form" {
@@ -2602,6 +2686,130 @@ test "SslContext: an unproven chain start omits the hash rather than handing it 
     }
 }
 
+/// A CA of a different subject than the rig's, written as
+/// foreign_ca.pem: an entry made of it parses and counts as a
+/// successful load while yielding no certificate of the rig hash.
+fn genForeignCa(alloc: std.mem.Allocator, dir: std.fs.Dir) !void {
+    try test_support.run(alloc, dir, &.{
+        "openssl", "req",                   "-x509",   "-newkey",                           "rsa:2048", "-nodes",
+        "-subj",   "/CN=Foreign Test Root", "-addext", "basicConstraints=critical,CA:TRUE", "-days",    "1",
+        "-keyout", "foreign_key.pem",       "-out",    "foreign_ca.pem",
+    });
+}
+
+/// The counted-prefix ownership shape: two ordered directories, the
+/// first carrying a `<hash>.0` that counts without yielding (a valid
+/// foreign-subject PEM, or a dangling link skipped under a proven
+/// broken-link dimension), an unloadable `<hash>.1` and the shadow CA
+/// at `<hash>.2`; the second holds the real CA alone at `.0`. Returns
+/// the colon-joined directory list, caller frees.
+fn countedPrefixShape(
+    alloc: std.mem.Allocator,
+    dir: std.fs.Dir,
+    hash: []const u8,
+    dangling_zero: bool,
+) ![]u8 {
+    const ca_pem = try dir.readFileAlloc(alloc, "ca.pem", 64 * 1024);
+    defer alloc.free(ca_pem);
+    const shadow_pem = try dir.readFileAlloc(alloc, "shadow_ca.pem", 64 * 1024);
+    defer alloc.free(shadow_pem);
+    const foreign_pem = try dir.readFileAlloc(alloc, "foreign_ca.pem", 64 * 1024);
+    defer alloc.free(foreign_pem);
+    for ([_][]const u8{ "first", "second" }) |name| try dir.makeDir(name);
+    var first = try dir.openDir("first", .{});
+    defer first.close();
+    var second = try dir.openDir("second", .{});
+    defer second.close();
+    if (dangling_zero) {
+        const link = try std.fmt.allocPrint(alloc, "{s}.0", .{hash});
+        defer alloc.free(link);
+        try first.symLink("/nonexistent-target", link, .{});
+    } else {
+        try writeEntryIn(alloc, first, hash, 0, foreign_pem);
+    }
+    try writeEntryIn(alloc, first, hash, 1, "not a certificate\n");
+    try writeEntryIn(alloc, first, hash, 2, shadow_pem);
+    try writeEntryIn(alloc, second, hash, 0, ca_pem);
+    const first_base = try first.realpathAlloc(alloc, ".");
+    defer alloc.free(first_base);
+    const second_base = try second.realpathAlloc(alloc, ".");
+    defer alloc.free(second_base);
+    return std.fmt.allocPrint(alloc, "{s}:{s}", .{ first_base, second_base });
+}
+
+test "SslContext: a counted prefix without a matching yield does not establish ownership" {
+    const alloc = std.testing.allocator;
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+
+    // The counted entry is a valid foreign-subject PEM at .0: it parses,
+    // so it counts as a successful load in every semantics, but it
+    // yields no certificate of the hash. Proven continuation: the walk
+    // steps past the unloadable .1 into the shadow CA at .2, which
+    // yields and claims, so the leaf is rejected. Genuine termination:
+    // the chain ends at .1 with a counted entry and no yield, the
+    // ownership gate is unsatisfied, the second directory owns the hash
+    // and the leaf verifies - the substitution. Forced unproven: the
+    // stop at .1 leaves the same unsatisfied gate, so the hash is
+    // omitted from every directory rather than handed on.
+    const hash = try genRigWithHash(alloc, tmp.dir);
+    defer alloc.free(hash);
+    try genShadowCa(alloc, tmp.dir);
+    try genForeignCa(alloc, tmp.dir);
+
+    const dirs = try countedPrefixShape(alloc, tmp.dir, hash, false);
+    defer alloc.free(dirs);
+
+    const proven = try ownershipOutcome(alloc, dirs, tmp.dir, CapathChainSemantics.modern);
+    try std.testing.expect(!proven.verifies);
+    try std.testing.expectEqual(@as(usize, 1), proven.anchors);
+
+    const terminating = try ownershipOutcome(alloc, dirs, tmp.dir, CapathChainSemantics.legacy);
+    try std.testing.expect(terminating.verifies);
+
+    const unproven = try ownershipOutcome(alloc, dirs, tmp.dir, CapathChainSemantics.unproven);
+    try std.testing.expect(!unproven.verifies);
+    try std.testing.expectEqual(@as(usize, 0), unproven.anchors);
+}
+
+test "SslContext: a skipped entry in the proven dimension does not establish ownership either" {
+    const alloc = std.testing.allocator;
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+
+    // The counted entry is a dangling .0 skipped under a proven
+    // broken-link dimension: skipped unusable entries count, but the
+    // skip yields nothing. The load-failure dimension is the decisive
+    // one here, so its genuine-termination emulation keeps broken-link
+    // continuation proven, exactly the mixed library the forced
+    // unproven state degrades toward.
+    const hash = try genRigWithHash(alloc, tmp.dir);
+    defer alloc.free(hash);
+    try genShadowCa(alloc, tmp.dir);
+    try genForeignCa(alloc, tmp.dir);
+
+    const dirs = try countedPrefixShape(alloc, tmp.dir, hash, true);
+    defer alloc.free(dirs);
+
+    const proven = try ownershipOutcome(alloc, dirs, tmp.dir, CapathChainSemantics.modern);
+    try std.testing.expect(!proven.verifies);
+    try std.testing.expectEqual(@as(usize, 1), proven.anchors);
+
+    const terminating = try ownershipOutcome(alloc, dirs, tmp.dir, .{
+        .skip_broken_link = true,
+        .skip_load_failure = false,
+    });
+    try std.testing.expect(terminating.verifies);
+
+    const unproven = try ownershipOutcome(alloc, dirs, tmp.dir, .{
+        .skip_broken_link = true,
+        .skip_load_failure = false,
+        .unproven_load_failure = true,
+    });
+    try std.testing.expect(!unproven.verifies);
+    try std.testing.expectEqual(@as(usize, 0), unproven.anchors);
+}
+
 test "SslContext: a fatal entry neither counts nor claims; the next directory still owns the hash" {
     const alloc = std.testing.allocator;
     var tmp = std.testing.tmpDir(.{});
@@ -2833,7 +3041,7 @@ test "SslContext: a failed probe after a bundle load commits nothing" {
     defer probed_chain_semantics.store(saved_probe, .release);
     try std.testing.expectError(
         error.CapathProbeFailed,
-        ctx.stageAndCommit(location, "/nonexistent-xmppd-probe-parent"),
+        ctx.stageAndCommit(location, "/nonexistent-xmppd-probe-parent", null),
     );
     try std.testing.expect(!(try leafVerifies(alloc, &ctx, tmp.dir)));
 
@@ -2842,8 +3050,73 @@ test "SslContext: a failed probe after a bundle load commits nothing" {
     // fixture.
     const probe_dir = try tmp.dir.realpathAlloc(alloc, ".");
     defer alloc.free(probe_dir);
-    try std.testing.expect(try ctx.stageAndCommit(location, probe_dir));
+    try std.testing.expect(try ctx.stageAndCommit(location, probe_dir, null));
     try std.testing.expect(try leafVerifies(alloc, &ctx, tmp.dir));
+}
+
+test "SslContext: deliberate omission is not absence in the trust-source selection" {
+    const alloc = std.testing.allocator;
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+
+    // The location's only loadable anchor sits behind an unusable chain
+    // start. With continuation unproven the hash is omitted, so the
+    // location contributes nothing - but that emptiness is deliberate,
+    // not absence: the commit must report the location as present so
+    // the caller never falls back to another trust source over probe
+    // uncertainty. The store ends up empty of the subject, with the
+    // warning, and the leaf is rejected. The controls pin the boundary:
+    // a genuinely empty location still reports absence, and proven
+    // continuation reaches the anchor behind the garbage.
+    const hash = try genRigWithHash(alloc, tmp.dir);
+    defer alloc.free(hash);
+    const ca_pem = try tmp.dir.readFileAlloc(alloc, "ca.pem", 64 * 1024);
+    defer alloc.free(ca_pem);
+    try tmp.dir.makeDir("certs");
+    var certs_dir = try tmp.dir.openDir("certs", .{});
+    defer certs_dir.close();
+    try writeEntryIn(alloc, certs_dir, hash, 0, "not a certificate\n");
+    try writeEntryIn(alloc, certs_dir, hash, 1, ca_pem);
+    try tmp.dir.makeDir("empty");
+    var empty_dir = try tmp.dir.openDir("empty", .{});
+    defer empty_dir.close();
+    const certs_base = try certs_dir.realpathAlloc(alloc, ".");
+    defer alloc.free(certs_base);
+    const certs_z = try alloc.dupeZ(u8, certs_base);
+    defer alloc.free(certs_z);
+    const empty_base = try empty_dir.realpathAlloc(alloc, ".");
+    defer alloc.free(empty_base);
+    const empty_z = try alloc.dupeZ(u8, empty_base);
+    defer alloc.free(empty_z);
+    const location: TrustLocation = .{ .file = "", .dirs = certs_z };
+    const absent: TrustLocation = .{ .file = "", .dirs = empty_z };
+
+    var unproven_ctx = try SslContext.initDaneVerifier();
+    defer unproven_ctx.deinit();
+    try std.testing.expect(try unproven_ctx.stageAndCommit(
+        location,
+        "",
+        CapathChainSemantics.unproven,
+    ));
+    try std.testing.expectEqual(@as(usize, 0), countStoreCerts(&unproven_ctx));
+    try std.testing.expect(!(try leafVerifies(alloc, &unproven_ctx, tmp.dir)));
+
+    var absent_ctx = try SslContext.initDaneVerifier();
+    defer absent_ctx.deinit();
+    try std.testing.expect(!(try absent_ctx.stageAndCommit(
+        absent,
+        "",
+        CapathChainSemantics.unproven,
+    )));
+
+    var proven_ctx = try SslContext.initDaneVerifier();
+    defer proven_ctx.deinit();
+    try std.testing.expect(try proven_ctx.stageAndCommit(
+        location,
+        "",
+        CapathChainSemantics.modern,
+    ));
+    try std.testing.expect(try leafVerifies(alloc, &proven_ctx, tmp.dir));
 }
 
 test "SslContext: the store swap keeps verification parameters" {
@@ -2884,6 +3157,7 @@ test "SslContext: the store swap keeps verification parameters" {
     try std.testing.expect(try ctx.stageAndCommit(
         .{ .file = "", .dirs = certs_z },
         probe_scratch,
+        null,
     ));
     const leaf_pem = try tmp.dir.readFileAlloc(alloc, "leaf.pem", 64 * 1024);
     defer alloc.free(leaf_pem);
