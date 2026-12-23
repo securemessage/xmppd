@@ -214,7 +214,8 @@ const xucred_version: c_uint = 0;
 /// LOCAL_PEERCRED for an accepted Unix-domain socket. The option lives at
 /// local(4) level 0, not SOL_SOCKET. Returns NotUnixSocket on any other
 /// fd or socket type, and rejects an unexpected xucred layout version.
-/// `errno_out`, when given, carries the raw errno on any failure.
+/// `errno_out`, when given, carries the raw errno when the syscall fails
+/// and a synthesised EPROTO when the answer is not a credential.
 pub fn peerCred(fd: posix.fd_t, errno_out: ?*u32) error{ NotUnixSocket, Unexpected }!PeerCred {
     var cred: xucred = undefined;
     var len: posix.socklen_t = @sizeOf(xucred);
@@ -226,9 +227,11 @@ pub fn peerCred(fd: posix.fd_t, errno_out: ?*u32) error{ NotUnixSocket, Unexpect
             else => error.Unexpected,
         };
     }
-    // A successful call is not proof of a unix peer: on inet sockets level
-    // 0 is IPPROTO_IP and optname 1 is IP_OPTIONS there, which the kernel
-    // answers without writing a byte. The credential is a fixed-size
+    // A successful call is not proof of a unix peer: on AF_INET sockets
+    // level 0 is IPPROTO_IP and optname 1 is IP_OPTIONS there, which the
+    // kernel answers without writing a byte. AF_INET6 rejects the call
+    // with EINVAL, which the switch above maps to NotUnixSocket. The
+    // credential is a fixed-size
     // structure, so anything but a complete copy is not one; never
     // validate bytes the kernel did not write.
     if (len < @sizeOf(xucred)) {
