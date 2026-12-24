@@ -98,6 +98,10 @@ pub const S2sSession = struct {
     stream: S2sStream,
     /// Whether the connection is closed.
     closed: bool = false,
+    /// Ident of the armed pre-authentication lifecycle deadline; 0 when
+    /// none. Peer progress re-arms it and authentication disarms it; its
+    /// expiry closes the session.
+    deadline_ident: usize = 0,
     /// TLS handshake state for kqueue integration.
     tls_state: ?TlsState = null,
     /// TLS connection — null for plain TCP, set after STARTTLS.

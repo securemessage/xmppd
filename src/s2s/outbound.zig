@@ -117,6 +117,10 @@ pub fn handleOutboundWritable(daemon: *S2sDaemon, batch: *ChangeList, slot: usiz
             log.info("outbound TCP connected to {s}:{d}", .{ conn.targetHost(), conn.target_port });
             conn.tcpConnected();
 
+            // The negotiation deadline takes over from the connect
+            // deadline: everything up to establishment is now bounded.
+            if (!daemon.touchNegotiationDeadline(batch, conn)) return;
+
             if (conn.is_direct_tls) {
                 // Direct TLS — start handshake immediately
                 startOutboundTls(daemon, batch, slot, conn);
@@ -187,6 +191,11 @@ pub fn handleOutboundReadable(daemon: *S2sDaemon, batch: *ChangeList, slot: usiz
     if (slot >= MAX_OUTBOUND_CONNS) return;
     const conn = daemon.outbound[slot] orelse return;
     if (conn.tls_pool_inflight) return;
+
+    // A readable event on a pre-establishment conn is peer progress. The
+    // refresh only touches an armed deadline: test rigs that never armed
+    // one stay unarmed.
+    if (conn.negotiation_ident != 0 and !daemon.touchNegotiationDeadline(batch, conn)) return;
 
     if (conn.isTlsHandshaking()) {
         continueOutboundTls(daemon, batch, slot, conn);
@@ -438,6 +447,7 @@ fn handleOutboundSaslSuccess(
     }
     log.info("outbound SASL success from {s}", .{conn.remote_domain});
     conn.handleAuthSuccess();
+    daemon.clearNegotiationDeadline(batch, conn);
 
     // Stream restart after SASL — must open new stream
     reader.reset();
@@ -555,6 +565,7 @@ fn answerDbAssertionVerdict(
     if (std.mem.eql(u8, result_type, "valid")) {
         log.info("outbound dialback verified by {s}", .{conn.remote_domain});
         conn.handleAuthSuccess();
+        daemon.clearNegotiationDeadline(batch, conn);
         _ = daemon.flushOutboundStanzas(batch, conn);
     } else if (is_error) {
         // XEP-0220 2.5: non-fatal for the stream; only this
@@ -3885,6 +3896,37 @@ test "S2sDaemon: a SASL success after our auth request establishes the stream" {
     const sent = wire[0..drainTlsPeer(&link.peer, &wire)];
     try std.testing.expect(std.mem.indexOf(u8, sent, "<auth") != null);
     try std.testing.expect(std.mem.indexOf(u8, sent, "<stream:stream") != null);
+}
+
+test "S2sDaemon: establishment disarms the outbound negotiation deadline" {
+    const alloc = std.testing.allocator;
+    var daemon = try S2sDaemon.init(alloc, "us.example");
+    defer daemon.deinit();
+
+    var link = try makeTestTlsLink(&daemon, "them.example");
+    defer link.deinit();
+    const conn = link.conn;
+
+    var scratch: [8]posix.Kevent = undefined;
+    var cl = ChangeList.init(&scratch);
+    var reader = XmlReader.init(alloc);
+    defer reader.deinit();
+
+    // Rig conns skip the connect completion that would arm the deadline;
+    // arm it directly so the disarm at establishment is observable.
+    try std.testing.expect(daemon.touchNegotiationDeadline(&cl, conn));
+    try std.testing.expect(conn.negotiation_ident != 0);
+
+    conn.stream.dane_verified = true;
+    conn.stream.state = .features_auth;
+    processOutboundEvent(&daemon, &cl, 0, conn, &reader, .{ .element_end = "features" });
+    try std.testing.expect(conn.sasl_auth_sent);
+    // Negotiating: the deadline is still armed through the auth exchange.
+    try std.testing.expect(conn.negotiation_ident != 0);
+
+    feedSaslOutcome(&daemon, conn, &cl, &reader, "success");
+    try std.testing.expect(conn.isEstablished());
+    try std.testing.expectEqual(@as(usize, 0), conn.negotiation_ident);
 }
 
 test "S2sDaemon: an unsolicited SASL failure and STARTTLS proceed fail the stream" {

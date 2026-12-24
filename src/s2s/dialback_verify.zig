@@ -285,6 +285,7 @@ pub fn handleDbVerifyResponse(daemon: *S2sDaemon, batch: *ChangeList, conn: *Out
     if (accepted) {
         session.inbound_dialback.setValid();
         session.stream.setAuthenticated();
+        daemon.clearInboundDeadline(batch, session);
         log.info("dialback callback: {s} verified, inbound session {d} authenticated", .{ origin, inbound_slot });
     } else {
         session.inbound_dialback.setInvalid();
@@ -690,6 +691,37 @@ test "S2sDaemon: dialback verdicts correlate by stream id and origin" {
     try std.testing.expect(!daemon.getInbound(1).?.isAuthenticatedDomain("them.example"));
     try std.testing.expect(daemon.getInbound(1).?.inbound_dialback.isFailed());
     try std.testing.expectEqual(@as(usize, 0), cb.conn.pendingVerifyCount());
+}
+
+test "S2sDaemon: authentication disarms the inbound lifecycle deadline" {
+    const alloc = std.testing.allocator;
+    var daemon = try S2sDaemon.init(alloc, "us.example");
+    defer daemon.deinit();
+
+    var cb = try makeTestCallbackConn(&daemon, "them.example");
+    defer cb.deinit();
+
+    const in1 = try makeTestInbound(alloc, &daemon, 1);
+    defer posix.close(in1.peer_fd);
+
+    var scratch: [16]posix.Kevent = undefined;
+    var cl = ChangeList.init(&scratch);
+    try std.testing.expect(daemon.touchInboundDeadline(&cl, in1.session));
+    try std.testing.expect(in1.session.deadline_ident != 0);
+
+    const key = "1111111111111111111111111111111111111111111111111111111111111111";
+    submitDbResult(&daemon, in1.session, &cl, "them.example", "us.example", key);
+    try std.testing.expectEqual(@as(usize, 1), cb.conn.pendingVerifyCount());
+    // Pre-authentication progress re-armed the deadline; it is still armed.
+    try std.testing.expect(in1.session.deadline_ident != 0);
+
+    var reader = XmlReader.init(alloc);
+    defer reader.deinit();
+    try std.testing.expect(daemon.getInbound(1) != null);
+    feedVerifyVerdict(&daemon, cb.conn, &cl, &reader, "valid", daemon.getInbound(1).?.getStreamId(), "them.example", "us.example");
+    try std.testing.expect(daemon.getInbound(1) != null);
+    try std.testing.expect(daemon.getInbound(1).?.isAuthenticatedDomain("them.example"));
+    try std.testing.expectEqual(@as(usize, 0), daemon.getInbound(1).?.deadline_ident);
 }
 
 test "S2sDaemon: dialback verdict for a reused inbound slot is discarded" {

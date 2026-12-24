@@ -204,6 +204,9 @@ pub fn handleInboundReadable(daemon: *S2sDaemon, batch: *ChangeList, slot: usize
 
 /// Continue a non-blocking TLS handshake for an inbound session.
 fn continueTlsHandshake(daemon: *S2sDaemon, batch: *ChangeList, slot: usize, session: *S2sSession) void {
+    // Handshake activity on a pre-authentication session is peer progress;
+    // a stalled handshake produces no events and the deadline expires.
+    if (session.deadline_ident != 0 and !daemon.touchInboundDeadline(batch, session)) return;
     const complete = session.continueHandshake() catch {
         log.err("inbound S2S id={d} TLS handshake failed", .{slot});
         daemon.closeInbound(batch, slot);
@@ -270,6 +273,11 @@ fn continueTlsHandshake(daemon: *S2sDaemon, batch: *ChangeList, slot: usize, ses
 
 /// Process a single XML event for an inbound S2S session.
 pub fn processInboundEvent(daemon: *S2sDaemon, session: *S2sSession, reader: *XmlReader, event: XmlEvent, batch: *ChangeList) void {
+    // A completed element before authentication is peer progress. The
+    // refresh only touches an armed deadline: test rigs that never armed
+    // one stay unarmed.
+    if (!session.stream.authenticated and session.deadline_ident != 0 and
+        !daemon.touchInboundDeadline(batch, session)) return;
     switch (event) {
         .stream_open => |elem| processInboundStreamOpen(daemon, session, elem, batch),
         .element_start => |elem| processInboundElementStart(daemon, session, reader, elem, batch),
@@ -1063,6 +1071,41 @@ pub fn failInboundQueueWrite(daemon: *S2sDaemon, session: *S2sSession, batch: ?*
     if (batch) |b| daemon.closeInbound(b, session.id);
 }
 
+/// Write the SASL EXTERNAL success and authenticate the session. Authentication
+/// ends the pre-authentication lifecycle: the deadline is disarmed here, and
+/// the fire path guards on stream state for batchless callers.
+fn writeInboundSaslSuccess(daemon: *S2sDaemon, session: *S2sSession, batch: ?*ChangeList) void {
+    var buf: [2048]u8 = undefined;
+    const success = beginInboundSaslSuccess(session, &buf) catch |err| {
+        if (err == error.AuthenticatedDomainSetFull) {
+            log.warn("inbound S2S id={d}: authenticated-domain set full; SASL EXTERNAL rejected", .{session.id});
+            const failure = session.buildSaslFailure(&buf, "policy") catch return;
+            session.queueWrite(failure) catch {
+                failInboundQueueWrite(daemon, session, batch, "SASL policy failure");
+                return;
+            };
+        } else {
+            log.err("inbound S2S id={d}: cannot build the SASL success", .{session.id});
+            const failure = session.buildSaslFailure(&buf, "internal-server-error") catch return;
+            session.queueWrite(failure) catch {
+                failInboundQueueWrite(daemon, session, batch, "SASL internal-error failure");
+                return;
+            };
+        }
+        return;
+    };
+    session.queueWrite(success) catch {
+        failInboundQueueWrite(daemon, session, batch, "SASL success");
+        return;
+    };
+    _ = session.flushWrite() catch {
+        if (batch) |b| daemon.closeInbound(b, session.id);
+        return;
+    };
+    if (batch) |b| daemon.clearInboundDeadline(b, session);
+    log.info("inbound S2S authenticated: remote={s}", .{session.getRemoteDomain()});
+}
+
 /// Execute an S2sStreamAction by building and queuing the appropriate XML response.
 pub fn executeAction(daemon: *S2sDaemon, session: *S2sSession, action: S2sStreamAction, batch: ?*ChangeList) void {
     var buf: [2048]u8 = undefined;
@@ -1124,35 +1167,7 @@ pub fn executeAction(daemon: *S2sDaemon, session: *S2sSession, action: S2sStream
                 }
             }
         },
-        .send_sasl_success => {
-            const success = beginInboundSaslSuccess(session, &buf) catch |err| {
-                if (err == error.AuthenticatedDomainSetFull) {
-                    log.warn("inbound S2S id={d}: authenticated-domain set full; SASL EXTERNAL rejected", .{session.id});
-                    const failure = session.buildSaslFailure(&buf, "policy") catch return;
-                    session.queueWrite(failure) catch {
-                        failInboundQueueWrite(daemon, session, batch, "SASL policy failure");
-                        return;
-                    };
-                } else {
-                    log.err("inbound S2S id={d}: cannot build the SASL success", .{session.id});
-                    const failure = session.buildSaslFailure(&buf, "internal-server-error") catch return;
-                    session.queueWrite(failure) catch {
-                        failInboundQueueWrite(daemon, session, batch, "SASL internal-error failure");
-                        return;
-                    };
-                }
-                return;
-            };
-            session.queueWrite(success) catch {
-                failInboundQueueWrite(daemon, session, batch, "SASL success");
-                return;
-            };
-            _ = session.flushWrite() catch {
-                if (batch) |b| daemon.closeInbound(b, session.id);
-                return;
-            };
-            log.info("inbound S2S authenticated: remote={s}", .{session.getRemoteDomain()});
-        },
+        .send_sasl_success => writeInboundSaslSuccess(daemon, session, batch),
         .send_sasl_failure => |reason| {
             const failure = session.buildSaslFailure(&buf, reason) catch return;
             session.queueWrite(failure) catch {
@@ -1531,6 +1546,10 @@ fn finishInboundDane(self: *S2sDaemon, session: *S2sSession, status: dns_async.T
     session.dane_phase = .none;
     session.dane_key = 0;
     session.dane_tlsa_status = status;
+    // The lookup's end is progress: the features go out now and the peer
+    // gets a fresh window to answer them. Without this a slow chain could
+    // spend most of the lifecycle window before the peer is asked anything.
+    if (session.deadline_ident != 0 and !self.touchInboundDeadline(batch, session)) return;
     // Re-arm the read interest performInboundDane held for the wait.
     batch.enableRead(session.fd, INBOUND_UDATA_BASE + slot) catch {
         // A lost EV_ENABLE strands the session with reads held off

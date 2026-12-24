@@ -241,6 +241,10 @@ pub const OutboundConnection = struct {
     dns_key: usize = 0,
     /// Ident of the armed per-target connect deadline; 0 when none.
     deadline_ident: usize = 0,
+    /// Ident of the armed negotiation deadline; 0 when none. Nonzero
+    /// between TCP connect and establishment: peer progress re-arms it,
+    /// and its expiry fails the attempt as temporary.
+    negotiation_ident: usize = 0,
     /// Ident of the armed retry backoff deadline; 0 when none. Nonzero
     /// means the conn is in backoff after a temporary failure (ADR-13):
     /// no attempt is running and new stanzas only join the queue.
