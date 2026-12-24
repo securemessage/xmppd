@@ -767,20 +767,27 @@ pub const LmdbBackend = struct {
 // Tests
 // ============================================================================
 
-fn freshTestDir() []const u8 {
-    const path = "/tmp/xmppd-test-lmdb";
-    std.fs.cwd().deleteTree(path) catch {};
-    return path;
+/// The per-test store directory inside the test's tmpDir: unique per
+/// test, removed wholesale by tmp.cleanup, so no fixed names or manual
+/// deleteTree calls are needed.
+fn testStoreDir(tmp: *const std.testing.TmpDir, buf: []u8, name: []const u8) ![]const u8 {
+    return std.fmt.bufPrint(buf, ".zig-cache/tmp/{s}/{s}", .{ &tmp.sub_path, name });
 }
 
 test "LmdbBackend: open and close" {
-    const path = freshTestDir();
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    var dir_buf: [160]u8 = undefined;
+    const path = try testStoreDir(&tmp, &dir_buf, "db");
     var db = try LmdbBackend.open(path, .{});
     db.close();
 }
 
 test "LmdbBackend: put and get" {
-    const path = freshTestDir();
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    var dir_buf: [160]u8 = undefined;
+    const path = try testStoreDir(&tmp, &dir_buf, "db");
     var db = try LmdbBackend.open(path, .{});
     defer db.close();
 
@@ -796,7 +803,10 @@ test "LmdbBackend: put and get" {
 }
 
 test "LmdbBackend: delete" {
-    const path = freshTestDir();
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    var dir_buf: [160]u8 = undefined;
+    const path = try testStoreDir(&tmp, &dir_buf, "db");
     var db = try LmdbBackend.open(path, .{});
     defer db.close();
 
@@ -810,7 +820,10 @@ test "LmdbBackend: delete" {
 }
 
 test "LmdbBackend: overwrite value" {
-    const path = freshTestDir();
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    var dir_buf: [160]u8 = undefined;
+    const path = try testStoreDir(&tmp, &dir_buf, "db");
     var db = try LmdbBackend.open(path, .{});
     defer db.close();
 
@@ -823,7 +836,10 @@ test "LmdbBackend: overwrite value" {
 }
 
 test "LmdbBackend: separate namespaces" {
-    const path = freshTestDir();
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    var dir_buf: [160]u8 = undefined;
+    const path = try testStoreDir(&tmp, &dir_buf, "db");
     var db = try LmdbBackend.open(path, .{});
     defer db.close();
 
@@ -840,7 +856,10 @@ test "LmdbBackend: separate namespaces" {
 }
 
 test "LmdbBackend: iterator prefix-bounded" {
-    const path = freshTestDir();
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    var dir_buf: [160]u8 = undefined;
+    const path = try testStoreDir(&tmp, &dir_buf, "db");
     var db = try LmdbBackend.open(path, .{});
     defer db.close();
 
@@ -860,7 +879,10 @@ test "LmdbBackend: iterator prefix-bounded" {
 }
 
 test "LmdbBackend: iterator honors a prefix past 256 bytes and rejects over-cap" {
-    const path = freshTestDir();
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    var dir_buf: [160]u8 = undefined;
+    const path = try testStoreDir(&tmp, &dir_buf, "db");
     var db = try LmdbBackend.open(path, .{});
     defer db.close();
 
@@ -908,7 +930,10 @@ test "LmdbBackend: iterator honors a prefix past 256 bytes and rejects over-cap"
 }
 
 test "LmdbBackend: iterator returns key and value" {
-    const path = freshTestDir();
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    var dir_buf: [160]u8 = undefined;
+    const path = try testStoreDir(&tmp, &dir_buf, "db");
     var db = try LmdbBackend.open(path, .{});
     defer db.close();
 
@@ -923,7 +948,10 @@ test "LmdbBackend: iterator returns key and value" {
 }
 
 test "LmdbBackend: writeBatch commit" {
-    const path = freshTestDir();
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    var dir_buf: [160]u8 = undefined;
+    const path = try testStoreDir(&tmp, &dir_buf, "db");
     var db = try LmdbBackend.open(path, .{});
     defer db.close();
 
@@ -942,7 +970,10 @@ test "LmdbBackend: writeBatch commit" {
 }
 
 test "LmdbBackend: writeBatch abort" {
-    const path = freshTestDir();
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    var dir_buf: [160]u8 = undefined;
+    const path = try testStoreDir(&tmp, &dir_buf, "db");
     var db = try LmdbBackend.open(path, .{});
     defer db.close();
 
@@ -955,7 +986,10 @@ test "LmdbBackend: writeBatch abort" {
 }
 
 test "LmdbBackend: abort after commit does not end the txn again" {
-    const path = freshTestDir();
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    var dir_buf: [160]u8 = undefined;
+    const path = try testStoreDir(&tmp, &dir_buf, "db");
     var db = try LmdbBackend.open(path, .{});
     defer db.close();
 
@@ -983,7 +1017,10 @@ test "LmdbBackend: abort after commit does not end the txn again" {
 }
 
 test "LmdbBackend: MAP_FULL is a hard error: no runtime env resize (T358)" {
-    const path = freshTestDir();
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    var dir_buf: [160]u8 = undefined;
+    const path = try testStoreDir(&tmp, &dir_buf, "db");
     var db = try LmdbBackend.open(path, .{ .map_size = 128 * 1024 });
     defer db.close();
 
@@ -1007,7 +1044,10 @@ test "LmdbBackend: MAP_FULL is a hard error: no runtime env resize (T358)" {
 }
 
 test "LmdbBackend: a commit that hits the map limit ends the batch and rolls back the DBI cache" {
-    const path = freshTestDir();
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    var dir_buf: [160]u8 = undefined;
+    const path = try testStoreDir(&tmp, &dir_buf, "db");
     // A small map is the fault hook (S9): at the map boundary a put can
     // succeed from the dirty page cache while the commit cannot allocate
     // the pages to write the batch out (MDB_MAP_FULL).
@@ -1041,7 +1081,10 @@ test "LmdbBackend: a commit that hits the map limit ends the batch and rolls bac
 }
 
 test "LmdbBackend: read-only open with create=false serves reads, refuses to write" {
-    const path = freshTestDir();
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    var dir_buf: [160]u8 = undefined;
+    const path = try testStoreDir(&tmp, &dir_buf, "db");
     // Seed with a writer open
     {
         var w = try LmdbBackend.open(path, .{});
@@ -1065,7 +1108,10 @@ test "LmdbBackend: read-only open with create=false serves reads, refuses to wri
 
 test "LmdbBackend: batch commit checks map usage and warns once" {
     const allocator = std.testing.allocator;
-    const path = freshTestDir();
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    var dir_buf: [160]u8 = undefined;
+    const path = try testStoreDir(&tmp, &dir_buf, "db");
     std.fs.cwd().makePath(path) catch {};
     var db = try LmdbBackend.open(path, .{ .map_size = 512 * 1024 });
     defer db.close();
@@ -1095,7 +1141,10 @@ test "LmdbBackend: read-only open needs only the locks namespace" {
 
     // Env provisioned with ONLY the "locks" DBI (a store written by an
     // older or foreign daemon): the read-only open must succeed.
-    const path = freshTestDir();
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    var dir_buf: [160]u8 = undefined;
+    const path = try testStoreDir(&tmp, &dir_buf, "db");
     std.fs.cwd().makePath(path) catch {};
     {
         var path_buf: [256:0]u8 = undefined;
@@ -1116,9 +1165,8 @@ test "LmdbBackend: read-only open needs only the locks namespace" {
 
     // An env WITHOUT the locks DBI still fails the read-only open: the
     // daemon must not boot into fail-open on a store it cannot read.
-    const path2 = "/tmp/xmppd-test-lmdb-n8b";
-    std.fs.cwd().deleteTree(path2) catch {};
-    defer std.fs.cwd().deleteTree(path2) catch {};
+    var dir2_buf: [160]u8 = undefined;
+    const path2 = try testStoreDir(&tmp, &dir2_buf, "db2");
     try std.fs.cwd().makePath(path2);
     {
         var path_buf: [256:0]u8 = undefined;
@@ -1149,9 +1197,10 @@ fn countOpenFds() usize {
 }
 
 test "LmdbBackend: putIfAbsent claims once and conflicts on committed keys" {
-    const path = "/tmp/xmppd-test-lmdb-putifabsent";
-    std.fs.cwd().deleteTree(path) catch {};
-    defer std.fs.cwd().deleteTree(path) catch {};
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    var dir_buf: [160]u8 = undefined;
+    const path = try testStoreDir(&tmp, &dir_buf, "db");
     try std.fs.cwd().makePath(path);
 
     var db = try LmdbBackend.open(path, .{ .create = false, .map_size = 16 * 1024 * 1024 });
@@ -1174,9 +1223,10 @@ test "LmdbBackend: a failed read-only open closes the env it created (D5)" {
     // provisioning pass that follows the failure would otherwise run a
     // second env on the same files while the first is still open, where
     // LMDB drops the process's lock-file locks.
-    const path = "/tmp/xmppd-test-lmdb-d5";
-    std.fs.cwd().deleteTree(path) catch {};
-    defer std.fs.cwd().deleteTree(path) catch {};
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    var dir_buf: [160]u8 = undefined;
+    const path = try testStoreDir(&tmp, &dir_buf, "db");
     try std.fs.cwd().makePath(path);
     {
         var path_buf: [256:0]u8 = undefined;
@@ -1202,7 +1252,10 @@ test "LmdbBackend: open advises MADV_NOCORE over the env map" {
     // map VMA from core dumps. Method: the test seam records the madvise
     // arguments; the advised range must have the me_mapsize length and
     // contain a value pointer LMDB returned from inside the map.
-    const path = freshTestDir();
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    var dir_buf: [160]u8 = undefined;
+    const path = try testStoreDir(&tmp, &dir_buf, "db");
     var info: MdbEnvInfoC = undefined;
     const users_ns = comptime backend.registered("users");
 
@@ -1241,7 +1294,10 @@ test "LmdbBackend: open advises MADV_NOCORE over the env map" {
 test "LmdbBackend: a madvise failure does not fail the open" {
     // Goal: open() succeeds and the store still works when MADV_NOCORE
     // cannot be applied. Method: the test seam returns an error.
-    const path = freshTestDir();
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    var dir_buf: [160]u8 = undefined;
+    const path = try testStoreDir(&tmp, &dir_buf, "db");
     madviseCall.result = -1;
     defer madviseCall.result = 0;
 
@@ -1330,7 +1386,10 @@ test "LmdbBackend: vmmap lookup exhaustion does not fail the open" {
     // the map in core dumps; it is never a verdict against the open
     // itself. Method: the seam fails every read; the open must still
     // succeed and no madvise can be attempted without a record.
-    const path = freshTestDir();
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    var dir_buf: [160]u8 = undefined;
+    const path = try testStoreDir(&tmp, &dir_buf, "db");
     vmmapCall.reset();
     defer vmmapCall.reset();
     vmmapCall.stub = true;
@@ -1372,7 +1431,10 @@ test "LmdbBackend: the real madvise marks the env VMA nocore" {
     // and the kernel records KVME_FLAG_NOCOREDUMP on it. Method: advise
     // over the found record's range, then re-read the record and check
     // the flag. An LMDB value pointer pins the VMA to the env map.
-    const path = freshTestDir();
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    var dir_buf: [160]u8 = undefined;
+    const path = try testStoreDir(&tmp, &dir_buf, "db");
     var db = try LmdbBackend.open(path, .{});
     defer db.close();
     const users_ns = comptime backend.registered("users");
@@ -1404,7 +1466,10 @@ test "LmdbBackend: a vmmap miss uses the not-found warning, not the exhaustion o
     // message, the exhaustion counter stays put, and no madvise is
     // attempted without a record. Method: the seam returns one vnode
     // record whose inode and filesystem cannot match the env map.
-    const path = freshTestDir();
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    var dir_buf: [160]u8 = undefined;
+    const path = try testStoreDir(&tmp, &dir_buf, "db");
     vmmapCall.reset();
     defer vmmapCall.reset();
     vmmapCall.stub = true;
@@ -1439,7 +1504,10 @@ fn expectPrefixScan(db: anytype, ns: []const u8, prefix: []const u8, want: usize
 }
 
 test "LmdbBackend: iterator scan over 0xFF tails, empty prefix, a shared-head owner and the exact cap" {
-    const path = freshTestDir();
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    var dir_buf: [160]u8 = undefined;
+    const path = try testStoreDir(&tmp, &dir_buf, "db");
     var db = try LmdbBackend.open(path, .{});
     defer db.close();
     const ns = comptime backend.registered("rosters");

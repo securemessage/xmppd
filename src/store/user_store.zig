@@ -511,9 +511,10 @@ test "claim window: real LMDB serializes the OIDC claim against a registration" 
     };
     defer oidc_ids.claim_window_hook = null;
 
-    const path = "/home/admin/tmp/xmppd-test-oidcwin-lmdb1";
-    std.fs.cwd().deleteTree(path) catch {};
-    defer std.fs.cwd().deleteTree(path) catch {};
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    var dir_buf: [160]u8 = undefined;
+    const path = try std.fmt.bufPrint(&dir_buf, ".zig-cache/tmp/{s}/db", .{&tmp.sub_path});
     try std.fs.cwd().makePath(path);
     var auth = try Lmdb.open(path, .{ .create = false, .map_size = 16 * 1024 * 1024 });
     defer auth.close();
@@ -550,9 +551,10 @@ test "claim window: real LMDB serializes a registration against the OIDC claim" 
     };
     defer oidc_ids.claim_window_hook = null;
 
-    const path = "/home/admin/tmp/xmppd-test-oidcwin-lmdb2";
-    std.fs.cwd().deleteTree(path) catch {};
-    defer std.fs.cwd().deleteTree(path) catch {};
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    var dir_buf: [160]u8 = undefined;
+    const path = try std.fmt.bufPrint(&dir_buf, ".zig-cache/tmp/{s}/db", .{&tmp.sub_path});
     try std.fs.cwd().makePath(path);
     var auth = try Lmdb.open(path, .{ .create = false, .map_size = 16 * 1024 * 1024 });
     defer auth.close();

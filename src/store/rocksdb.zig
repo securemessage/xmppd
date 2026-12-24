@@ -572,27 +572,27 @@ pub const RocksDbBackend = struct {
 // Tests
 // ============================================================================
 
-/// A path unique to this process and call, so two suites running at once do
-/// not open and delete each other's database.
-fn freshTestDir(buf: []u8) []const u8 {
-    test_dir_seq += 1;
-    return std.fmt.bufPrint(buf, "/tmp/xmppd-test-rocksdb-{d}-{d}", .{ std.c.getpid(), test_dir_seq }) catch unreachable;
+/// The per-test store directory inside the test's tmpDir: unique per
+/// test, removed wholesale by tmp.cleanup, so no fixed names or manual
+/// deleteTree calls are needed.
+fn testStoreDir(tmp: *const std.testing.TmpDir, buf: []u8) ![]const u8 {
+    return std.fmt.bufPrint(buf, ".zig-cache/tmp/{s}/db", .{&tmp.sub_path});
 }
 
-var test_dir_seq: u32 = 0;
-
 test "RocksDbBackend: open and close" {
-    var path_buf: [64]u8 = undefined;
-    const path = freshTestDir(&path_buf);
-    defer std.fs.cwd().deleteTree(path) catch {};
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    var path_buf: [160]u8 = undefined;
+    const path = try testStoreDir(&tmp, &path_buf);
     var db = try RocksDbBackend.open(path, .{});
     db.close();
 }
 
 test "RocksDbBackend: putIfAbsent claims once and conflicts on committed keys" {
-    var path_buf: [64]u8 = undefined;
-    const path = freshTestDir(&path_buf);
-    defer std.fs.cwd().deleteTree(path) catch {};
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    var path_buf: [160]u8 = undefined;
+    const path = try testStoreDir(&tmp, &path_buf);
     var db = try RocksDbBackend.open(path, .{});
     defer db.close();
 
@@ -611,9 +611,10 @@ test "RocksDbBackend: putIfAbsent claims once and conflicts on committed keys" {
 }
 
 test "RocksDbBackend: put and get" {
-    var path_buf: [64]u8 = undefined;
-    const path = freshTestDir(&path_buf);
-    defer std.fs.cwd().deleteTree(path) catch {};
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    var path_buf: [160]u8 = undefined;
+    const path = try testStoreDir(&tmp, &path_buf);
     var db = try RocksDbBackend.open(path, .{});
     defer db.close();
 
@@ -629,9 +630,10 @@ test "RocksDbBackend: put and get" {
 }
 
 test "RocksDbBackend: delete" {
-    var path_buf: [64]u8 = undefined;
-    const path = freshTestDir(&path_buf);
-    defer std.fs.cwd().deleteTree(path) catch {};
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    var path_buf: [160]u8 = undefined;
+    const path = try testStoreDir(&tmp, &path_buf);
     var db = try RocksDbBackend.open(path, .{});
     defer db.close();
 
@@ -646,9 +648,10 @@ test "RocksDbBackend: delete" {
 }
 
 test "RocksDbBackend: overwrite value" {
-    var path_buf: [64]u8 = undefined;
-    const path = freshTestDir(&path_buf);
-    defer std.fs.cwd().deleteTree(path) catch {};
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    var path_buf: [160]u8 = undefined;
+    const path = try testStoreDir(&tmp, &path_buf);
     var db = try RocksDbBackend.open(path, .{});
     defer db.close();
 
@@ -661,9 +664,10 @@ test "RocksDbBackend: overwrite value" {
 }
 
 test "RocksDbBackend: separate namespaces" {
-    var path_buf: [64]u8 = undefined;
-    const path = freshTestDir(&path_buf);
-    defer std.fs.cwd().deleteTree(path) catch {};
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    var path_buf: [160]u8 = undefined;
+    const path = try testStoreDir(&tmp, &path_buf);
     var db = try RocksDbBackend.open(path, .{});
     defer db.close();
 
@@ -680,9 +684,10 @@ test "RocksDbBackend: separate namespaces" {
 }
 
 test "RocksDbBackend: iterator prefix-bounded" {
-    var path_buf: [64]u8 = undefined;
-    const path = freshTestDir(&path_buf);
-    defer std.fs.cwd().deleteTree(path) catch {};
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    var path_buf: [160]u8 = undefined;
+    const path = try testStoreDir(&tmp, &path_buf);
     var db = try RocksDbBackend.open(path, .{});
     defer db.close();
 
@@ -702,9 +707,10 @@ test "RocksDbBackend: iterator prefix-bounded" {
 }
 
 test "RocksDbBackend: iterator honors a prefix past 256 bytes and rejects over-cap" {
-    var path_buf: [64]u8 = undefined;
-    const path = freshTestDir(&path_buf);
-    defer std.fs.cwd().deleteTree(path) catch {};
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    var path_buf: [160]u8 = undefined;
+    const path = try testStoreDir(&tmp, &path_buf);
     var db = try RocksDbBackend.open(path, .{});
     defer db.close();
 
@@ -750,9 +756,10 @@ test "RocksDbBackend: iterator honors a prefix past 256 bytes and rejects over-c
 }
 
 test "RocksDbBackend: iterator returns key and value" {
-    var path_buf: [64]u8 = undefined;
-    const path = freshTestDir(&path_buf);
-    defer std.fs.cwd().deleteTree(path) catch {};
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    var path_buf: [160]u8 = undefined;
+    const path = try testStoreDir(&tmp, &path_buf);
     var db = try RocksDbBackend.open(path, .{});
     defer db.close();
 
@@ -767,9 +774,10 @@ test "RocksDbBackend: iterator returns key and value" {
 }
 
 test "RocksDbBackend: writeBatch commit" {
-    var path_buf: [64]u8 = undefined;
-    const path = freshTestDir(&path_buf);
-    defer std.fs.cwd().deleteTree(path) catch {};
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    var path_buf: [160]u8 = undefined;
+    const path = try testStoreDir(&tmp, &path_buf);
     var db = try RocksDbBackend.open(path, .{});
     defer db.close();
 
@@ -788,9 +796,10 @@ test "RocksDbBackend: writeBatch commit" {
 }
 
 test "RocksDbBackend: writeBatch abort" {
-    var path_buf: [64]u8 = undefined;
-    const path = freshTestDir(&path_buf);
-    defer std.fs.cwd().deleteTree(path) catch {};
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    var path_buf: [160]u8 = undefined;
+    const path = try testStoreDir(&tmp, &path_buf);
     var db = try RocksDbBackend.open(path, .{});
     defer db.close();
 
@@ -803,9 +812,10 @@ test "RocksDbBackend: writeBatch abort" {
 }
 
 test "RocksDbBackend: abort after a commit attempt is a no-op" {
-    var path_buf: [64]u8 = undefined;
-    const path = freshTestDir(&path_buf);
-    defer std.fs.cwd().deleteTree(path) catch {};
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    var path_buf: [160]u8 = undefined;
+    const path = try testStoreDir(&tmp, &path_buf);
     var db = try RocksDbBackend.open(path, .{});
     defer db.close();
 
@@ -822,9 +832,10 @@ test "RocksDbBackend: abort after a commit attempt is a no-op" {
 }
 
 test "RocksDbBackend: a failed write ends the batch" {
-    var path_buf: [64]u8 = undefined;
-    const path = freshTestDir(&path_buf);
-    defer std.fs.cwd().deleteTree(path) catch {};
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    var path_buf: [160]u8 = undefined;
+    const path = try testStoreDir(&tmp, &path_buf);
     var db = try RocksDbBackend.open(path, .{});
     defer db.close();
 
@@ -847,9 +858,10 @@ test "RocksDbBackend: a failed write ends the batch" {
 }
 
 test "RocksDbBackend: reopen preserves data" {
-    var path_buf: [64]u8 = undefined;
-    const path = freshTestDir(&path_buf);
-    defer std.fs.cwd().deleteTree(path) catch {};
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    var path_buf: [160]u8 = undefined;
+    const path = try testStoreDir(&tmp, &path_buf);
     {
         var db = try RocksDbBackend.open(path, .{});
         try db.put("users", "alice", "persisted");
@@ -876,9 +888,10 @@ fn expectPrefixScan(db: anytype, ns: []const u8, prefix: []const u8, want: usize
 }
 
 test "RocksDbBackend: iterator scan over 0xFF tails, empty prefix, a shared-head owner and the exact cap" {
-    var path_buf: [64]u8 = undefined;
-    const path = freshTestDir(&path_buf);
-    defer std.fs.cwd().deleteTree(path) catch {};
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    var path_buf: [160]u8 = undefined;
+    const path = try testStoreDir(&tmp, &path_buf);
     var db = try RocksDbBackend.open(path, .{});
     defer db.close();
     const ns = comptime backend.registered("rosters");

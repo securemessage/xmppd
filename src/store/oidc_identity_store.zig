@@ -904,9 +904,10 @@ test "Resolver: concurrent first logins for one localpart bind exactly one" {
     // LMDB serializes write transactions, so four subjects racing for the
     // same suggestion end with exactly one binding.
     const Lmdb = lmdb_backend_mod.Backend;
-    const path = "/tmp/xmppd-test-oidcb-race";
-    std.fs.cwd().deleteTree(path) catch {};
-    defer std.fs.cwd().deleteTree(path) catch {};
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    var dir_buf: [160]u8 = undefined;
+    const path = try std.fmt.bufPrint(&dir_buf, ".zig-cache/tmp/{s}/db", .{&tmp.sub_path});
     try std.fs.cwd().makePath(path);
 
     var auth = try Lmdb.open(path, .{ .create = false, .map_size = 16 * 1024 * 1024 });

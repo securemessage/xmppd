@@ -114,7 +114,10 @@ test "parse basic config" {
     const allocator = std.testing.allocator;
 
     // Write a temp file
-    const tmp_path = "/tmp/xmppd-config-test.ini";
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    var path_buf: [160]u8 = undefined;
+    const tmp_path = try std.fmt.bufPrint(&path_buf, ".zig-cache/tmp/{s}/config-test.ini", .{&tmp.sub_path});
     {
         const file = try std.fs.cwd().createFile(tmp_path, .{});
         defer file.close();
@@ -136,7 +139,6 @@ test "parse basic config" {
             \\
         );
     }
-    defer std.fs.cwd().deleteFile(tmp_path) catch {};
 
     var cfg = try parse(allocator, tmp_path);
     defer cfg.deinit();
@@ -162,7 +164,10 @@ test "parse basic config" {
 test "parse with comments and empty lines" {
     const allocator = std.testing.allocator;
 
-    const tmp_path = "/tmp/xmppd-config-test2.ini";
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    var path_buf: [160]u8 = undefined;
+    const tmp_path = try std.fmt.bufPrint(&path_buf, ".zig-cache/tmp/{s}/config-test2.ini", .{&tmp.sub_path});
     {
         const file = try std.fs.cwd().createFile(tmp_path, .{});
         defer file.close();
@@ -178,7 +183,6 @@ test "parse with comments and empty lines" {
             \\
         );
     }
-    defer std.fs.cwd().deleteFile(tmp_path) catch {};
 
     var cfg = try parse(allocator, tmp_path);
     defer cfg.deinit();

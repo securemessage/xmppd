@@ -99,9 +99,11 @@ test "S2sDaemon: IPC lane close purges staged kevent entries before closeClient 
     defer daemon.deinit();
 
     // Listen on a temp socket and connect an IPC client directly.
-    const path = "/tmp/xmppd-s2s-ipc-test.sock";
-    std.fs.cwd().deleteFile(path) catch {};
-    defer std.fs.cwd().deleteFile(path) catch {};
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    var path_buf: [160]u8 = undefined;
+    // Cwd-relative so the path fits sun_path however deep the checkout is.
+    const path = try std.fmt.bufPrint(&path_buf, ".zig-cache/tmp/{s}/s2s-ipc.sock", .{&tmp.sub_path});
     try daemon.ipc.listen(path);
     defer daemon.ipc.deinit();
 
