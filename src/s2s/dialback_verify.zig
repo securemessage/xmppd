@@ -419,6 +419,12 @@ test "S2sDaemon: an exhausted outbound slot table answers the pending verify wit
 /// through the slot table (B5).
 pub fn submitDbResult(daemon: *S2sDaemon, session: *S2sSession, cl: *ChangeList, from: []const u8, to: []const u8, key: []const u8) void {
     const slot = session.id;
+    // These rigs exercise the dialback machinery as a post-TLS peer would:
+    // the TLS-boundary gate refuses dialback elements that arrive before
+    // STARTTLS, so the submission starts from the post-TLS auth state the
+    // production flow reaches only through the upgrade. Rigs that already
+    // placed the stream further along keep their state.
+    if (session.stream.isPreTls()) session.stream.state = .features_auth;
     var attrs = [_]xml.Attribute{ testAttr("from", from), testAttr("to", to) };
     const elem = xml.Element{
         .name = "db:result",
