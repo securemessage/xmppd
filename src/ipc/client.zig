@@ -368,9 +368,11 @@ test "IpcClient: connect failure before adoption leaves no dangling fd" {
     // must not be adopted before that allocation: self.fd would name a
     // descriptor the errdefer already closed, and the next close() would
     // double-close whatever reused the number.
-    const path = "/tmp/xmppd-test-ipc-noalloc.sock";
-    std.fs.cwd().deleteFile(path) catch {};
-    defer std.fs.cwd().deleteFile(path) catch {};
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    var path_buf: [160]u8 = undefined;
+    // Cwd-relative so the path fits sun_path however deep the checkout is.
+    const path = try std.fmt.bufPrint(&path_buf, ".zig-cache/tmp/{s}/noalloc.sock", .{&tmp.sub_path});
 
     const lfd = try posix.socket(posix.AF.UNIX, posix.SOCK.STREAM, 0);
     defer posix.close(lfd);

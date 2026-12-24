@@ -756,10 +756,9 @@ test "bindUnix: a stale socket path is reclaimed" {
 }
 
 test "bindUnix: long path refused, live listener and regular file refused, mode applied" {
-    var long_buf: [128]u8 = undefined;
-    const long_path = try std.fmt.bufPrintZ(&long_buf, "/tmp/{s}", .{"x" ** 110});
+    // A long relative component exceeds sun_path without touching /tmp.
     try std.testing.expectError(error.PathTooLong, bindUnix(&.{
-        .path = long_path,
+        .path = "x" ** 110,
         .mode = 0o600,
     }));
 

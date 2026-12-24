@@ -1376,11 +1376,10 @@ fn listenUnix(sock_path: []const u8) !posix.fd_t {
     return fd;
 }
 
-/// A private directory with a short absolute path for unix socket
-/// tests. testing.tmpDir lives under the checkout's .zig-cache, and
-/// sun_path is 104 bytes on FreeBSD, so socket paths built there break
-/// on a deep checkout (T436). mkdtemp creates the dir mode 0700; the
-/// path stays well under sun_path for any checkout depth.
+/// A private directory with a short cwd-relative path for unix socket
+/// tests. sun_path is 104 bytes on FreeBSD, so socket paths built from
+/// absolute paths break on a deep checkout (T436); the relative form
+/// stays well under it at any depth. mkdtemp creates the dir mode 0700.
 extern "c" fn mkdtemp(template: [*:0]u8) ?[*:0]u8;
 
 const SockDir = struct {
@@ -1403,8 +1402,11 @@ const SockDir = struct {
 };
 
 fn sockDir() !SockDir {
+    // mkdtemp creates no parents; the tmp root exists once any test in the
+    // process used testing.tmpDir, but ordering is not guaranteed.
+    try std.fs.cwd().makePath(".zig-cache/tmp");
     var tmpl: [104:0]u8 = @splat(0);
-    const base = "/tmp/xmppd-rt-XXXXXX";
+    const base = ".zig-cache/tmp/xmppd-rt-XXXXXX";
     @memcpy(tmpl[0..base.len], base);
     const dir = mkdtemp(&tmpl) orelse return error.SockDirFailed;
     const p = std.mem.sliceTo(dir, 0);

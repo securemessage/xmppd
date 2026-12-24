@@ -1185,8 +1185,6 @@ const IpcTestClient = struct {
 /// A daemon wired for tests: no lock checker, a rate limiter behind
 /// handler.policy, and a fresh unix socket under tmpDir. Initialized in
 /// place: handler and daemon hold pointers into this struct.
-var fixture_counter = std.atomic.Value(u32).init(0);
-
 const DaemonFixture = struct {
     tmp: std.testing.TmpDir,
     sock_path: []u8 = &.{},
@@ -1214,12 +1212,12 @@ const DaemonFixture = struct {
         self.* = .{ .tmp = std.testing.tmpDir(.{}) };
         errdefer self.tmp.cleanup();
 
-        // Short unique path: unix socket paths are capped at sun_path.
-        const n = fixture_counter.fetchAdd(1, .monotonic);
+        // Cwd-relative inside the fixture tmpDir: unix socket paths are
+        // capped at sun_path however deep the checkout is.
         self.sock_path = try std.fmt.allocPrint(
             allocator,
-            "/tmp/oidc-test-{d}-{d}.sock",
-            .{ std.c.getpid(), n },
+            ".zig-cache/tmp/{s}/oidc.sock",
+            .{&self.tmp.sub_path},
         );
         errdefer allocator.free(self.sock_path);
 
