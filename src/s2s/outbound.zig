@@ -1714,14 +1714,19 @@ test "S2sDaemon: handshake completion re-arm failure fails the attempt" {
 
     // The completed conn must not continue untimed: when the mandatory
     // completion re-arm cannot stage, the attempt fails instead of the
-    // conn holding its slot with no deadline.
+    // conn holding its slot with no deadline. The re-arm failure is the
+    // first staging inside the completion, so its counter increment is
+    // the failure's own signature; a conn that continued past it would
+    // die later in the post-TLS arms without the increment.
     var scratch0: [16]posix.Kevent = undefined;
     var arm_cl = ChangeList.init(&scratch0);
     try std.testing.expect(daemon.armNegotiationDeadline(&arm_cl, link.conn));
+    const closes_before = daemon.outbound_kevent_closes;
     var scratch: [0]posix.Kevent = undefined;
     var cl = ChangeList.init(&scratch);
     completeOutboundTls(&daemon, &cl, 0, link.conn);
 
+    try std.testing.expectEqual(closes_before + 1, daemon.outbound_kevent_closes);
     try std.testing.expect(daemon.outbound[0] == null or
         link.conn.retry_ident != 0 or link.conn.state == .failed);
 }
