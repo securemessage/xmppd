@@ -332,6 +332,15 @@ fn setupPolicyNamed(
     tls_policy: tls_mod.VerifyMode,
     dane_records: []const dns_mod.TlsaRecord,
 ) !SetupCtx {
+    const engine = try createPolicyEngine(alloc, use_tls);
+    return attachPolicySession(engine, domain, tls_policy, dane_records);
+}
+
+/// The engine half of setupPolicyNamed: creation reads the trust
+/// environment for the init-time store load, so tests pinning that load
+/// call this under their fixture overrides and attach only after the
+/// restore. Nothing here runs the loop or moves traffic.
+fn createPolicyEngine(alloc: std.mem.Allocator, use_tls: bool) !*Engine {
     cur_mutex.lock();
     cur_outcome = .{};
     cur_stanzas.clearRetainingCapacity();
@@ -341,7 +350,19 @@ fn setupPolicyNamed(
     engine.* = try xmppc.Engine.initTest(alloc);
     engine.setEventHandler(onEvent, null);
     if (use_tls) try engine.useTls(null);
+    return engine;
+}
 
+/// The session half of setupPolicyNamed: attach the socketpair, apply the
+/// lab rig controls and start the loop. Kept apart from creation so a
+/// trust-environment test can restore the process environment before the
+/// initial stream open can run on first writability.
+fn attachPolicySession(
+    engine: *Engine,
+    domain: []const u8,
+    tls_policy: tls_mod.VerifyMode,
+    dane_records: []const dns_mod.TlsaRecord,
+) !SetupCtx {
     var fds: [2]posix.fd_t = undefined;
     // std.posix lacks socketpair on FreeBSD in this zig version; std.c has it.
     if (std.c.socketpair(posix.AF.UNIX, posix.SOCK.STREAM | posix.SOCK.NONBLOCK, 0, &fds) != 0)
@@ -1825,8 +1846,14 @@ test "engine: the verified TLS contexts are trust-loaded at init, never on the l
     // first mutation, so an Engine.initTest failure cannot leak the
     // fixture paths into the next test in this process, and the scope
     // exits before any handshake so verification never rereads them.
+    // Setup errors are captured rather than propagated inside the block,
+    // so a restore failure surfacing at the same time is still observed;
+    // and cleanup registers before either error is returned, so a restore
+    // failure cannot strand the initialized engine.
     var restore_err: ?anyerror = null;
+    var setup_err: ?anyerror = null;
     var eng: Engine = undefined;
+    var eng_live = false;
     {
         defer {
             restoreEnv("SSL_CERT_FILE", saved_file) catch |e| {
@@ -1836,12 +1863,31 @@ test "engine: the verified TLS contexts are trust-loaded at init, never on the l
                 restore_err = e;
             };
         }
-        try setEnvOrFail("SSL_CERT_FILE", ca_z.ptr);
-        try setEnvOrFail("SSL_CERT_DIR", dirs_z.ptr);
-        eng = try Engine.initTest(alloc);
+        setup: {
+            setEnvOrFail("SSL_CERT_FILE", ca_z.ptr) catch |e| {
+                setup_err = e;
+                break :setup;
+            };
+            setEnvOrFail("SSL_CERT_DIR", dirs_z.ptr) catch |e| {
+                setup_err = e;
+                break :setup;
+            };
+            eng = Engine.initTest(alloc) catch |e| {
+                setup_err = e;
+                break :setup;
+            };
+            eng_live = true;
+        }
+    }
+    defer if (eng_live) eng.deinit();
+    if (setup_err) |e| {
+        if (restore_err) |re| std.debug.print(
+            "trust-environment restore also failed: {s}\n",
+            .{@errorName(re)},
+        );
+        return e;
     }
     if (restore_err) |e| return e;
-    defer eng.deinit();
     try std.testing.expect(eng.tls_ctx_ca != null);
     try std.testing.expect(eng.tls_ctx_dane != null);
 
@@ -1907,8 +1953,16 @@ test "engine: the DANE TLS context is trust-loaded at init" {
     // down before the control starts: the harness globals track one
     // active session at a time.
     {
+        // Only engine creation happens under the overrides: setup errors
+        // are captured rather than propagated inside the block so a
+        // simultaneous restore failure is still observed, and the engine
+        // cleanup registers before either error is returned. Attachment
+        // and the loop start wait until the environment is restored, so
+        // the initial stream open on first writability can never run
+        // under the overrides either.
         var restore_err: ?anyerror = null;
-        var ctx: SetupCtx = undefined;
+        var setup_err: ?anyerror = null;
+        var engine: ?*Engine = null;
         {
             defer {
                 restoreEnv("SSL_CERT_FILE", saved_file) catch |e| {
@@ -1918,12 +1972,38 @@ test "engine: the DANE TLS context is trust-loaded at init" {
                     restore_err = e;
                 };
             }
-            try setEnvOrFail("SSL_CERT_FILE", ca_z.ptr);
-            try setEnvOrFail("SSL_CERT_DIR", dirs_z.ptr);
-            ctx = try setupPolicy(alloc, true, .dane_first, &records);
+            setup: {
+                setEnvOrFail("SSL_CERT_FILE", ca_z.ptr) catch |e| {
+                    setup_err = e;
+                    break :setup;
+                };
+                setEnvOrFail("SSL_CERT_DIR", dirs_z.ptr) catch |e| {
+                    setup_err = e;
+                    break :setup;
+                };
+                engine = createPolicyEngine(alloc, true) catch |e| {
+                    setup_err = e;
+                    break :setup;
+                };
+            }
+        }
+        var engine_pending = engine != null;
+        defer if (engine_pending) {
+            engine.?.deinit();
+            alloc.destroy(engine.?);
+        };
+        if (setup_err) |e| {
+            if (restore_err) |re| std.debug.print(
+                "trust-environment restore also failed: {s}\n",
+                .{@errorName(re)},
+            );
+            return e;
         }
         if (restore_err) |e| return e;
+
+        var ctx = try attachPolicySession(engine.?, "localhost", .dane_first, &records);
         defer teardown(alloc, &ctx.rig, ctx.engine);
+        engine_pending = false;
 
         try driveTlsUpgrade(&server, &ctx.rig, false);
         defer if (ctx.rig.tls_conn) |*t| t.deinit();
