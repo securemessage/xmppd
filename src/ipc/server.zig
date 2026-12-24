@@ -33,13 +33,27 @@ extern "c" fn getgroups(ngroups: c_int, grouplist: [*]std.c.gid_t) c_int;
 const SOL_LOCAL: c_int = 0;
 const LOCAL_PEERCRED: c_int = 1;
 const XU_NGROUPS = 16;
+const XUCRED_VERSION: c_uint = 0;
+
+/// struct xucred (sys/ucred.h), mirrored from lib/net/bind.zig: cr_version,
+/// cr_uid, cr_ngroups counting cr_gid, cr_groups[16] with the effective gid
+/// first, then a pointer-sized union carrying cr_pid. The kernel copies all
+/// 88 bytes; a shorter declaration truncates the copy and never receives
+/// cr_pid.
 const Xucred = extern struct {
     cr_version: c_uint,
     cr_uid: std.c.uid_t,
     cr_ngroups: c_short,
+    _pad: u16 = 0,
     cr_groups: [XU_NGROUPS]std.c.gid_t,
-    cr_pid: std.c.pid_t,
+    cr_pid_union: extern union { unused: ?*anyopaque, pid: std.c.pid_t },
 };
+
+comptime {
+    std.debug.assert(@offsetOf(Xucred, "cr_groups") == 12);
+    std.debug.assert(@offsetOf(Xucred, "cr_pid_union") == 80);
+    std.debug.assert(@sizeOf(Xucred) == 88);
+}
 
 const so_nosigpipe: c_int = 0x0800; // SO_NOSIGPIPE (FreeBSD)
 
@@ -55,7 +69,18 @@ pub fn peerCredentialsAuthorized(fd: c_int, self_euid: std.c.uid_t, self_egid: s
     var cred: Xucred = undefined;
     var len: posix.socklen_t = @sizeOf(Xucred);
     if (std.c.getsockopt(fd, SOL_LOCAL, LOCAL_PEERCRED, @ptrCast(&cred), &len) != 0) return false;
+    // The credential is a fixed-size structure, so anything but a complete
+    // copy is not one: an AF_INET socket answers optname 1 at level 0 as
+    // IP_OPTIONS without writing an xucred at all.
     if (len < @sizeOf(Xucred)) return false;
+    return credentialGate(&cred, self_euid, self_egid);
+}
+
+/// The uid/gid decision over a fully read xucred. cr_version is validated
+/// first: XUCRED_VERSION 0 is the only layout the kernel defines, so any
+/// other value fails closed even when the uid or groups would match.
+fn credentialGate(cred: *const Xucred, self_euid: std.c.uid_t, self_egid: std.c.gid_t) bool {
+    if (cred.cr_version != XUCRED_VERSION) return false;
     if (cred.cr_uid == 0 or cred.cr_uid == self_euid) return true;
     const n: usize = @intCast(@min(@max(cred.cr_ngroups, 0), XU_NGROUPS));
     for (cred.cr_groups[0..n]) |g| {
@@ -652,6 +677,50 @@ test "IpcServer: peer gate reads cr_groups, not just the effective gid (T258)" {
             try std.testing.expect(peerCredentialsAuthorized(fds[0], euid + 1, g));
         }
     }
+}
+
+test "IpcServer: the xucred mirror matches the kernel layout" {
+    // The comptime assertions beside the type pin the layout at compile
+    // time; this test repeats them at runtime and proves a live read fills
+    // cr_pid, which the truncated 80-byte declaration never received.
+    try std.testing.expectEqual(@as(usize, 88), @sizeOf(Xucred));
+    try std.testing.expectEqual(@as(usize, 12), @offsetOf(Xucred, "cr_groups"));
+    try std.testing.expectEqual(@as(usize, 80), @offsetOf(Xucred, "cr_pid_union"));
+
+    var fds: [2]posix.fd_t = undefined;
+    if (std.c.socketpair(std.c.AF.UNIX, std.c.SOCK.STREAM, 0, &fds) != 0)
+        return error.SocketPairFailed;
+    defer posix.close(fds[0]);
+    defer posix.close(fds[1]);
+
+    var cred: Xucred = undefined;
+    var len: posix.socklen_t = @sizeOf(Xucred);
+    const rc = std.c.getsockopt(fds[0], SOL_LOCAL, LOCAL_PEERCRED, @ptrCast(&cred), &len);
+    try std.testing.expectEqual(@as(c_int, 0), rc);
+    try std.testing.expectEqual(@as(posix.socklen_t, @sizeOf(Xucred)), len);
+    try std.testing.expectEqual(std.c.getpid(), cred.cr_pid_union.pid);
+}
+
+test "IpcServer: the peer gate rejects an unknown xucred version" {
+    const euid = geteuid();
+    const egid = getegid();
+    var cred: Xucred = std.mem.zeroes(Xucred);
+
+    // Version 0 controls: root uid passes, and a foreign uid carrying the
+    // daemon's group passes through cr_groups.
+    try std.testing.expect(credentialGate(&cred, euid, egid));
+    cred.cr_uid = euid + 1;
+    cred.cr_ngroups = 1;
+    cred.cr_groups[0] = egid;
+    try std.testing.expect(credentialGate(&cred, euid, egid));
+
+    // Any other version fails closed, for root and for a matching uid alike.
+    cred.cr_version = 1;
+    try std.testing.expect(!credentialGate(&cred, euid, egid));
+    cred.cr_uid = 0;
+    try std.testing.expect(!credentialGate(&cred, euid, egid));
+    cred.cr_uid = euid;
+    try std.testing.expect(!credentialGate(&cred, euid, egid));
 }
 
 test "IpcServer: deinit cleans up socket file" {
