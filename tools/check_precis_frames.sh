@@ -17,10 +17,17 @@ fi
 # the same instructions but render them differently: llvm-objdump writes
 # "subq $0x280, %rsp" and "movl $0x10f0, %eax", GNU objdump writes
 # "sub $0x280,%rsp" and "mov $0x10f0,%eax". The patterns accept either so
-# the check does not depend on which objdump is first in PATH.
-parse_frame_hex() {
+# the check does not depend on which objdump is first in PATH. Operands are
+# lowercase hex in both flavors (uppercase appears only in llvm's trailing
+# "# imm = ..." comment, which the sub rule never reads). The sub rule is
+# anchored to the instruction field: leading whitespace, the hex address
+# and colon, the byte column of space separated hex pairs, then the
+# mnemonic; a mention in the bytes, an operand or a trailing comment does
+# not satisfy that shape. The subshell body keeps prologue and hex out of
+# the caller's shell (POSIX sh has no local).
+parse_frame_hex() (
     prologue=$(cat)
-    hex=$(printf '%s\n' "$prologue" | sed -n -E 's/.*subq?[[:space:]]+\$0x([0-9a-fA-F]+),[[:space:]]*%rsp.*/\1/p' | head -n 1)
+    hex=$(printf '%s\n' "$prologue" | sed -n -E 's/^[[:space:]]*[0-9a-f]+:[[:space:]]+([0-9a-f]{2}[[:space:]]+)+subq?[[:space:]]+\$0x([0-9a-f]+),[[:space:]]*%rsp.*/\2/p' | head -n 1)
     if [ -z "$hex" ]; then
         # Large frames use __zig_probe_stack: movl $N,%eax; call probe; subq %rax,%rsp.
         # Only the full sequence proves the immediate is a frame size: the move
@@ -30,7 +37,7 @@ parse_frame_hex() {
             function imm_hex(line,    n, parts, i, tok) {
                 n = split(line, parts, /[ \t,]+/)
                 for (i = 1; i <= n; i++) {
-                    if (parts[i] ~ /^\$0x[0-9a-fA-F]+$/) {
+                    if (parts[i] ~ /^\$0x[0-9a-f]+$/) {
                         tok = parts[i]
                         sub(/^\$0x/, "", tok)
                         return tok
@@ -38,7 +45,7 @@ parse_frame_hex() {
                 }
                 return ""
             }
-            /[ \t]movl?[ \t]+\$0x[0-9a-fA-F]+,[ \t]*%eax/ {
+            /[ \t]movl?[ \t]+\$0x[0-9a-f]+,[ \t]*%eax/ {
                 cand = imm_hex($0)
                 probe_seen = 0
                 next
@@ -57,8 +64,15 @@ parse_frame_hex() {
         ')
     fi
     printf '%s' "$hex"
-}
+)
 
+# binary, symbol and required are positional and therefore function scoped
+# already. prologue, frame_hex and frame are deliberately not subshell
+# scoped: the exit paths are the fail-closed core of the check and must
+# terminate the script itself, while a subshell body would demote them to
+# a return status the caller chain then has to propagate. The script is
+# linear, so the temporaries never collide, and parse_frame_hex is
+# subshell scoped on its own.
 check_symbol_impl() {
     binary=$1
     symbol=$2
@@ -132,6 +146,26 @@ if [ "$self_test" -eq 1 ]; then
     expect_parse "gnu sub immediate parses" \
         "$(printf '  201614:\t48 83 ec 40           \tsub    $0x40,%%rsp')" \
         40
+    # The operand is lowercase in both flavors; only llvm's trailing comment
+    # carries uppercase, and the anchored rule never reads it.
+    expect_parse "uppercase hex operand is not a frame size" \
+        "$(printf '  201614: 48 83 ec 40                  \tsubq\t$0xAB, %%rsp')" \
+        ""
+    expect_parse "llvm uppercase comment parses the lowercase operand" \
+        "$(printf '  201614: 48 81 ec b0 0a 00 00          \tsubq\t$0xab0, %%rsp            # imm = 0xAB0')" \
+        ab0
+    # The anchor requires the instruction shape: address, colon, byte column,
+    # mnemonic. A mention in a trailing comment or in running text is not an
+    # adjustment.
+    expect_parse "sub in a trailing comment is not a frame size" \
+        "$(printf '  201614: 48 89 e5                      \tmovq\t%%rsp, %%rbp    # sub $0x40,%%rsp')" \
+        ""
+    expect_parse "a mention without the instruction shape is not a frame size" \
+        'note: sub $0x40,%rsp appears in the stream' \
+        ""
+    expect_parse "missing byte column is not a frame size" \
+        "$(printf '  201614: \tsubq\t$0x40, %%rsp')" \
+        ""
     expect_parse "llvm probe-stack frame parses" \
         "$(printf '  14b6ac4: b8 f0 10 00 00               \tmovl\t$0x10f0, %%eax           # imm = 0x10F0\n  14b6ac9: e8 22 c3 58 00               \tcallq\t0x1a42df0 <__zig_probe_stack>\n  14b6ace: 48 29 c4                      \tsubq\t%%rax, %%rsp')" \
         10f0
