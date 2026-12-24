@@ -66,13 +66,14 @@ parse_frame_hex() (
     printf '%s' "$hex"
 )
 
-# binary, symbol and required are positional and therefore function scoped
-# already. prologue, frame_hex and frame are deliberately not subshell
-# scoped: the exit paths are the fail-closed core of the check and must
-# terminate the script itself, while a subshell body would demote them to
-# a return status the caller chain then has to propagate. The script is
-# linear, so the temporaries never collide, and parse_frame_hex is
-# subshell scoped on its own.
+# Positional parameters are scoped to the call, but the named variables
+# assigned from them (binary, symbol, required) are ordinary shell
+# variables, as are prologue, frame_hex and frame; none of them collide
+# because the script is linear. check_symbol_impl is deliberately not a
+# subshell body: its exit paths are the fail-closed core of the check and
+# must terminate the script itself, not demote to a return status the
+# caller chain then has to propagate. parse_frame_hex is subshell scoped
+# on its own.
 check_symbol_impl() {
     binary=$1
     symbol=$2

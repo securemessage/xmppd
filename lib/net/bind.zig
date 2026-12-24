@@ -229,8 +229,9 @@ pub fn peerCred(fd: posix.fd_t, errno_out: ?*u32) error{ NotUnixSocket, Unexpect
     }
     // A successful call is not proof of a unix peer: on AF_INET sockets
     // level 0 is IPPROTO_IP and optname 1 is IP_OPTIONS there, which the
-    // kernel answers without writing a byte. AF_INET6 rejects the call
-    // with EINVAL, which the switch above maps to NotUnixSocket. The
+    // kernel answers without writing a byte when no IP options are
+    // configured. AF_INET6 rejects the call with EINVAL, which the
+    // switch above maps to NotUnixSocket. The
     // credential is a fixed-size
     // structure, so anything but a complete copy is not one; never
     // validate bytes the kernel did not write.
