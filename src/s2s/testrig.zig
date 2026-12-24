@@ -115,7 +115,7 @@ pub fn installTrustFileCtx(
     daemon: *S2sDaemon,
     cert_dir: std.fs.Dir,
     pem_file: []const u8,
-    kind: enum { client_dane, verifier },
+    kind: enum { client_dane, client_ca, verifier },
 ) !void {
     const alloc = std.testing.allocator;
     const base = try cert_dir.realpathAlloc(alloc, ".");
@@ -125,6 +125,7 @@ pub fn installTrustFileCtx(
 
     var ctx = switch (kind) {
         .client_dane => try SslContext.initClientDaneWithCert(null, null),
+        .client_ca => try SslContext.initClientVerified(),
         .verifier => try SslContext.initDaneVerifier(),
     };
     errdefer ctx.deinit();
@@ -132,6 +133,7 @@ pub fn installTrustFileCtx(
     try ctx.loadVerifyFile(pem_path);
     switch (kind) {
         .client_dane => daemon.tls_client_ctx_dane = ctx,
+        .client_ca => daemon.tls_client_ctx_ca = ctx,
         .verifier => daemon.dane_verify_ctx = ctx,
     }
 }

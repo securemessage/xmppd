@@ -2372,18 +2372,6 @@ test "engine: the resolver is built at init, never on the loop" {
     try std.testing.expect(eng.resolver != null);
 }
 
-test "engine: the verified TLS contexts are trust-loaded at init, never on the loop" {
-    // The system trust store load walks the CA certificate directory;
-    // doing it in Engine.init keeps that file I/O off the event loop for
-    // every later begin_tls, so a first verified session cannot stall the
-    // sessions that never consult the store (same rule as the resolver).
-    const alloc = std.testing.allocator;
-    var eng = try Engine.initTest(alloc);
-    defer eng.deinit();
-    try std.testing.expect(eng.tls_ctx_ca != null);
-    try std.testing.expect(eng.tls_ctx_dane != null);
-}
-
 test "engine: a full slot map releases the prepared session (T283)" {
     const alloc = std.testing.allocator;
     var eng = try Engine.initTest(alloc);

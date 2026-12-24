@@ -1944,6 +1944,29 @@ fn serveTlsResponses(
     key_path: [*:0]const u8,
     n: *std.atomic.Value(usize),
 ) void {
+    serveTlsResponsesImpl(cert_path, key_path, n, null);
+}
+
+/// As serveTlsResponses, counting the handshakes the server completes.
+/// A verdict-boundary test proves the client finished its handshake before
+/// refusing: TLS completes on the client first, so a server-side accept
+/// success means the refusal afterwards cannot be a handshake failure.
+fn serveTlsResponsesCounted(
+    cert_path: [*:0]const u8,
+    key_path: [*:0]const u8,
+    n: *std.atomic.Value(usize),
+    handshakes: *std.atomic.Value(usize),
+) void {
+    serveTlsResponsesImpl(cert_path, key_path, n, handshakes);
+}
+
+// quality: allow locals real TLS server fixture: listener, TLS objects, accept loop, read buffer
+fn serveTlsResponsesImpl(
+    cert_path: [*:0]const u8,
+    key_path: [*:0]const u8,
+    n: *std.atomic.Value(usize),
+    handshakes: ?*std.atomic.Value(usize),
+) void {
     const method = c.TLS_server_method() orelse return;
     const ctx = c.SSL_CTX_new(method) orelse return;
     defer c.SSL_CTX_free(ctx);
@@ -1979,6 +2002,7 @@ fn serveTlsResponses(
         _ = c.SSL_set_fd(ssl_ptr, conn);
         served += 1;
         if (c.SSL_accept(ssl_ptr) != 1) continue; // mismatch case dies here
+        if (handshakes) |h| _ = h.fetchAdd(1, .release);
         var buf: [4096]u8 = undefined;
         var total: usize = 0;
         while (total < buf.len and std.time.milliTimestamp() < deadline) {
@@ -3717,10 +3741,11 @@ test "TLS: a TLSA record OpenSSL cannot load fails closed instead of claiming a 
     @memcpy(tlsa_rdata[3..], &spki);
 
     var port = std.atomic.Value(usize).init(0);
+    var handshakes = std.atomic.Value(usize).init(0);
     const th = try std.Thread.spawn(
         .{},
-        serveTlsResponses,
-        .{ cert_path.ptr, key_path.ptr, &port },
+        serveTlsResponsesCounted,
+        .{ cert_path.ptr, key_path.ptr, &port, &handshakes },
     );
     defer th.join();
     const dl = std.time.milliTimestamp() + 3000;
@@ -3744,6 +3769,15 @@ test "TLS: a TLSA record OpenSSL cannot load fails closed instead of claiming a 
         HttpError.TlsHandshakeFailed,
         client.get(std.testing.allocator, url, testOptions(5000, 2000)),
     );
+    // The pin: the server completed its accept, which TLS only reaches
+    // after the client's own handshake succeeded. Without that evidence an
+    // unrelated handshake failure would satisfy the expectError above and
+    // the verdict boundary could regress untested.
+    const hdl = std.time.milliTimestamp() + 3000;
+    while (handshakes.load(.acquire) == 0 and std.time.milliTimestamp() < hdl) {
+        std.Thread.sleep(std.time.ns_per_ms);
+    }
+    try std.testing.expectEqual(@as(usize, 1), handshakes.load(.acquire));
 }
 
 test "TLS: no TLSA published falls back to PKIX with the CA bundle" {

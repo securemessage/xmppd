@@ -1760,3 +1760,160 @@ test "engine: schedule/cancelTimer from foreign threads while the loop runs" {
     alloc.destroy(engine);
     try std.testing.expect(!probe.canceled_fired);
 }
+
+// Trust-environment control for the trust-load test: the load reads
+// SSL_CERT_FILE/SSL_CERT_DIR once at Engine.init, so the test points them
+// at its fixture before init and restores them right after. Tests run
+// sequentially in one process, and the restore completes before any other
+// engine is built.
+extern "c" fn setenv(name: [*:0]const u8, value: [*:0]const u8, overwrite: c_int) c_int;
+extern "c" fn unsetenv(name: [*:0]const u8) c_int;
+
+/// Snapshot one environment variable so a test can restore it exactly:
+/// getenv's slice aliases the environment block, so the value is copied
+/// before any setenv runs.
+fn snapshotEnv(alloc: std.mem.Allocator, name: [*:0]const u8) !?[:0]u8 {
+    const val = std.posix.getenv(std.mem.span(name)) orelse return null;
+    return try alloc.dupeZ(u8, val);
+}
+
+fn restoreEnv(name: [*:0]const u8, saved: ?[:0]u8) void {
+    if (saved) |val| {
+        std.debug.assert(setenv(name, val.ptr, 1) == 0);
+    } else {
+        std.debug.assert(unsetenv(name) == 0);
+    }
+}
+
+test "engine: the verified TLS contexts are trust-loaded at init, never on the loop" {
+    // The system trust store load walks the CA certificate directory;
+    // doing it in Engine.init keeps that file I/O off the event loop for
+    // every later begin_tls, so a first verified session cannot stall the
+    // sessions that never consult the store. A non-null context says
+    // nothing about the store, so the trust environment points at a
+    // fixture CA and a real handshake runs through the engine's context:
+    // dropping the load from init fails the chain, and the never-loaded
+    // control refuses the same peer, so completion cannot come from a
+    // verification-less context.
+    const alloc = std.testing.allocator;
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    try test_support.genDaneTaRig(alloc, tmp.dir);
+    try tmp.dir.makeDir("empty-certs");
+
+    const base = try tmp.dir.realpathAlloc(alloc, ".");
+    defer alloc.free(base);
+    const ca_z = try std.fmt.allocPrintSentinel(alloc, "{s}/ca.pem", .{base}, 0);
+    defer alloc.free(ca_z);
+    const dirs_z = try std.fmt.allocPrintSentinel(alloc, "{s}/empty-certs", .{base}, 0);
+    defer alloc.free(dirs_z);
+    const cert_z = try std.fmt.allocPrintSentinel(alloc, "{s}/cert.pem", .{base}, 0);
+    defer alloc.free(cert_z);
+    const key_z = try std.fmt.allocPrintSentinel(alloc, "{s}/key.pem", .{base}, 0);
+    defer alloc.free(key_z);
+
+    const saved_file = try snapshotEnv(alloc, "SSL_CERT_FILE");
+    defer if (saved_file) |v| alloc.free(v);
+    const saved_dir = try snapshotEnv(alloc, "SSL_CERT_DIR");
+    defer if (saved_dir) |v| alloc.free(v);
+    std.debug.assert(setenv("SSL_CERT_FILE", ca_z.ptr, 1) == 0);
+    std.debug.assert(setenv("SSL_CERT_DIR", dirs_z.ptr, 1) == 0);
+
+    var eng = try Engine.initTest(alloc);
+    defer eng.deinit();
+    restoreEnv("SSL_CERT_FILE", saved_file);
+    restoreEnv("SSL_CERT_DIR", saved_dir);
+    try std.testing.expect(eng.tls_ctx_ca != null);
+    try std.testing.expect(eng.tls_ctx_dane != null);
+
+    // The positive: the leaf chains to the fixture CA alone, so only the
+    // anchors loaded at init can satisfy it.
+    var server_ctx = try ssl_mod.SslContext.initServer(cert_z, key_z);
+    defer server_ctx.deinit();
+    server_ctx.disableKtls();
+    try expectHandshakeVerifies(&eng.tls_ctx_ca.?, &server_ctx);
+
+    // The control: a verified context whose store was never loaded must
+    // refuse the same peer, or the positive proves nothing.
+    var bare_ctx = try ssl_mod.SslContext.initClientVerified();
+    defer bare_ctx.deinit();
+    bare_ctx.disableKtls();
+    try expectHandshakeRefused(&bare_ctx, cert_z, key_z);
+}
+
+/// Drive a socketpair handshake between a client on `client_ctx` and a
+/// server on `server_ctx` and require both ends to complete. AF_UNIX never
+/// offloads kTLS, and both contexts disable it regardless.
+fn expectHandshakeVerifies(client_ctx: *ssl_mod.SslContext, server_ctx: *ssl_mod.SslContext) !void {
+    var fds: [2]posix.fd_t = undefined;
+    if (std.c.socketpair(std.c.AF.UNIX, std.c.SOCK.STREAM | std.c.SOCK.NONBLOCK, 0, &fds) != 0)
+        return error.SocketPairFailed;
+    defer posix.close(fds[0]);
+    defer posix.close(fds[1]);
+
+    client_ctx.disableKtls();
+    var server = try ssl_mod.SslConn.init(server_ctx.*, fds[1]);
+    defer {
+        server.shutdown();
+        server.deinit();
+    }
+    var client = try ssl_mod.SslConn.initClient(client_ctx.*, fds[0], "localhost");
+    defer {
+        client.shutdown();
+        client.deinit();
+    }
+    try client.setHostname("localhost");
+
+    var c_done = false;
+    var s_done = false;
+    const deadline = std.time.milliTimestamp() + 5000;
+    while ((!c_done or !s_done) and std.time.milliTimestamp() < deadline) {
+        if (!c_done) c_done = (try client.doHandshake()) == .complete;
+        if (!s_done) s_done = (try server.doHandshake()) == .complete;
+    }
+    try std.testing.expect(c_done);
+    try std.testing.expect(s_done);
+}
+
+/// The refusal counterpart of expectHandshakeVerifies: a client on
+/// `client_ctx` must fail the chain built from `cert_z`/`key_z`, while the
+/// server side is driven so the client's alert is what ends the exchange.
+fn expectHandshakeRefused(
+    client_ctx: *ssl_mod.SslContext,
+    cert_z: [*:0]const u8,
+    key_z: [*:0]const u8,
+) !void {
+    var server_ctx = try ssl_mod.SslContext.initServer(cert_z, key_z);
+    defer server_ctx.deinit();
+    server_ctx.disableKtls();
+
+    var fds: [2]posix.fd_t = undefined;
+    if (std.c.socketpair(std.c.AF.UNIX, std.c.SOCK.STREAM | std.c.SOCK.NONBLOCK, 0, &fds) != 0)
+        return error.SocketPairFailed;
+    defer posix.close(fds[0]);
+    defer posix.close(fds[1]);
+
+    var server = try ssl_mod.SslConn.init(server_ctx, fds[1]);
+    defer {
+        server.shutdown();
+        server.deinit();
+    }
+    var client = try ssl_mod.SslConn.initClient(client_ctx.*, fds[0], "localhost");
+    defer {
+        client.shutdown();
+        client.deinit();
+    }
+    try client.setHostname("localhost");
+
+    var refused = false;
+    const deadline = std.time.milliTimestamp() + 5000;
+    while (!refused and std.time.milliTimestamp() < deadline) {
+        _ = server.doHandshake() catch {};
+        _ = client.doHandshake() catch {
+            refused = true;
+            break;
+        };
+        if (server.fatal) break;
+    }
+    try std.testing.expect(refused);
+}

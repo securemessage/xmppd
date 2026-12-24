@@ -2492,6 +2492,8 @@ pub fn build(b: *std.Build) void {
     test_dns_async_step.dependOn(&run_dns_async_tests.step);
     const test_xmppc_step = b.step("test-xmppc", "Run only the xmppc library tests");
     test_xmppc_step.dependOn(&run_xmppc_tests.step);
+    const test_xmppc_socketpair_step = b.step("test-xmppc-socketpair", "Run only the xmppc socketpair rig tests");
+    test_xmppc_socketpair_step.dependOn(&run_socketpair_tests.step);
     test_gen_docs_step.dependOn(&run_gen_docs_tests.step);
 
     const test_step = b.step("test", "Run all library tests");
