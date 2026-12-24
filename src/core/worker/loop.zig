@@ -128,6 +128,14 @@ pub const TimerEvent = struct {
     /// Number of times the timer has fired since last `poll()` call.
     /// Normally 1, but can be >1 if the event loop was delayed.
     overrun: i64,
+    /// True when this event is not a firing but the kernel's rejection of
+    /// the timer's own registration: the EV_ERROR receipt for its EV_ADD,
+    /// surfaced here instead of being dropped so the owner learns that the
+    /// deadline it believes in does not exist. The owner must not treat it
+    /// as elapsed time: a retry or backoff re-armed through its ordinary
+    /// deferral path keeps its interval, while an immediate fire would
+    /// spin the loop as every re-arm fails the same way.
+    arm_failed: bool,
 };
 
 /// Information about a signal event.
@@ -367,8 +375,31 @@ pub const ChangeList = struct {
         try self.append(ev);
     }
 
-    /// Remove a timer.
+    /// Remove a timer. A same-batch staged arm is cancelled outright:
+    /// pairing the add with a delete would still submit the add when the
+    /// changelist is too full to take the delete, and the owner that
+    /// already cleared its ident would leave a timer nothing ever
+    /// disarms. Only an arm that already went to the kernel needs the
+    /// delete staged.
     pub fn removeTimer(self: *ChangeList, ident: usize) !void {
+        var i = self.len;
+        while (i > 0) {
+            i -= 1;
+            const ev = self.buf[i];
+            if (ev.filter != std.c.EVFILT.TIMER or ev.ident != ident) continue;
+            if (ev.flags & std.c.EV.DELETE != 0) return;
+            if (ev.flags & std.c.EV.ADD != 0) {
+                // Order-preserving removal, the purgeFd compaction rule:
+                // a swap would invert another timer's staged add/delete pair.
+                var dst = i;
+                for (i + 1..self.len) |src| {
+                    self.buf[dst] = self.buf[src];
+                    dst += 1;
+                }
+                self.len -= 1;
+            }
+            return;
+        }
         try self.append(makeKevent(ident, std.c.EVFILT.TIMER, std.c.EV.DELETE, 0));
     }
 
@@ -904,12 +935,44 @@ pub const EventLoop = struct {
     /// fail, it is re-issued once without a timeout; if it still fails, the
     /// remaining stale entries are isolated one by one (deep fallback;
     /// ChangeList.purgeFd should make it unreachable).
+    ///
+    /// A changelist larger than the event buffer never goes down in one
+    /// call: the kernel needs one eventlist slot per failed change, so a
+    /// batch that big can always fail wholesale and take every timer-arm
+    /// receipt with it. The submission chunks at event-buffer capacity
+    /// instead, so even the all-changes-fail case leaves room for every
+    /// receipt. Only the last chunk carries the caller's timeout; the
+    /// earlier chunks return at once (their events redeliver regardless,
+    /// since a knote that cannot be reported stays pending).
     fn keventHardened(
         self: *EventLoop,
         changes: []const posix.Kevent,
         timeout_ptr: ?*const posix.timespec,
     ) !usize {
-        var changelist = changes;
+        if (changes.len <= self.event_buf.len) {
+            return self.submitChunk(changes, timeout_ptr, 0);
+        }
+        var out: usize = 0;
+        var offset: usize = 0;
+        while (offset < changes.len) {
+            const end = @min(offset + self.event_buf.len, changes.len);
+            const tmo: ?*const posix.timespec = if (end == changes.len) timeout_ptr else null;
+            out += try self.submitChunk(changes[offset..end], tmo, out);
+            offset = end;
+        }
+        return out;
+    }
+
+    /// One kevent() submission of at most event-buffer-capacity changes,
+    /// with the surviving events compacted into event_buf[base..]. Returns
+    /// the count appended at base.
+    fn submitChunk(
+        self: *EventLoop,
+        changes: []const posix.Kevent,
+        timeout_ptr: ?*const posix.timespec,
+        base: usize,
+    ) !usize {
+        const changelist = changes;
         var tmo = timeout_ptr;
         var reissued = false;
         while (true) {
@@ -917,36 +980,18 @@ pub const EventLoop = struct {
                 self.kq,
                 changelist.ptr,
                 @intCast(changelist.len),
-                self.event_buf.ptr,
-                @intCast(self.event_buf.len),
+                self.event_buf[base..].ptr,
+                @intCast(self.event_buf.len - base),
                 tmo,
             );
             switch (posix.errno(rc)) {
-                .SUCCESS => {
-                    // Drop changelist-failure receipts, compacting real events
-                    // down; every other event passes through untouched.
-                    const n: usize = @intCast(rc);
-                    var out: usize = 0;
-                    var receipts: usize = 0;
-                    for (self.event_buf[0..n]) |ev| {
-                        if (isDroppedReceipt(changelist, ev)) {
-                            receipts += 1;
-                            continue;
-                        }
-                        self.event_buf[out] = ev;
-                        out += 1;
-                    }
-                    if (receipts > 0) {
-                        std.log.scoped(.xmppd).warn(
-                            "kevent changelist: dropped {d}/{d} churn-failure receipts (stale fd entries)",
-                            .{ receipts, changelist.len },
-                        );
-                    }
-                    return out;
-                },
+                .SUCCESS => return self.compactReceipts(changelist, base, @intCast(rc)),
                 .INTR => continue,
-                .NOMEM => return error.SystemResources,
-                .BADF, .NOENT, .INVAL => {
+                .BADF, .NOENT, .INVAL, .NOMEM => {
+                    // NOMEM joins the batch-failure class: it is how the
+                    // kernel reports that the eventlist could not hold every
+                    // failure receipt, and erring the call here would stop
+                    // the daemon with every owner blind to the arms it lost.
                     if (!reissued) {
                         // No room for receipts: re-issue once, no timeout,
                         // so every failed change comes back as an EV_ERROR
@@ -956,30 +1001,91 @@ pub const EventLoop = struct {
                         tmo = null;
                         continue;
                     }
-                    // Isolate: one bad entry must not poison the batch.
-                    var isolated: usize = 0;
-                    var none_ptr: [0]posix.Kevent = undefined;
-                    for (changelist) |ch| {
-                        const one = [_]posix.Kevent{ch};
-                        const r1 = std.c.kevent(self.kq, &one, 1, &none_ptr, 0, null);
-                        if (posix.errno(r1) != .SUCCESS) {
-                            isolated += 1;
-                            logChangeFailure("isolated", ch, r1);
-                        }
-                    }
-                    if (isolated > 0) {
-                        std.log.scoped(.xmppd).warn(
-                            "kevent changelist: dropped {d}/{d} stale entries (fd already closed)",
-                            .{ isolated, changelist.len },
-                        );
-                    }
-                    // Re-poll with an empty changelist for the actual events.
-                    changelist = &.{};
-                    continue;
+                    return self.isolateBatch(changelist, base);
                 },
                 else => return error.SystemResources,
             }
         }
+    }
+
+    /// Drop changelist-failure receipts from the n events a submission
+    /// returned, compacting the survivors down at base; every other event
+    /// passes through untouched. Returns the surviving count.
+    fn compactReceipts(
+        self: *EventLoop,
+        changelist: []const posix.Kevent,
+        base: usize,
+        n: usize,
+    ) usize {
+        var out: usize = 0;
+        var receipts: usize = 0;
+        for (self.event_buf[base..][0..n]) |ev| {
+            if (isDroppedReceipt(changelist, ev)) {
+                receipts += 1;
+                continue;
+            }
+            self.event_buf[base + out] = ev;
+            out += 1;
+        }
+        if (receipts > 0) {
+            std.log.scoped(.xmppd).warn(
+                "kevent changelist: dropped {d}/{d} churn-failure receipts (stale fd entries)",
+                .{ receipts, changelist.len },
+            );
+        }
+        return out;
+    }
+
+    /// Deep fallback after a re-issued batch still fails: isolate the bad
+    /// entries one syscall each so they cannot poison the rest. A failed
+    /// timer arm cannot be dropped even here: the owner believes in a
+    /// deadline that does not exist, so the failure is synthesized into
+    /// the event stream as the timer's own EV_ERROR receipt, capacity
+    /// permitting. Returns the count of events appended at base.
+    fn isolateBatch(self: *EventLoop, changelist: []const posix.Kevent, base: usize) usize {
+        var isolated: usize = 0;
+        var out: usize = 0;
+        var none_ptr: [0]posix.Kevent = undefined;
+        for (changelist) |ch| {
+            const one = [_]posix.Kevent{ch};
+            const r1 = std.c.kevent(self.kq, &one, 1, &none_ptr, 0, null);
+            if (posix.errno(r1) == .SUCCESS) continue;
+            isolated += 1;
+            logChangeFailure("isolated", ch, r1);
+            const failed_arm = ch.filter == std.c.EVFILT.TIMER and ch.flags & std.c.EV.ADD != 0;
+            if (failed_arm and base + out < self.event_buf.len) {
+                self.event_buf[base + out] = posix.Kevent{
+                    .ident = ch.ident,
+                    .filter = std.c.EVFILT.TIMER,
+                    .flags = std.c.EV.ERROR,
+                    .fflags = 0,
+                    .data = 0,
+                    .udata = ch.udata,
+                };
+                out += 1;
+            }
+        }
+        if (isolated > 0) {
+            std.log.scoped(.xmppd).warn(
+                "kevent changelist: dropped {d}/{d} stale entries (fd already closed)",
+                .{ isolated, changelist.len },
+            );
+        }
+        // Re-poll with an empty changelist for the actual events; capacity
+        // after the synthesized receipts goes to them.
+        if (base + out >= self.event_buf.len) return out;
+        var no_changes: [0]posix.Kevent = undefined;
+        const rp = std.c.kevent(
+            self.kq,
+            &no_changes,
+            0,
+            self.event_buf[base + out ..].ptr,
+            @intCast(self.event_buf.len - base - out),
+            null,
+        );
+        if (posix.errno(rp) != .SUCCESS) return out;
+        const rn: usize = @intCast(rp);
+        return out + self.compactReceipts(changelist, base + out, rn);
     }
 
     /// A submission receipt (EV_ERROR for a changelist entry) matches one of
@@ -1033,13 +1139,16 @@ pub const EventLoop = struct {
 
     fn translateKevent(kev: posix.Kevent) Event {
         // Timer events translate first: a timer arm failure surfaces as the
-        // timer's own event (the owner must treat its deadline as expired,
-        // fail-closed), never as a meaningless fd error on the timer ident.
+        // timer's own event, never as a meaningless fd error on the timer
+        // ident. The EV_ERROR flag separates the rejection receipt from a
+        // genuine firing: only a changelist receipt carries it, and only an
+        // arm failure is ever passed through as a timer event.
         if (kev.filter == std.c.EVFILT.TIMER) {
             return .{ .timer = .{
                 .ident = kev.ident,
                 .udata = kev.udata,
                 .overrun = kev.data,
+                .arm_failed = kev.flags & std.c.EV.ERROR != 0,
             } };
         }
 
@@ -1763,6 +1872,85 @@ test "ChangeList: purgeFd leaves a staged timer that shares the fd's ident" {
     try std.testing.expectEqual(std.c.EVFILT.TIMER, out[0].filter);
 }
 
+test "ChangeList: removeTimer cancels a staged add outright, even when full" {
+    var scratch: [4]posix.Kevent = undefined;
+    var batch = ChangeList.init(&scratch);
+
+    try batch.addTimer(42, 5_000, true, 0xD);
+    // Fill the rest of the changelist: a delete would have no room, so
+    // pairing add+delete would submit the ownerless add. True cancellation
+    // needs no slot: the staged add leaves the batch instead.
+    try batch.addTimer(43, 5_000, true, 0);
+    try batch.addTimer(44, 5_000, true, 0);
+    try batch.addTimer(45, 5_000, true, 0);
+    try std.testing.expectError(error.ChangeListFull, batch.addTimer(46, 5_000, true, 0));
+
+    try batch.removeTimer(42);
+    for (batch.slice()) |ev| {
+        try std.testing.expect(!(ev.filter == std.c.EVFILT.TIMER and ev.ident == 42));
+    }
+    try std.testing.expectEqual(@as(usize, 3), batch.count());
+}
+
+test "ChangeList: removeTimer stages a delete only for a kernel-side timer" {
+    var scratch: [4]posix.Kevent = undefined;
+    var batch = ChangeList.init(&scratch);
+
+    // Nothing staged for the ident: the timer lives kernel-side, so the
+    // delete must reach it there.
+    try batch.removeTimer(42);
+    try std.testing.expectEqual(@as(usize, 1), batch.count());
+    try std.testing.expect(batch.slice()[0].flags & std.c.EV.DELETE != 0);
+
+    // A second cancel of the same timer coalesces: the delete is already
+    // staged, no duplicate accumulates.
+    try batch.removeTimer(42);
+    try std.testing.expectEqual(@as(usize, 1), batch.count());
+}
+
+test "EventLoop: a changelist beyond the event buffer still arms its timers" {
+    // Six bad-fd read arms produce more failure receipts than the 4-slot
+    // event buffer could ever hold in one syscall. Submitted whole, the
+    // kernel cannot report them and the batch fails; chunked at buffer
+    // capacity every chunk leaves room for its receipts, so the two valid
+    // timer arms in the same batch survive and fire.
+    var loop = try EventLoop.init(std.testing.allocator, 4);
+    defer loop.deinit();
+
+    var changes: [8]posix.Kevent = undefined;
+    for (0..6) |i| {
+        changes[i] = posix.Kevent{
+            .ident = 9000 + i,
+            .filter = std.c.EVFILT.READ,
+            .flags = std.c.EV.ADD,
+            .fflags = 0,
+            .data = 0,
+            .udata = 0,
+        };
+    }
+    for (0..2) |i| {
+        changes[6 + i] = posix.Kevent{
+            .ident = 500 + i,
+            .filter = std.c.EVFILT.TIMER,
+            .flags = std.c.EV.ADD | std.c.EV.ONESHOT,
+            .fflags = 0,
+            .data = 30,
+            .udata = 0,
+        };
+    }
+
+    _ = try loop.submitAndPoll(&changes, 0);
+
+    var fired: usize = 0;
+    var attempts: usize = 0;
+    while (attempts < 10 and fired < 2) : (attempts += 1) {
+        for (try loop.poll(60)) |ev| {
+            if (ev == .timer and !ev.timer.arm_failed) fired += 1;
+        }
+    }
+    try std.testing.expectEqual(@as(usize, 2), fired);
+}
+
 test "EventLoop: a timer receipt with EV_ERROR translates as the timer, fail-closed" {
     // An EV_ERROR receipt on a timer ident is the arm failure surfacing.
     // It must reach the owner as the timer's own event so the deadline is
@@ -1776,7 +1964,25 @@ test "EventLoop: a timer receipt with EV_ERROR translates as the timer, fail-clo
         .udata = 0,
     };
     switch (EventLoop.translateKevent(kev)) {
-        .timer => |t| try std.testing.expectEqual(@as(usize, 42), t.ident),
+        .timer => |t| {
+            try std.testing.expectEqual(@as(usize, 42), t.ident);
+            try std.testing.expect(t.arm_failed);
+        },
+        else => return error.TestUnexpectedResult,
+    }
+
+    // A genuine firing carries no EV_ERROR: the owner must see it as
+    // elapsed time, never as a rejected arm.
+    const fired = posix.Kevent{
+        .ident = 42,
+        .filter = std.c.EVFILT.TIMER,
+        .flags = 0,
+        .fflags = 0,
+        .data = 1,
+        .udata = 0,
+    };
+    switch (EventLoop.translateKevent(fired)) {
+        .timer => |t| try std.testing.expect(!t.arm_failed),
         else => return error.TestUnexpectedResult,
     }
 

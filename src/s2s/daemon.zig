@@ -914,7 +914,16 @@ pub const S2sDaemon = struct {
     /// deadline ident, and each kind's handler matches it against the field
     /// that kind arms, so an ident routes to exactly one of them and a
     /// stale one is dropped by all.
-    fn handleTimerEvent(self: *S2sDaemon, batch: *ChangeList, ident: usize) void {
+    fn handleTimerEvent(self: *S2sDaemon, batch: *ChangeList, ident: usize, arm_failed: bool) void {
+        // A kernel-rejected arm is not elapsed time. For the deadlines the
+        // fail-closed-as-expiry treatment stands: the protective bound the
+        // conn believes in does not exist, and continuing unbounded is
+        // worse than tearing down. The retry backoff is different: firing
+        // it early would skip the ADR-13 interval, so it re-arms instead.
+        if (arm_failed and ident < CONNECT_DEADLINE_IDENT_BASE and ident != LISTENER_RESUME_IDENT) {
+            self.rearmRetryDeadline(batch, ident);
+            return;
+        }
         if (ident == LISTENER_RESUME_IDENT) {
             self.resumeListener(batch);
             return;
@@ -939,16 +948,25 @@ pub const S2sDaemon = struct {
             if (conn.negotiation_ident != ident) continue;
             if (conn.tls_pool_inflight) {
                 // The conn waits on the handshake pool, not the peer: the
-                // work always completes off-loop and re-enters the conn,
-                // so the window starts over. Failing now would tear the
-                // conn down under the pool's handoff. A re-arm that cannot
-                // stage leaves the conn without a kernel timer until the
+                // work always completes off-loop and re-enters the conn.
+                // Failing now would tear the conn down under the pool's
+                // handoff. The re-arm window is clipped by the same
+                // lifecycle bounds a refresh is: the pool timeout is
+                // operator-configurable and can exceed the caps, so an
+                // unclipped re-arm could extend the negotiation past them.
+                // A bound already passed, or a re-arm that cannot stage,
+                // leaves the conn without a kernel timer until the
                 // completion, which is guaranteed and bounded by the pool's
                 // own handshake timeout: the mandatory re-arm there either
                 // restores the deadline or fails the attempt.
-                batch.addTimer(conn.negotiation_ident, NEGOTIATION_DEADLINE_MS, true, 0) catch {
-                    log.warn("outbound {s}: negotiation deadline re-arm failed during pool handoff", .{conn.remote_domain});
-                };
+                const now = self.now_ms();
+                if (negotiationWindowMs(conn, now)) |window| {
+                    batch.addTimer(conn.negotiation_ident, window, true, 0) catch {
+                        log.warn("outbound {s}: negotiation deadline re-arm failed during pool handoff", .{conn.remote_domain});
+                        return;
+                    };
+                    conn.negotiation_refresh_pass = self.pass_seq;
+                }
                 return;
             }
             // A progress refresh staged earlier in this very batch must not
@@ -966,7 +984,16 @@ pub const S2sDaemon = struct {
             conn.negotiation_ident = 0;
             _ = outbound_negotiation_expiries.fetchAdd(1, .monotonic);
             log.warn("outbound {s}: negotiation deadline expired; failing the attempt", .{conn.remote_domain});
-            self.advanceOrFailOutbound(batch, conn, "remote-server-timeout", .temporary);
+            // The window was clipped to the queue lifetime, so the fire can
+            // mean the stanza is undeliverable no matter what targets remain:
+            // fail the attempt outright for the ADR-13 bounce instead of
+            // walking the list for a queue that can no longer be served.
+            const now = self.now_ms();
+            if (conn.queue_started_ms != 0 and now - conn.queue_started_ms >= QUEUE_LIFETIME_MS) {
+                self.failOutboundAttempt(batch, conn, "remote-server-timeout");
+            } else {
+                self.advanceOrFailOutbound(batch, conn, "remote-server-timeout", .temporary);
+            }
             return;
         }
         // Stale ident: the conn established, failed or closed first.
@@ -1048,7 +1075,12 @@ pub const S2sDaemon = struct {
     /// attempt and returns false, and the caller must not touch the conn
     /// afterwards. No-op once established, failed or never armed (a conn
     /// without a deadline stays unarmed, which keeps test rigs exempt),
-    /// and coalesced inside one loop pass.
+    /// and coalesced inside one loop pass. A conn whose TLS handshake the
+    /// pool owns cannot progress on its own, so the touch is also a no-op
+    /// there: the completion is bounded by the pool's own timeout, and the
+    /// mandatory re-arm at completion re-evaluates the lifecycle bounds
+    /// once the fd and TLS objects are back under loop ownership. Tearing
+    /// down here instead would reset attempt state the pool still owns.
     pub fn touchNegotiationDeadline(
         self: *S2sDaemon,
         batch: *ChangeList,
@@ -1056,6 +1088,7 @@ pub const S2sDaemon = struct {
     ) bool {
         if (conn.state == .established or conn.state == .failed) return true;
         if (conn.negotiation_ident == 0) return true;
+        if (conn.tls_pool_inflight) return true;
         const now = self.now_ms();
         if (conn.negotiation_started_ms == 0) conn.negotiation_started_ms = now;
         const window = negotiationWindowMs(conn, now) orelse {
@@ -1114,6 +1147,30 @@ pub const S2sDaemon = struct {
         return self.touchInboundDeadline(batch, session);
     }
 
+    /// The session's remaining pre-authentication lifecycle budget, or
+    /// null when the cap has passed: the session is then closed exactly
+    /// as the expiry would close it and the caller must not touch it
+    /// afterwards. Every authentication decision shares this one check,
+    /// so a verdict delivered in the batch ahead of the timer event
+    /// cannot authenticate a session whose lifecycle has already ended.
+    pub fn inboundLifecycleRemainingMs(
+        self: *S2sDaemon,
+        batch: *ChangeList,
+        session: *S2sSession,
+    ) ?i64 {
+        const now = self.now_ms();
+        if (session.deadline_started_ms == 0) session.deadline_started_ms = now;
+        const remaining = INBOUND_CAP_MS - (now - session.deadline_started_ms);
+        if (remaining > 0) return remaining;
+        _ = inbound_lifecycle_expiries.fetchAdd(1, .monotonic);
+        log.warn(
+            "inbound S2S session id={d}: lifecycle bound passed pre-authentication",
+            .{session.id},
+        );
+        self.closeInbound(batch, session.id);
+        return null;
+    }
+
     /// Re-arm the session's pre-authentication lifecycle deadline after
     /// meaningful progress. One EV_ADD resets an armed EVFILT_TIMER in
     /// place, so the refresh needs no remove. The refresh is bounded by
@@ -1131,18 +1188,7 @@ pub const S2sDaemon = struct {
     ) bool {
         if (session.stream.authenticated) return true;
         if (session.deadline_ident == 0) return true;
-        const now = self.now_ms();
-        if (session.deadline_started_ms == 0) session.deadline_started_ms = now;
-        const remaining = INBOUND_CAP_MS - (now - session.deadline_started_ms);
-        if (remaining <= 0) {
-            _ = inbound_lifecycle_expiries.fetchAdd(1, .monotonic);
-            log.warn(
-                "inbound S2S session id={d}: lifecycle bound passed pre-authentication",
-                .{session.id},
-            );
-            self.closeInbound(batch, session.id);
-            return false;
-        }
+        const remaining = self.inboundLifecycleRemainingMs(batch, session) orelse return false;
         if (self.pass_seq != 0 and session.deadline_ident != 0 and
             session.deadline_refresh_pass == self.pass_seq) return true;
         const window: u32 = @intCast(@min(@as(i64, INBOUND_DEADLINE_MS), remaining));
@@ -1192,6 +1238,32 @@ pub const S2sDaemon = struct {
             }
             log.info("outbound {s}: retrying after temporary failure", .{conn.remote_domain});
             self.initiateOutbound(batch, conn, conn.remote_domain);
+            return;
+        }
+    }
+
+    /// The kernel rejected the retry backoff's arm: the wait the conn is
+    /// owed never started. Firing the retry now would skip the ADR-13
+    /// interval entirely, so the same interval re-stages instead. The
+    /// queue-lifetime bound is re-checked exactly as a real fire would,
+    /// and a conn whose queue expired bounces rather than wait again.
+    fn rearmRetryDeadline(self: *S2sDaemon, batch: *ChangeList, ident: usize) void {
+        self.batch = batch;
+        var it = self.pool.connections.valueIterator();
+        while (it.next()) |conn_ptr| {
+            const conn = conn_ptr.*;
+            if (conn.retry_ident != ident) continue;
+            if (self.now_ms() - conn.queue_started_ms >= QUEUE_LIFETIME_MS) {
+                conn.retry_ident = 0;
+                self.failOutboundInitiation(batch, conn, "remote-server-timeout");
+                return;
+            }
+            batch.addTimer(ident, conn.retry_delay_ms, true, 0) catch {
+                conn.retry_ident = 0;
+                self.failOutboundInitiation(batch, conn, "internal-error");
+                return;
+            };
+            log.warn("outbound {s}: retry backoff re-armed after kernel rejected its arm", .{conn.remote_domain});
             return;
         }
     }
@@ -1457,6 +1529,7 @@ pub const S2sDaemon = struct {
             return;
         };
         conn.retry_ident = ident;
+        conn.retry_delay_ms = delay;
         log.warn("outbound {s}: temporary failure ({s}); retry {d} in {d} ms", .{
             conn.remote_domain, reason, conn.retry_attempt, delay,
         });
@@ -1590,14 +1663,25 @@ pub const S2sDaemon = struct {
     }
 
     /// Clear every pending dialback record keyed to an inbound slot across
-    /// all outbound callback conns. Bounded by the conn and table sizes; a
-    /// verdict arriving later matches nothing and is discarded as unmatched.
+    /// all outbound callback conns. The scan covers the pool map as well
+    /// as the slot table: a conn whose async DNS is still pending lives
+    /// only in the pool, and a db:verify sent later for a dead stream is
+    /// a leaked exchange. Bounded by the conn and table sizes; a verdict
+    /// arriving later matches nothing and is discarded as unmatched.
     fn releaseDialbackForInbound(self: *S2sDaemon, slot: usize) void {
         for (&self.outbound) |*slot_conn| {
             const conn = slot_conn.* orelse continue;
-            for (&conn.db_pending) |*pending| {
-                if (pending.in_use and pending.inbound_slot == slot) pending.* = .{};
-            }
+            releaseDialbackOnConn(conn, slot);
+        }
+        var it = self.pool.connections.valueIterator();
+        while (it.next()) |conn_ptr| {
+            releaseDialbackOnConn(conn_ptr.*, slot);
+        }
+    }
+
+    fn releaseDialbackOnConn(conn: *OutboundConnection, slot: usize) void {
+        for (&conn.db_pending) |*pending| {
+            if (pending.in_use and pending.inbound_slot == slot) pending.* = .{};
         }
     }
 
@@ -1748,7 +1832,7 @@ fn dispatchLoopEvent(daemon: *S2sDaemon, batch: *ChangeList, ev: event_loop_mod.
         .signal => |s| handleLoopSignal(daemon, s),
         .fd_readable => |e| dispatchLoopReadable(daemon, batch, e),
         .fd_writable => |e| dispatchLoopWritable(daemon, batch, e),
-        .timer => |t| daemon.handleTimerEvent(batch, t.ident),
+        .timer => |t| daemon.handleTimerEvent(batch, t.ident, t.arm_failed),
         else => {},
     }
 }
@@ -2635,10 +2719,48 @@ test "S2sDaemon: a retry deadline re-initiates the outbound resolve" {
     const ident = rig.conn.retry_ident;
     try std.testing.expect(ident != 0);
 
-    daemon.handleTimerEvent(&cl, ident);
+    daemon.handleTimerEvent(&cl, ident, false);
     try std.testing.expect(rig.conn.retry_ident == 0);
     try std.testing.expect(rig.conn.dns_key != 0);
     try std.testing.expectEqual(@as(usize, 1), rig.conn.pendingCount());
+}
+
+test "S2sDaemon: a rejected retry arm re-stages the backoff instead of firing early" {
+    const alloc = std.testing.allocator;
+    var daemon = try S2sDaemon.init(alloc, "us.example");
+    defer daemon.deinit();
+    daemon.bindResolver();
+    makeBufferOnlyClient(&daemon, alloc);
+
+    const dead = try nsFixtureSocket();
+    defer posix.close(dead.fd);
+    daemon.resolver.setServer(try std.net.Address.parseIp("127.0.0.1", dead.port));
+
+    const rig = try makeVerifyRig(alloc, &daemon, "them.example");
+    defer posix.close(rig.submitter_peer);
+    defer posix.close(rig.other_peer);
+
+    var scratch: [8]posix.Kevent = undefined;
+    var cl = ChangeList.init(&scratch);
+    daemon.deliverResolution(&cl, rig.conn, .failed, null);
+    const ident = rig.conn.retry_ident;
+    try std.testing.expect(ident != 0);
+    try std.testing.expect(rig.conn.retry_delay_ms != 0);
+
+    // The kernel rejecting the arm is not elapsed time: firing here would
+    // skip the ADR-13 backoff, so the same interval re-stages under the
+    // same ident and no resolve is re-initiated.
+    cl.reset();
+    daemon.handleTimerEvent(&cl, ident, true);
+    try std.testing.expectEqual(ident, rig.conn.retry_ident);
+    try std.testing.expect(rig.conn.dns_key == 0);
+    var saw_rearm = false;
+    for (cl.slice()) |ev| {
+        const is_rearm = ev.filter == std.c.EVFILT.TIMER and ev.ident == ident and
+            ev.flags & std.c.EV.ADD != 0;
+        if (is_rearm) saw_rearm = true;
+    }
+    try std.testing.expect(saw_rearm);
 }
 
 test "S2sDaemon: a permanent resolution failure bounces at once" {
@@ -2766,7 +2888,7 @@ test "S2sDaemon: a retry deadline past the queue lifetime bounces remote-server-
     // the stanzas and the pending verify are answered and the conn
     // leaves the pool instead of resolving again.
     test_now_ms.store(1_000_000 + QUEUE_LIFETIME_MS + 1, .monotonic);
-    daemon.handleTimerEvent(&cl, ident);
+    daemon.handleTimerEvent(&cl, ident, false);
     try expectInitiationFailure(&daemon, rig, "to='them.example'", "remote-server-timeout", "remote-server-timeout");
     try std.testing.expect(daemon.pool.connections.get("them.example") == null);
 }
@@ -2908,7 +3030,7 @@ test "S2sDaemon: a stalled outbound negotiation fails the attempt at the deadlin
 
     const before = outbound_negotiation_expiries.load(.monotonic);
     cl.reset();
-    daemon.handleTimerEvent(&cl, neg_ident);
+    daemon.handleTimerEvent(&cl, neg_ident, false);
 
     // The expiry is a temporary failure (ADR-13): the attempt is torn down,
     // the queue and the pending verify survive for the retry, and the
@@ -2924,7 +3046,7 @@ test "S2sDaemon: a stalled outbound negotiation fails the attempt at the deadlin
 
     // A second fire of the same ident is stale and changes nothing.
     cl.reset();
-    daemon.handleTimerEvent(&cl, neg_ident);
+    daemon.handleTimerEvent(&cl, neg_ident, false);
     try std.testing.expectEqual(before + 1, outbound_negotiation_expiries.load(.monotonic));
     try std.testing.expect(daemon.pool.connections.get("them.example") == conn);
 }
@@ -2957,7 +3079,7 @@ test "S2sDaemon: stale readiness returned beside a negotiation expiry is dropped
     // The expiry fires first in the batch, exactly as a kevent return can
     // order it: the attempt is torn down and the conn backs off.
     cl.reset();
-    daemon.handleTimerEvent(&cl, neg_ident);
+    daemon.handleTimerEvent(&cl, neg_ident, false);
     try std.testing.expectEqual(@as(posix.fd_t, -1), conn.fd);
     try std.testing.expect(conn.retry_ident != 0);
 
@@ -3009,7 +3131,7 @@ test "S2sDaemon: stale readiness never drives the replacement target" {
     // The expiry advances to the second target: a fresh socket, possibly
     // the same fd number recycled inside one iteration.
     cl.reset();
-    daemon.handleTimerEvent(&cl, neg_ident);
+    daemon.handleTimerEvent(&cl, neg_ident, false);
     try std.testing.expect(conn.fd >= 0);
     try std.testing.expectEqual(connector_mod.OutboundState.connecting, conn.state);
     const new_fd = conn.fd;
@@ -3195,15 +3317,12 @@ test "S2sDaemon: negotiation refresh coalesces inside one pass and expiry cancel
 
     // A progress refresh staged earlier in the batch the expiry returns
     // in must not survive the teardown as an ownerless one-shot: the
-    // expiry wins, and its cancel stages the delete of the staged add.
-    daemon.handleTimerEvent(&cl, ident);
-    var saw_delete = false;
+    // expiry wins, and its cancel removes the staged add outright, so
+    // nothing for the ident reaches the kernel at all.
+    daemon.handleTimerEvent(&cl, ident, false);
     for (cl.slice()) |ev| {
-        const is_cancel = ev.filter == std.c.EVFILT.TIMER and ev.ident == ident and
-            ev.flags & std.c.EV.DELETE != 0;
-        if (is_cancel) saw_delete = true;
+        try std.testing.expect(!(ev.filter == std.c.EVFILT.TIMER and ev.ident == ident));
     }
-    try std.testing.expect(saw_delete);
     try std.testing.expectEqual(@as(usize, 0), conn.negotiation_ident);
 }
 
@@ -3228,7 +3347,7 @@ test "S2sDaemon: a negotiation fire during the pool handoff restarts the window"
     defer conn.tls_pool_inflight = false;
     const before = outbound_negotiation_expiries.load(.monotonic);
     cl.reset();
-    daemon.handleTimerEvent(&cl, ident);
+    daemon.handleTimerEvent(&cl, ident, false);
     try std.testing.expectEqual(before, outbound_negotiation_expiries.load(.monotonic));
     try std.testing.expectEqual(ident, conn.negotiation_ident);
     try std.testing.expect(daemon.pool.connections.get("them.example") == conn);
@@ -3245,10 +3364,138 @@ test "S2sDaemon: a negotiation fire during the pool handoff restarts the window"
     var full_scratch: [1]posix.Kevent = undefined;
     var full_cl = ChangeList.init(&full_scratch);
     try full_cl.addRead(9003, 0);
-    daemon.handleTimerEvent(&full_cl, ident);
+    daemon.handleTimerEvent(&full_cl, ident, false);
     try std.testing.expectEqual(before, outbound_negotiation_expiries.load(.monotonic));
     try std.testing.expectEqual(ident, conn.negotiation_ident);
     try std.testing.expect(daemon.pool.connections.get("them.example") == conn);
+}
+
+test "S2sDaemon: negotiation expiry at the queue lifetime bounces instead of advancing targets" {
+    const alloc = std.testing.allocator;
+    var daemon = try S2sDaemon.init(alloc, "us.example");
+    defer daemon.deinit();
+    daemon.bindResolver();
+    daemon.now_ms = testNowMs;
+    test_now_ms.store(1_000_000, .monotonic);
+
+    const conn = try daemon.pool.getOrCreate(daemon.local_domain, "them.example");
+    try conn.queueStanza(alloc, 0, "a@us.example", "b@them.example", test_stanza);
+    conn.queue_started_ms = daemon.now_ms();
+    // Two silent targets: without the queue-lifetime check the expiry
+    // would advance to the second target and connect it, all for a
+    // stanza whose queue can no longer be served.
+    const live1 = try silentListener(false);
+    defer posix.close(live1.fd);
+    const live2 = try silentListener(false);
+    defer posix.close(live2.fd);
+    var scratch: [16]posix.Kevent = undefined;
+    var cl = ChangeList.init(&scratch);
+    daemon.deliverResolution(&cl, conn, .resolved, try fabricateResolution(alloc, &.{
+        .{ .addr = "127.0.0.1", .port = live1.port },
+        .{ .addr = "127.0.0.1", .port = live2.port },
+    }));
+    const slot = daemon.findOutboundSlot(conn).?;
+    var pfd = [1]posix.pollfd{.{ .fd = conn.fd, .events = std.c.POLL.OUT, .revents = 0 }};
+    try std.testing.expect(try posix.poll(&pfd, 1000) > 0);
+    handleOutboundWritable(&daemon, &cl, slot);
+    const neg_ident = conn.negotiation_ident;
+    try std.testing.expect(neg_ident != 0);
+    try std.testing.expect(conn.next_idx < conn.targets.len);
+
+    // The fire lands past the queue lifetime: the stanza is undeliverable
+    // no matter how many targets remain, so the bounce answers the queue
+    // and the conn leaves the pool instead of advancing.
+    test_now_ms.store(1_000_000 + 121_000, .monotonic);
+    makeBufferOnlyClient(&daemon, alloc);
+    cl.reset();
+    daemon.handleTimerEvent(&cl, neg_ident, false);
+    try std.testing.expect(daemon.pool.connections.get("them.example") == null);
+}
+
+test "S2sDaemon: the pool handoff re-arm is clipped by the lifecycle caps" {
+    const alloc = std.testing.allocator;
+    var daemon = try S2sDaemon.init(alloc, "us.example");
+    defer daemon.deinit();
+    daemon.bindResolver();
+    daemon.now_ms = testNowMs;
+    test_now_ms.store(1_000_000, .monotonic);
+
+    const conn = try daemon.pool.getOrCreate(daemon.local_domain, "them.example");
+    daemon.outbound[0] = conn;
+    try conn.queueStanza(alloc, 0, "a@us.example", "b@them.example", test_stanza);
+    conn.queue_started_ms = daemon.now_ms();
+    var scratch: [16]posix.Kevent = undefined;
+    var cl = ChangeList.init(&scratch);
+    try std.testing.expect(daemon.armNegotiationDeadline(&cl, conn));
+    const ident = conn.negotiation_ident;
+
+    conn.tls_pool_inflight = true;
+    defer conn.tls_pool_inflight = false;
+
+    // 100 s into the caps: the re-arm is the 20 s the lifecycle has left,
+    // not a fresh 30 s window; the pool timeout is operator-configurable
+    // and can exceed the caps, so an unclipped re-arm would extend the
+    // negotiation past them.
+    test_now_ms.store(1_000_000 + 100_000, .monotonic);
+    cl.reset();
+    daemon.handleTimerEvent(&cl, ident, false);
+    try std.testing.expectEqual(@as(?u32, 20_000), stagedRetryDelayMs(&cl, ident));
+
+    // Past the caps no re-arm stages at all: the conn waits on the bounded
+    // pool completion, whose mandatory re-arm fails the attempt instead.
+    test_now_ms.store(1_000_000 + 121_000, .monotonic);
+    cl.reset();
+    daemon.handleTimerEvent(&cl, ident, false);
+    try std.testing.expectEqual(@as(?u32, null), stagedRetryDelayMs(&cl, ident));
+    try std.testing.expect(daemon.pool.connections.get("them.example") == conn);
+}
+
+test "S2sDaemon: negotiation touch during the pool handoff never tears down the conn" {
+    const alloc = std.testing.allocator;
+    var daemon = try S2sDaemon.init(alloc, "us.example");
+    defer daemon.deinit();
+    daemon.bindResolver();
+    daemon.now_ms = testNowMs;
+    test_now_ms.store(1_000_000, .monotonic);
+
+    const conn = try daemon.pool.getOrCreate(daemon.local_domain, "them.example");
+    daemon.outbound[0] = conn;
+    try conn.queueStanza(alloc, 0, "a@us.example", "b@them.example", test_stanza);
+    conn.queue_started_ms = daemon.now_ms();
+    var scratch: [16]posix.Kevent = undefined;
+    var cl = ChangeList.init(&scratch);
+    try std.testing.expect(daemon.armNegotiationDeadline(&cl, conn));
+    const ident = conn.negotiation_ident;
+    conn.state = .tls_handshake;
+
+    // The proceed handoff is in flight and the queue lifetime has passed:
+    // the touch must not reset attempt state the pool still owns. It is a
+    // no-op instead; the completion re-evaluates the bounds once the fd
+    // and TLS objects are back under loop ownership.
+    conn.tls_pool_inflight = true;
+    test_now_ms.store(1_000_000 + 121_000, .monotonic);
+    cl.reset();
+    try std.testing.expect(daemon.touchNegotiationDeadline(&cl, conn));
+    try std.testing.expectEqual(ident, conn.negotiation_ident);
+    try std.testing.expectEqual(connector_mod.OutboundState.tls_handshake, conn.state);
+    try std.testing.expect(daemon.pool.connections.get("them.example") == conn);
+
+    // The same no-op holds when the changelist cannot take the arm: no
+    // failure path may run under the handoff either.
+    var full_scratch: [1]posix.Kevent = undefined;
+    var full_cl = ChangeList.init(&full_scratch);
+    try full_cl.addRead(9004, 0);
+    try std.testing.expect(daemon.touchNegotiationDeadline(&full_cl, conn));
+    try std.testing.expectEqual(ident, conn.negotiation_ident);
+    try std.testing.expectEqual(connector_mod.OutboundState.tls_handshake, conn.state);
+
+    // Control: once the handoff is over the identical touch applies the
+    // lifecycle bound and fails the attempt.
+    conn.tls_pool_inflight = false;
+    makeBufferOnlyClient(&daemon, alloc);
+    cl.reset();
+    try std.testing.expect(!daemon.touchNegotiationDeadline(&cl, conn));
+    try std.testing.expect(daemon.pool.connections.get("them.example") == null);
 }
 
 test "S2sDaemon: outbound negotiation refresh requires meaningful progress" {
@@ -3337,14 +3584,14 @@ test "S2sDaemon: an unauthenticated inbound session dies at the lifecycle deadli
     const gen0 = daemon.inbound_gens[1];
     const before = inbound_lifecycle_expiries.load(.monotonic);
     cl.reset();
-    daemon.handleTimerEvent(&cl, ident);
+    daemon.handleTimerEvent(&cl, ident, false);
     try std.testing.expect(daemon.getInbound(1) == null);
     try std.testing.expectEqual(gen0 +% 1, daemon.inbound_gens[1]);
     try std.testing.expectEqual(before + 1, inbound_lifecycle_expiries.load(.monotonic));
 
     // A second fire matches nothing and does not close or count again.
     cl.reset();
-    daemon.handleTimerEvent(&cl, ident);
+    daemon.handleTimerEvent(&cl, ident, false);
     try std.testing.expectEqual(before + 1, inbound_lifecycle_expiries.load(.monotonic));
 }
 
@@ -3393,6 +3640,56 @@ test "S2sDaemon: inbound stream progress re-arms the lifecycle deadline" {
     }
 }
 
+test "S2sDaemon: an unrecognized negotiation-namespace element refreshes nothing inbound" {
+    const alloc = std.testing.allocator;
+    var daemon = try S2sDaemon.init(alloc, "us.example");
+    defer daemon.deinit();
+
+    const in1 = try makeTestInbound(alloc, &daemon, 1);
+    defer posix.close(in1.peer_fd);
+    var scratch: [16]posix.Kevent = undefined;
+    var cl = ChangeList.init(&scratch);
+    try std.testing.expect(daemon.armInboundDeadline(&cl, in1.session));
+    const ident = in1.session.deadline_ident;
+    try std.testing.expect(ident != 0);
+
+    // Post-TLS pre-authentication: SASL and dialback elements are legal
+    // here, so the namespace alone cannot tell progress from noise.
+    const stream_open = "<stream:stream xmlns='jabber:server'" ++
+        " xmlns:stream='http://etherx.jabber.org/streams'" ++
+        " xmlns:db='jabber:server:dialback'" ++
+        " from='them.example' to='us.example' version='1.0'>";
+    _ = try posix.write(in1.peer_fd, stream_open);
+    handleInboundReadable(&daemon, &cl, 1);
+    try std.testing.expect(daemon.getInbound(1) != null);
+    in1.session.stream.tlsEstablished();
+
+    // An element that merely borrows the SASL namespace is not part of
+    // the protocol: the batch carries no EV_ADD for the deadline.
+    cl.reset();
+    _ = try posix.write(in1.peer_fd, "<garbage xmlns='urn:ietf:params:xml:ns:xmpp-sasl'/>");
+    handleInboundReadable(&daemon, &cl, 1);
+    try std.testing.expect(daemon.getInbound(1) != null);
+    for (cl.slice()) |ev| {
+        const is_refresh = ev.filter == std.c.EVFILT.TIMER and ev.ident == ident and
+            ev.flags & std.c.EV.ADD != 0;
+        try std.testing.expect(!is_refresh);
+    }
+
+    // Control: accepted protocol vocabulary does refresh. A db:verify
+    // opening is consumed by the dispatcher, so the batch re-arms.
+    cl.reset();
+    _ = try posix.write(in1.peer_fd, "<db:verify from='them.example' to='us.example' id='v1'>k</db:verify>");
+    handleInboundReadable(&daemon, &cl, 1);
+    try std.testing.expect(daemon.getInbound(1) != null);
+    var saw_rearm = false;
+    for (cl.slice()) |ev| {
+        if (ev.filter == std.c.EVFILT.TIMER and ev.ident == ident and
+            ev.flags & std.c.EV.ADD != 0) saw_rearm = true;
+    }
+    try std.testing.expect(saw_rearm);
+}
+
 test "S2sDaemon: an authenticated inbound session's lingering deadline never fires" {
     const alloc = std.testing.allocator;
     var daemon = try S2sDaemon.init(alloc, "us.example");
@@ -3410,7 +3707,7 @@ test "S2sDaemon: an authenticated inbound session's lingering deadline never fir
     in1.session.stream.setAuthenticated();
     const before = inbound_lifecycle_expiries.load(.monotonic);
     cl.reset();
-    daemon.handleTimerEvent(&cl, ident);
+    daemon.handleTimerEvent(&cl, ident, false);
     try std.testing.expect(daemon.getInbound(1) == in1.session);
     try std.testing.expectEqual(before, inbound_lifecycle_expiries.load(.monotonic));
     try std.testing.expectEqual(@as(usize, 0), in1.session.deadline_ident);
@@ -3819,7 +4116,7 @@ test "S2sDaemon: a timer ident below the deadline base never reaches the connect
 
     // An ident in the lifecycle range must not touch the armed deadline
     // and matches no armed retry either.
-    daemon.handleTimerEvent(&cl, 1);
+    daemon.handleTimerEvent(&cl, 1, false);
     try std.testing.expect(conn.state == .connecting);
     try std.testing.expect(conn.fd >= 0);
     try std.testing.expect(conn.deadline_ident != 0);
@@ -3827,7 +4124,7 @@ test "S2sDaemon: a timer ident below the deadline base never reaches the connect
 
     // The real ident still fires; the exhausted list backs the conn off
     // (ADR-13) instead of dropping it.
-    daemon.handleTimerEvent(&cl, conn.deadline_ident);
+    daemon.handleTimerEvent(&cl, conn.deadline_ident, false);
     try std.testing.expect(conn.deadline_ident == 0);
     try std.testing.expect(daemon.pool.connections.get("them.example") == conn);
     try std.testing.expect(conn.retry_ident != 0);
@@ -3864,7 +4161,7 @@ test "S2sDaemon: a paused listener resumes from its deadline" {
     try std.testing.expect(saw_deadline);
 
     batch.reset();
-    daemon.handleTimerEvent(&batch, LISTENER_RESUME_IDENT);
+    daemon.handleTimerEvent(&batch, LISTENER_RESUME_IDENT, false);
     try std.testing.expect(!daemon.listener_paused);
     try std.testing.expectEqual(@as(usize, 1), batch.count());
     try std.testing.expectEqual(std.c.EVFILT.READ, batch.slice()[0].filter);

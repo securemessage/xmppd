@@ -274,27 +274,16 @@ fn continueTlsHandshake(daemon: *S2sDaemon, batch: *ChangeList, slot: usize, ses
     }
 }
 
-/// Whether an element is part of the pre-authentication negotiation
-/// vocabulary: STARTTLS, SASL or dialback. Stream opens count as progress
-/// the same way; whitespace, text and anything else do not, so a peer
-/// padding the stream never refreshes its lifecycle deadline.
-fn isInboundNegotiationElement(elem: xml.Element) bool {
-    return std.mem.eql(u8, elem.namespace_uri, xml.ns.tls) or
-        std.mem.eql(u8, elem.namespace_uri, xml.ns.sasl) or
-        std.mem.eql(u8, elem.namespace_uri, xml.ns.dialback);
-}
-
 /// Process a single XML event for an inbound S2S session.
 pub fn processInboundEvent(daemon: *S2sDaemon, session: *S2sSession, reader: *XmlReader, event: XmlEvent, batch: *ChangeList) void {
-    // Meaningful progress refreshes the lifecycle deadline: a stream open
-    // or an element of the negotiation vocabulary. The touch is a no-op
-    // once authenticated, so established sessions are never re-armed.
-    const progress = switch (event) {
-        .stream_open => true,
-        .element_start => |elem| isInboundNegotiationElement(elem),
-        else => false,
-    };
-    if (progress and !daemon.touchInboundDeadline(batch, session)) return;
+    // A stream open is always meaningful progress and refreshes the
+    // lifecycle deadline here. Element progress is counted at the
+    // handling site inside processInboundElementStart instead: an
+    // element that merely borrows a negotiation namespace without being
+    // the accepted protocol vocabulary never renews the deadline. The
+    // touch is a no-op once authenticated, so established sessions are
+    // never re-armed.
+    if (event == .stream_open and !daemon.touchInboundDeadline(batch, session)) return;
     switch (event) {
         .stream_open => |elem| processInboundStreamOpen(daemon, session, elem, batch),
         .element_start => |elem| processInboundElementStart(daemon, session, reader, elem, batch),
@@ -397,6 +386,13 @@ fn processInboundStreamOpen(
     if (!dane_pending) daemon.sendInboundFeaturesTail(batch, live_session);
 }
 
+fn inboundAttr(elem: xml.Element, name: []const u8) []const u8 {
+    for (elem.attributes) |attr| {
+        if (std.mem.eql(u8, attr.local_name, name)) return attr.value;
+    }
+    return "";
+}
+
 /// The element_start branch of processInboundEvent: stanza detection on
 /// established streams, then the starttls, SASL and dialback openings.
 fn processInboundElementStart(
@@ -444,6 +440,7 @@ fn processInboundElementStart(
     if (std.mem.eql(u8, elem.namespace_uri, xml.ns.tls) and
         std.mem.eql(u8, elem.local_name, "starttls"))
     {
+        if (!daemon.touchInboundDeadline(batch, session)) return;
         const action = session.stream.handleStarttls();
         executeAction(daemon, session, action, batch);
     }
@@ -451,37 +448,33 @@ fn processInboundElementStart(
     else if (std.mem.eql(u8, elem.namespace_uri, xml.ns.sasl) and
         std.mem.eql(u8, elem.local_name, "auth"))
     {
+        if (!daemon.touchInboundDeadline(batch, session)) return;
         handleInboundSaslAuth(daemon, session, reader, elem, batch);
     }
     // Handle dialback verify callback: <db:verify from='...' to='...' id='...'>KEY</db:verify>
     else if (std.mem.eql(u8, elem.local_name, "verify") and
         std.mem.eql(u8, elem.namespace_uri, xml.ns.dialback))
     {
-        var from: []const u8 = "";
-        var to: []const u8 = "";
-        var verify_id: []const u8 = "";
-        for (elem.attributes) |attr| {
-            if (std.mem.eql(u8, attr.local_name, "from")) from = attr.value;
-            if (std.mem.eql(u8, attr.local_name, "to")) to = attr.value;
-            if (std.mem.eql(u8, attr.local_name, "id")) verify_id = attr.value;
-        }
-        session.startDbVerify(from, to, verify_id);
+        if (!daemon.touchInboundDeadline(batch, session)) return;
+        session.startDbVerify(
+            inboundAttr(elem, "from"),
+            inboundAttr(elem, "to"),
+            inboundAttr(elem, "id"),
+        );
     }
     // Handle inbound dialback result (remote initiates dialback to us)
     else if (std.mem.eql(u8, elem.local_name, "result") and
         std.mem.eql(u8, elem.namespace_uri, xml.ns.dialback))
     {
         // Check if this is a result with type (response) or without (key submission)
-        var result_type: []const u8 = "";
-        var db_from: []const u8 = "";
-        var db_to: []const u8 = "";
-        for (elem.attributes) |attr| {
-            if (std.mem.eql(u8, attr.local_name, "type")) result_type = attr.value;
-            if (std.mem.eql(u8, attr.local_name, "from")) db_from = attr.value;
-            if (std.mem.eql(u8, attr.local_name, "to")) db_to = attr.value;
-        }
+        const result_type = inboundAttr(elem, "type");
+        const db_from = inboundAttr(elem, "from");
+        const db_to = inboundAttr(elem, "to");
         if (result_type.len == 0) {
-            // Key submission — start capturing the key text
+            // Key submission: start capturing the key text. Only this
+            // acceptance is progress: a typed result the inbound side
+            // does not consume must not renew the deadline either.
+            if (!daemon.touchInboundDeadline(batch, session)) return;
             session.startDbResult(db_from, db_to);
             log.info("inbound dialback key submission from {s}", .{db_from});
         }
@@ -1383,6 +1376,11 @@ pub fn performInboundDane(
     // the SASL EXTERNAL exchange succeeds (S2).
     session.setDaneCandidate(remote_domain);
 
+    // Captured before the resolver runs: a cached chain can complete
+    // synchronously inside the query call, and its lifecycle touch can
+    // close the session, so no field of it may be read afterwards.
+    const slot = session.id;
+
     session.dane_key = daemon.next_dns_key;
     daemon.next_dns_key +%= 1;
     session.dane_lookup_pending = true;
@@ -1396,6 +1394,14 @@ pub fn performInboundDane(
         session.stream.setDaneVerified(false);
         return false;
     };
+    // A synchronous completion (cache hit) already landed through
+    // finishInboundDane inside the query call, and its lifecycle touch
+    // can have closed the session: the cap is absolute across touches,
+    // so a slow pre-auth chain dies even when the resolver answers from
+    // cache. The slot decides whether the pointer is still valid before
+    // any field is read; returning true keeps the caller off the freed
+    // session exactly as a still-pending lookup would.
+    if (daemon.getInbound(slot) != session) return true;
     // A synchronous completion (cache hit) already landed through
     // finishInboundDane; only an in-flight lookup holds the read.
     // Inbound read interest is level-triggered: left armed while the
@@ -2986,6 +2992,108 @@ test "S2sDaemon: an inbound DANE failure keeps EXTERNAL closed and rejects it" {
     try std.testing.expect(std.mem.indexOf(u8, resp, "not-authorized") != null);
     try std.testing.expect(std.mem.indexOf(u8, resp, "<success") == null);
     try std.testing.expect(!in1.session.isAuthenticatedDomain("them.example"));
+}
+
+/// Serve one NXDOMAIN reply carrying an SOA authority record: the negative
+/// answer is cacheable (its TTL is the SOA minimum), so the next query for
+/// the same name completes inside the resolver call that issues it.
+fn nsServeNxdomainWithSoa(fd: posix.fd_t) !bool {
+    var pkt: [512]u8 = undefined;
+    var pfd = [1]posix.pollfd{.{ .fd = fd, .events = std.c.POLL.IN, .revents = 0 }};
+    if (try posix.poll(&pfd, 500) == 0) return false;
+    var peer: posix.sockaddr = undefined;
+    var plen: posix.socklen_t = @sizeOf(posix.sockaddr);
+    const n = posix.recvfrom(fd, &pkt, 0, &peer, &plen) catch return false;
+    const q = pkt[0..n];
+    if (q.len < 16) return false;
+
+    var out: [512]u8 = undefined;
+    @memcpy(out[0..2], q[0..2]);
+    std.mem.writeInt(u16, out[2..4], 0x8183, .big); // response, NXDOMAIN
+    std.mem.writeInt(u16, out[4..6], 1, .big); // qd
+    std.mem.writeInt(u16, out[6..8], 0, .big); // an
+    std.mem.writeInt(u16, out[8..10], 1, .big); // ns
+    std.mem.writeInt(u16, out[10..12], 0, .big); // ar
+    const qlen = q.len - 12;
+    @memcpy(out[12 .. 12 + qlen], q[12..]);
+    var pos = 12 + qlen;
+    // Authority SOA: owner is the question name (compressed), class IN,
+    // TTL 30, root mname and rname, minimum 30.
+    out[pos] = 0xC0;
+    out[pos + 1] = 0x0C;
+    pos += 2;
+    std.mem.writeInt(u16, out[pos..][0..2], 6, .big);
+    pos += 2;
+    std.mem.writeInt(u16, out[pos..][0..2], 1, .big);
+    pos += 2;
+    std.mem.writeInt(u32, out[pos..][0..4], 30, .big);
+    pos += 4;
+    std.mem.writeInt(u16, out[pos..][0..2], 22, .big);
+    pos += 2;
+    out[pos] = 0; // root mname
+    out[pos + 1] = 0; // root rname
+    pos += 2;
+    for (0..4) |_| {
+        std.mem.writeInt(u32, out[pos..][0..4], 0, .big);
+        pos += 4;
+    }
+    std.mem.writeInt(u32, out[pos..][0..4], 30, .big); // minimum
+    pos += 4;
+    _ = posix.sendto(fd, out[0..pos], 0, &peer, plen) catch return false;
+    return true;
+}
+
+test "S2sDaemon: a cached DANE completion across the lifecycle cap closes before caller reuse" {
+    // The resolver answers a cache hit inside the query call itself, so
+    // finishInboundDane runs before performInboundDane regains control.
+    // When the lifecycle cap has passed, the completion's touch closes
+    // the session; the caller must revalidate the slot rather than read
+    // the freed session. Poison-on-free makes a dangling read visible.
+    var pf = daemon_mod.PoisonOnFreeAllocator{ .inner = std.heap.c_allocator };
+    const alloc = pf.allocator();
+    var daemon = try S2sDaemon.init(alloc, "us.example");
+    defer {
+        daemon.deinit();
+        pf.releaseQuarantine();
+    }
+    daemon.bindResolver();
+
+    const ns = try nsFixtureSocket();
+    defer posix.close(ns.fd);
+    daemon.resolver.setServer(try std.net.Address.parseIp("127.0.0.1", ns.port));
+
+    // Warm the cache: the fixture NXDOMAINs the first hop with an SOA, so
+    // the negative answer is cached and the chain ends absent.
+    {
+        const warm = try makeTestInbound(alloc, &daemon, 1);
+        var scratch: [16]posix.Kevent = undefined;
+        var cl = ChangeList.init(&scratch);
+        try std.testing.expect(performInboundDane(&daemon, &cl, warm.session, "them.example"));
+        for (0..32) |_| {
+            _ = nsServeNxdomainWithSoa(ns.fd) catch false;
+            daemon.resolver.step(25);
+            if (!warm.session.dane_lookup_pending) break;
+        }
+        try std.testing.expect(!warm.session.dane_lookup_pending);
+        try std.testing.expectEqual(dns_async.TlsaStatus.absent, warm.session.dane_tlsa_status);
+        daemon.closeInbound(&cl, 1);
+        posix.close(warm.peer_fd);
+    }
+
+    // The cached negative now completes the whole chain synchronously:
+    // the first query fires NXDOMAIN inline and finishInboundDane lands
+    // inside the issuing call. The lifecycle stamp is already past the
+    // cap, so the completion's touch closes the session mid-call.
+    const in1 = try makeTestInbound(alloc, &daemon, 1);
+    defer posix.close(in1.peer_fd);
+    var scratch: [16]posix.Kevent = undefined;
+    var cl = ChangeList.init(&scratch);
+    try std.testing.expect(daemon.armInboundDeadline(&cl, in1.session));
+    in1.session.deadline_started_ms = std.time.milliTimestamp() - 121_000;
+
+    try std.testing.expect(performInboundDane(&daemon, &cl, in1.session, "them.example"));
+    try std.testing.expect(daemon.getInbound(1) == null);
+    try pf.checkQuarantine();
 }
 
 test "S2sDaemon: an inbound DANE match opens EXTERNAL to the verified domain" {

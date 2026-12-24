@@ -256,6 +256,9 @@ pub const OutboundConnection = struct {
     /// means the conn is in backoff after a temporary failure (ADR-13):
     /// no attempt is running and new stanzas only join the queue.
     retry_ident: usize = 0,
+    /// Interval the armed backoff carries, so a kernel-rejected arm can
+    /// re-stage the same wait instead of firing the retry early.
+    retry_delay_ms: u32 = 0,
     /// Count of temporary failures so far; indexes the backoff schedule.
     retry_attempt: u8 = 0,
     /// When the first queued stanza arrived (ms); 0 while the queue is

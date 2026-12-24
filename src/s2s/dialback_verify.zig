@@ -250,6 +250,12 @@ pub fn handleDbVerifyResponse(daemon: *S2sDaemon, batch: *ChangeList, conn: *Out
         return;
     }
 
+    // A verdict returned ahead of the session's timer event in the same
+    // batch must not authenticate a peer whose lifecycle has already
+    // ended: the cap check the expiry would run happens here instead.
+    if (!session.stream.authenticated and session.deadline_ident != 0 and
+        daemon.inboundLifecycleRemainingMs(batch, session) == null) return;
+
     // S2: bind the authenticated identity to the VERIFIED origin, not to
     // whatever the header claimed at stream open. The record happens BEFORE
     // the answer: a full domain set means the verdict cannot be honored and
@@ -793,6 +799,64 @@ test "S2sDaemon: inbound close releases its pending dialback entries" {
     defer reader.deinit();
     feedVerifyVerdict(&daemon, cb.conn, &cl, &reader, "valid", "dead-sid", "them.example", "us.example");
     try std.testing.expect(cb.conn.isEstablished());
+}
+
+test "S2sDaemon: inbound close releases pending verifies on unslotted pool conns" {
+    const alloc = std.testing.allocator;
+    var daemon = try S2sDaemon.init(alloc, "us.example");
+    defer daemon.deinit();
+
+    // The callback conn lives only in the pool map, the way a conn with
+    // async DNS still pending does: it holds no outbound slot. The close
+    // must still find its pending entries.
+    var cb = try makeTestCallbackConn(&daemon, "them.example");
+    defer cb.deinit();
+    try std.testing.expect(daemon.pool.connections.get("them.example") == cb.conn);
+    try std.testing.expect(daemon.findOutboundSlot(cb.conn) == null);
+
+    const in1 = try makeTestInbound(alloc, &daemon, 1);
+    defer posix.close(in1.peer_fd);
+    var scratch: [16]posix.Kevent = undefined;
+    var cl = ChangeList.init(&scratch);
+
+    const key = "8888888888888888888888888888888888888888888888888888888888888888";
+    submitDbResult(&daemon, in1.session, &cl, "them.example", "us.example", key);
+    try std.testing.expectEqual(@as(usize, 1), cb.conn.pendingVerifyCount());
+
+    daemon.closeInbound(&cl, 1);
+    try std.testing.expectEqual(@as(usize, 0), cb.conn.pendingVerifyCount());
+    try std.testing.expect(cb.conn.isEstablished());
+}
+
+test "S2sDaemon: a verdict past the lifecycle cap closes instead of authenticating" {
+    const alloc = std.testing.allocator;
+    var daemon = try S2sDaemon.init(alloc, "us.example");
+    defer daemon.deinit();
+
+    var cb = try makeTestCallbackConn(&daemon, "them.example");
+    defer cb.deinit();
+
+    const in1 = try makeTestInbound(alloc, &daemon, 1);
+    defer posix.close(in1.peer_fd);
+
+    var scratch: [16]posix.Kevent = undefined;
+    var cl = ChangeList.init(&scratch);
+    try std.testing.expect(daemon.armInboundDeadline(&cl, in1.session));
+    try std.testing.expect(in1.session.deadline_ident != 0);
+
+    const key = "9999999999999999999999999999999999999999999999999999999999999999";
+    submitDbResult(&daemon, in1.session, &cl, "them.example", "us.example", key);
+    try std.testing.expectEqual(@as(usize, 1), cb.conn.pendingVerifyCount());
+
+    // The verdict is returned in the batch ahead of the session's timer
+    // event, but the lifecycle cap has already passed: authenticating
+    // here would clear the timer the expiry never gets to deliver.
+    in1.session.deadline_started_ms = std.time.milliTimestamp() - 121_000;
+
+    var reader = XmlReader.init(alloc);
+    defer reader.deinit();
+    feedVerifyVerdict(&daemon, cb.conn, &cl, &reader, "valid", daemon.getInbound(1).?.getStreamId(), "them.example", "us.example");
+    try std.testing.expect(daemon.getInbound(1) == null);
 }
 
 /// Feed a typed db:result verdict through processOutboundEvent: the answer

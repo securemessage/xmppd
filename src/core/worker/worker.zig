@@ -1546,6 +1546,7 @@ pub const Server = struct {
                     }
                 },
                 .timer => |t| {
+                    if (t.arm_failed and self.oweTimerArmRetry(t.ident)) continue;
                     if (t.ident == SM_EXPIRY_TIMER_IDENT) {
                         session_lifecycle.expireDetachedSessions(self, changes);
                     } else if (t.ident == OFFLINE_RETRY_TIMER_IDENT) {
@@ -1579,6 +1580,30 @@ pub const Server = struct {
                 else => {},
             }
         }
+    }
+
+    /// A kernel-rejected timer arm is not elapsed time: the timer the
+    /// owner believes in does not exist. Running the action now would fire
+    /// it far ahead of its interval, and every re-arm failing the same way
+    /// would spin the loop; instead the owner's ordinary deferral owes a
+    /// fresh arm, so the retry keeps its interval. Returns true when the
+    /// ident has such a deferral path; owners without one keep the
+    /// fail-closed-as-fire treatment at the dispatch site.
+    fn oweTimerArmRetry(self: *Server, ident: usize) bool {
+        if (ident == SM_EXPIRY_TIMER_IDENT) {
+            self.sm_expiry_armed = false;
+            self.sm_expiry_pending = true;
+            return true;
+        }
+        if (ident == AUTH_RECONNECT_TIMER_IDENT) {
+            self.auth_reconnect_pending = true;
+            return true;
+        }
+        if (ident == S2S_RECONNECT_TIMER_IDENT) {
+            self.s2s_reconnect_pending = true;
+            return true;
+        }
+        return false;
     }
 
     /// C11: settle the expiry wheel's arm state into at most one staged
@@ -5243,6 +5268,34 @@ test "Server: S10 failed reconnect timer staging keeps retries pending" {
     try std.testing.expectEqual(@as(usize, 1), changes.count());
     try std.testing.expect(server.auth_reconnect_pending);
     try std.testing.expect(server.s2s_reconnect_pending);
+}
+
+test "Server: a kernel-rejected timer arm owes a re-arm, never an early fire" {
+    var server: Server = undefined;
+    try server.init("localhost", "127.0.0.1", 0, std.testing.allocator);
+    defer server.deinit();
+
+    // The expiry wheel's owner believes its one-shot is armed; the kernel
+    // rejection means no such timer exists, so the belief is cleared and
+    // the arm is owed through the ordinary pending path. Running the scan
+    // now would fire the wheel ahead of its interval.
+    server.sm_expiry_armed = true;
+    server.sm_expiry_pending = false;
+    try std.testing.expect(server.oweTimerArmRetry(SM_EXPIRY_TIMER_IDENT));
+    try std.testing.expect(!server.sm_expiry_armed);
+    try std.testing.expect(server.sm_expiry_pending);
+
+    // The reconnect timers owe through their pending flags the same way.
+    server.auth_reconnect_pending = false;
+    try std.testing.expect(server.oweTimerArmRetry(AUTH_RECONNECT_TIMER_IDENT));
+    try std.testing.expect(server.auth_reconnect_pending);
+    server.s2s_reconnect_pending = false;
+    try std.testing.expect(server.oweTimerArmRetry(S2S_RECONNECT_TIMER_IDENT));
+    try std.testing.expect(server.s2s_reconnect_pending);
+
+    // Owners without a deferral path are not claimed here: they keep the
+    // fail-closed-as-fire treatment at the dispatch site.
+    try std.testing.expect(!server.oweTimerArmRetry(OFFLINE_RETRY_TIMER_IDENT));
 }
 
 test "Server: S10 a reconnect owed by a full batch still gets its timer" {

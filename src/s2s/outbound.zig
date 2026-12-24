@@ -451,7 +451,10 @@ fn handleOutboundSaslSuccess(
     }
     log.info("outbound SASL success from {s}", .{conn.remote_domain});
     conn.handleAuthSuccess();
-    daemon.clearNegotiationDeadline(batch, conn);
+    // The negotiation deadline stays armed across the restart: the conn
+    // still owes a stream open, and a peer that never answers the restart
+    // must not leave the pending queue without a bound. The deadline is
+    // disarmed when the post-auth features complete the negotiation.
 
     // Stream restart after SASL — must open new stream
     reader.reset();
@@ -674,6 +677,10 @@ fn handleOutboundFeaturesEnd(
     // Post-auth features: connection is established, flush queued stanzas
     if (conn.state == .established) {
         log.info("outbound S2S to {s} fully established", .{conn.remote_domain});
+        // The post-auth stream negotiation is complete: the deadline that
+        // bounded it since connect is disarmed only now, so a peer that
+        // stalls the restart never leaves the queue without a bound.
+        daemon.clearNegotiationDeadline(batch, conn);
         _ = daemon.flushOutboundStanzas(batch, conn);
         return;
     }
@@ -2890,6 +2897,125 @@ test "S2sDaemon: outbound TLS handshake completes through the F7 pool" {
     try std.testing.expect(daemon.outbound[slot] == null);
 }
 
+var test_outbound_now_ms = std.atomic.Value(i64).init(0);
+
+fn testOutboundNowMs() i64 {
+    return test_outbound_now_ms.load(.monotonic);
+}
+
+test "S2sDaemon: the post-proceed refresh never tears down a pool-owned attempt" {
+    // The review's exact interleaving: the readable pass handles
+    // <proceed/>, the handoff moves fd and TLS into the pool, and the
+    // same pass's state-transition refresh runs with the queue lifetime
+    // already passed. The touch must defer to the completion instead of
+    // resetting attempt state the pool owns; the completion then applies
+    // the expired bound and the conn fails instead of delivering.
+    const alloc = std.testing.allocator;
+    var daemon = try S2sDaemon.init(alloc, "us.example");
+    defer daemon.deinit();
+    daemon.now_ms = testOutboundNowMs;
+    test_outbound_now_ms.store(1_000_000, .monotonic);
+
+    var pool: handshake_pool_mod.Pool = undefined;
+    try pool.init(alloc, .{
+        .workers = 1,
+        .threads = 1,
+        .active_per_thread = 2,
+        .queue_per_thread = 4,
+        .timeout_ms = 5000,
+    });
+    defer pool.deinit();
+    try pool.start();
+    daemon.handshake_pool = &pool;
+
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    try test_support.genSelfSigned(alloc, tmp.dir);
+    try initTestTlsContextsFrom(&daemon, tmp.dir);
+
+    const base = try tmp.dir.realpathAlloc(alloc, ".");
+    defer alloc.free(base);
+    const cert_path = try std.fmt.allocPrintSentinel(alloc, "{s}/cert.pem", .{base}, 0);
+    defer alloc.free(cert_path);
+    const key_path = try std.fmt.allocPrintSentinel(alloc, "{s}/key.pem", .{base}, 0);
+    defer alloc.free(key_path);
+    var server_ctx = try SslContext.initServer(cert_path, key_path);
+    defer server_ctx.deinit();
+    server_ctx.disableKtls();
+
+    const fds = try makeS2sTestTcpPair();
+    var peer = try SslConn.init(server_ctx, fds[1]);
+    defer {
+        peer.shutdown();
+        peer.deinit();
+        posix.close(fds[1]);
+    }
+
+    const conn = try daemon.pool.getOrCreate("us.example", "them.example");
+    try conn.queueStanza(alloc, 0, "a@us.example", "b@them.example", "<message><body>held</body></message>");
+    conn.queue_started_ms = daemon.now_ms();
+    conn.fd = fds[0];
+    conn.state = .starttls_negotiation;
+    conn.stream.state = .features_auth;
+
+    const slot: usize = 5;
+    const reader = try alloc.create(XmlReader);
+    reader.* = XmlReader.init(alloc);
+    daemon.outbound_readers[slot] = reader;
+    daemon.outbound[slot] = conn;
+
+    var scratch: [16]posix.Kevent = undefined;
+    var cl = ChangeList.init(&scratch);
+    try std.testing.expect(daemon.armNegotiationDeadline(&cl, conn));
+    const neg_ident = conn.negotiation_ident;
+
+    // The proceed handoff moves fd and TLS into the pool.
+    var attrs = [_]xml.Attribute{};
+    const proceed = xml.Element{
+        .name = "proceed",
+        .prefix = "",
+        .local_name = "proceed",
+        .namespace_uri = xml.ns.tls,
+        .attributes = &attrs,
+        .self_closing = true,
+    };
+    processOutboundEvent(&daemon, &cl, slot, conn, reader, .{ .element_start = proceed });
+    try std.testing.expect(conn.tls_pool_inflight);
+    try std.testing.expect(conn.state == .tls_handshake);
+
+    // The same pass's state-transition refresh, with the queue lifetime
+    // already passed: a no-op under the handoff, never a teardown.
+    test_outbound_now_ms.store(1_000_000 + 121_000, .monotonic);
+    try std.testing.expect(daemon.touchNegotiationDeadline(&cl, conn));
+    try std.testing.expect(conn.tls_pool_inflight);
+    try std.testing.expectEqual(neg_ident, conn.negotiation_ident);
+    try std.testing.expect(conn.state == .tls_handshake);
+    try std.testing.expect(daemon.outbound[slot] == conn);
+
+    // The handshake completes; the completion's mandatory re-arm is the
+    // point where the expired bound applies, and the conn fails the
+    // initiation instead of continuing with a dead queue.
+    var peer_done = false;
+    var completion_ready = false;
+    const deadline = std.time.milliTimestamp() + 5000;
+    while (std.time.milliTimestamp() < deadline) {
+        if (!peer_done) peer_done = (try peer.doHandshake()) == .complete;
+        if (!completion_ready) completion_ready = handshakePoolCompletionLen(&pool) != 0;
+        if (completion_ready and peer_done) break;
+        std.Thread.yield() catch {};
+    }
+    try std.testing.expect(peer_done);
+    try std.testing.expect(completion_ready);
+
+    makeBufferOnlyClient(&daemon, alloc);
+    cl.reset();
+    handleOutboundHandshakeCompletions(&daemon, &cl);
+    // The completion applied the expired bound: the initiation failure
+    // destroyed the conn, so only the tables may be consulted now.
+    try std.testing.expect(daemon.pool.connections.get("them.example") == null);
+    try std.testing.expect(daemon.outbound[slot] == null);
+}
+
 fn handshakePoolCompletionLen(pool: *handshake_pool_mod.Pool) usize {
     const ep = &pool.endpoints[0];
     ep.mutex.lock();
@@ -3994,6 +4120,14 @@ test "S2sDaemon: establishment disarms the outbound negotiation deadline" {
 
     feedSaslOutcome(&daemon, conn, &cl, &reader, "success");
     try std.testing.expect(conn.isEstablished());
+    // SASL success is not the end of negotiation: the conn still owes the
+    // post-auth stream restart, so the deadline stays armed and a stalled
+    // restart cannot leave the queue without a bound.
+    try std.testing.expect(conn.negotiation_ident != 0);
+
+    // The post-auth features complete the negotiation: only then is the
+    // deadline disarmed.
+    processOutboundEvent(&daemon, &cl, 0, conn, &reader, .{ .element_end = "features" });
     try std.testing.expectEqual(@as(usize, 0), conn.negotiation_ident);
 }
 
