@@ -929,7 +929,7 @@ pub const EventLoop = struct {
                     var out: usize = 0;
                     var receipts: usize = 0;
                     for (self.event_buf[0..n]) |ev| {
-                        if (ev.flags & std.c.EV.ERROR != 0 and matchChangeEntry(changelist, ev)) {
+                        if (isDroppedReceipt(changelist, ev)) {
                             receipts += 1;
                             continue;
                         }
@@ -992,6 +992,29 @@ pub const EventLoop = struct {
         return false;
     }
 
+    /// Whether the receipt's matching changelist entry is an arm: only an
+    /// EV_ADD failure means the owner believes in a timer that does not
+    /// exist. A delete failure leaves nothing the owner depends on.
+    fn matchArmEntry(changelist: []const posix.Kevent, ev: posix.Kevent) bool {
+        for (changelist) |ch| {
+            const same_key = ch.ident == ev.ident and ch.filter == ev.filter;
+            if (same_key and ch.flags & std.c.EV.ADD != 0) return true;
+        }
+        return false;
+    }
+
+    /// Whether a returned event is a changelist-failure receipt the loop
+    /// drops: churn noise on stale fd entries, the expected residue of the
+    /// close-and-rearm pattern. A failed timer arm is never dropped: the
+    /// owner believes in a deadline that does not exist, so the receipt
+    /// passes through as the timer's own event and the handler treats it
+    /// as expiry (fail-closed).
+    fn isDroppedReceipt(changelist: []const posix.Kevent, ev: posix.Kevent) bool {
+        if (ev.flags & std.c.EV.ERROR == 0) return false;
+        if (!matchChangeEntry(changelist, ev)) return false;
+        return !(ev.filter == std.c.EVFILT.TIMER and matchArmEntry(changelist, ev));
+    }
+
     fn logChangeFailure(kind: []const u8, ch: ?posix.Kevent, rc: isize) void {
         if (ch) |c| {
             std.log.scoped(.xmppd).warn(
@@ -1009,6 +1032,17 @@ pub const EventLoop = struct {
     }
 
     fn translateKevent(kev: posix.Kevent) Event {
+        // Timer events translate first: a timer arm failure surfaces as the
+        // timer's own event (the owner must treat its deadline as expired,
+        // fail-closed), never as a meaningless fd error on the timer ident.
+        if (kev.filter == std.c.EVFILT.TIMER) {
+            return .{ .timer = .{
+                .ident = kev.ident,
+                .udata = kev.udata,
+                .overrun = kev.data,
+            } };
+        }
+
         // Check for errors first
         if (kev.flags & std.c.EV.ERROR != 0) {
             return .{ .fd_error = .{
@@ -1029,11 +1063,7 @@ pub const EventLoop = struct {
                 .udata = kev.udata,
                 .data = kev.data,
             } },
-            std.c.EVFILT.TIMER => .{ .timer = .{
-                .ident = kev.ident,
-                .udata = kev.udata,
-                .overrun = kev.data,
-            } },
+            std.c.EVFILT.TIMER => unreachable,
             std.c.EVFILT.SIGNAL => .{ .signal = .{
                 .signo = @intCast(kev.ident),
             } },
@@ -1731,4 +1761,68 @@ test "ChangeList: purgeFd leaves a staged timer that shares the fd's ident" {
     try std.testing.expectEqual(@as(usize, 1), out.len);
     try std.testing.expectEqual(@as(usize, 7), out[0].ident);
     try std.testing.expectEqual(std.c.EVFILT.TIMER, out[0].filter);
+}
+
+test "EventLoop: a timer receipt with EV_ERROR translates as the timer, fail-closed" {
+    // An EV_ERROR receipt on a timer ident is the arm failure surfacing.
+    // It must reach the owner as the timer's own event so the deadline is
+    // treated as expired, never as an fd error on a meaningless fd number.
+    const kev = posix.Kevent{
+        .ident = 42,
+        .filter = std.c.EVFILT.TIMER,
+        .flags = std.c.EV.ERROR,
+        .fflags = 0,
+        .data = 12,
+        .udata = 0,
+    };
+    switch (EventLoop.translateKevent(kev)) {
+        .timer => |t| try std.testing.expectEqual(@as(usize, 42), t.ident),
+        else => return error.TestUnexpectedResult,
+    }
+
+    // A genuine read knote error still translates as the fd error it is.
+    const read_err = posix.Kevent{
+        .ident = 9,
+        .filter = std.c.EVFILT.READ,
+        .flags = std.c.EV.ERROR,
+        .fflags = 0,
+        .data = 0,
+        .udata = 0,
+    };
+    switch (EventLoop.translateKevent(read_err)) {
+        .fd_error => |e| try std.testing.expectEqual(@as(posix.fd_t, 9), e.fd),
+        else => return error.TestUnexpectedResult,
+    }
+}
+
+test "EventLoop: arm matching is filter-exact so a timer receipt is not stolen" {
+    var scratch: [4]posix.Kevent = undefined;
+    var batch = ChangeList.init(&scratch);
+    // A timer arm and a read arm share the ident number in the lifecycle
+    // space: only the timer entry may match the timer receipt.
+    try batch.addRead(42, 0xA);
+    try batch.addTimer(42, 5_000, true, 0);
+    const receipt = posix.Kevent{
+        .ident = 42,
+        .filter = std.c.EVFILT.TIMER,
+        .flags = std.c.EV.ERROR | std.c.EV.ADD,
+        .fflags = 0,
+        .data = 12,
+        .udata = 0,
+    };
+    try std.testing.expect(EventLoop.matchArmEntry(batch.slice(), receipt));
+    const delete = posix.Kevent{
+        .ident = 42,
+        .filter = std.c.EVFILT.TIMER,
+        .flags = std.c.EV.ERROR,
+        .fflags = 0,
+        .data = 12,
+        .udata = 0,
+    };
+    // The delete of the same timer is not an arm: its failure leaves
+    // nothing the owner depends on.
+    var empty: [1]posix.Kevent = undefined;
+    var del_batch = ChangeList.init(&empty);
+    try del_batch.removeTimer(42);
+    try std.testing.expect(!EventLoop.matchArmEntry(del_batch.slice(), delete));
 }

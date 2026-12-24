@@ -173,7 +173,7 @@ pub fn sendDbVerifyOnCallback(daemon: *S2sDaemon, batch: *ChangeList, conn: *Out
     // read-blocked TLS write is resumed by read dispatch instead.
     if ((conn.hasPendingWrite() or conn.hasUnsentVerify()) and conn.write_retry != .read) {
         if (daemon.findOutboundSlot(conn)) |slot| {
-            batch.addWriteOnce(conn.fd, OUTBOUND_UDATA_BASE + slot) catch {
+            batch.addWriteOnce(conn.fd, daemon.outboundUdata(slot)) catch {
                 // Nothing is armed: the queued verifies would never go
                 // out. Fail the exchanges instead of losing them.
                 log.warn("dialback callback: cannot arm the writable edge for {s}; answering pending exchanges error", .{conn.remote_domain});
@@ -706,7 +706,7 @@ test "S2sDaemon: authentication disarms the inbound lifecycle deadline" {
 
     var scratch: [16]posix.Kevent = undefined;
     var cl = ChangeList.init(&scratch);
-    try std.testing.expect(daemon.touchInboundDeadline(&cl, in1.session));
+    try std.testing.expect(daemon.armInboundDeadline(&cl, in1.session));
     try std.testing.expect(in1.session.deadline_ident != 0);
 
     const key = "1111111111111111111111111111111111111111111111111111111111111111";
@@ -761,6 +761,38 @@ test "S2sDaemon: dialback verdict for a reused inbound slot is discarded" {
     var rbuf: [512]u8 = undefined;
     try std.testing.expectEqual(@as(usize, 0), drainPeer(in2.peer_fd, &rbuf));
     try std.testing.expectEqual(@as(usize, 0), cb.conn.pendingVerifyCount());
+}
+
+test "S2sDaemon: inbound close releases its pending dialback entries" {
+    const alloc = std.testing.allocator;
+    var daemon = try S2sDaemon.init(alloc, "us.example");
+    defer daemon.deinit();
+
+    var cb = try makeTestCallbackConn(&daemon, "them.example");
+    defer cb.deinit();
+    daemon.outbound[0] = cb.conn;
+
+    const in1 = try makeTestInbound(alloc, &daemon, 1);
+    defer posix.close(in1.peer_fd);
+    var scratch: [16]posix.Kevent = undefined;
+    var cl = ChangeList.init(&scratch);
+
+    const key = "7777777777777777777777777777777777777777777777777777777777777777";
+    submitDbResult(&daemon, in1.session, &cl, "them.example", "us.example", key);
+    try std.testing.expectEqual(@as(usize, 1), cb.conn.pendingVerifyCount());
+
+    // The submitter goes away before any verdict arrives: its entries must
+    // not occupy one of the callback's 8 pending slots until the callback
+    // itself tears down. The established callback conn is unaffected.
+    daemon.closeInbound(&cl, 1);
+    try std.testing.expectEqual(@as(usize, 0), cb.conn.pendingVerifyCount());
+    try std.testing.expect(cb.conn.isEstablished());
+
+    // A verdict arriving later matches nothing and is discarded.
+    var reader = XmlReader.init(alloc);
+    defer reader.deinit();
+    feedVerifyVerdict(&daemon, cb.conn, &cl, &reader, "valid", "dead-sid", "them.example", "us.example");
+    try std.testing.expect(cb.conn.isEstablished());
 }
 
 /// Feed a typed db:result verdict through processOutboundEvent: the answer

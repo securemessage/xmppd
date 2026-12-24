@@ -245,6 +245,13 @@ pub const OutboundConnection = struct {
     /// between TCP connect and establishment: peer progress re-arms it,
     /// and its expiry fails the attempt as temporary.
     negotiation_ident: usize = 0,
+    /// When the negotiation window first armed for this attempt (ms); 0
+    /// before TCP connect. Refresh never extends the negotiation past
+    /// NEGOTIATION_CAP_MS from this stamp, however much progress arrives.
+    negotiation_started_ms: i64 = 0,
+    /// Loop pass of the latest staged re-arm; a second refresh inside one
+    /// pass is already covered by the staged add and stages nothing.
+    negotiation_refresh_pass: u64 = 0,
     /// Ident of the armed retry backoff deadline; 0 when none. Nonzero
     /// means the conn is in backoff after a temporary failure (ADR-13):
     /// no attempt is running and new stanzas only join the queue.
@@ -373,6 +380,7 @@ pub const OutboundConnection = struct {
         self.dropDaneState();
         self.dane_status = .pending;
         self.state = .connecting;
+        self.negotiation_started_ms = 0;
         self.stream = S2sStream.init(.initiating, self.local_domain);
         self.remote_stream_id_len = 0;
         self.error_msg = "";

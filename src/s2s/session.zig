@@ -102,6 +102,13 @@ pub const S2sSession = struct {
     /// none. Peer progress re-arms it and authentication disarms it; its
     /// expiry closes the session.
     deadline_ident: usize = 0,
+    /// When the lifecycle window first armed (ms); 0 before the accept
+    /// arm. Refresh never extends the session past INBOUND_CAP_MS from
+    /// this stamp, however much progress arrives.
+    deadline_started_ms: i64 = 0,
+    /// Loop pass of the latest staged re-arm; a second refresh inside one
+    /// pass is already covered by the staged add and stages nothing.
+    deadline_refresh_pass: u64 = 0,
     /// TLS handshake state for kqueue integration.
     tls_state: ?TlsState = null,
     /// TLS connection — null for plain TCP, set after STARTTLS.

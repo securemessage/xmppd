@@ -59,7 +59,7 @@ const makeBufferOnlyClientAt = daemon_mod.makeBufferOnlyClientAt;
 /// it explicitly, so writable interest would only spin.
 pub fn armOutboundWriteRetry(daemon: *S2sDaemon, batch: *ChangeList, slot: usize, conn: *OutboundConnection, op: []const u8) bool {
     if (conn.write_retry == .read) return true;
-    batch.addWriteOnce(conn.fd, OUTBOUND_UDATA_BASE + slot) catch {
+    batch.addWriteOnce(conn.fd, daemon.outboundUdata(slot)) catch {
         failOutboundWritePath(daemon, batch, conn, "write-failed", op);
         return false;
     };
@@ -119,7 +119,7 @@ pub fn handleOutboundWritable(daemon: *S2sDaemon, batch: *ChangeList, slot: usiz
 
             // The negotiation deadline takes over from the connect
             // deadline: everything up to establishment is now bounded.
-            if (!daemon.touchNegotiationDeadline(batch, conn)) return;
+            if (!daemon.armNegotiationDeadline(batch, conn)) return;
 
             if (conn.is_direct_tls) {
                 // Direct TLS — start handshake immediately
@@ -144,7 +144,7 @@ pub fn handleOutboundWritable(daemon: *S2sDaemon, batch: *ChangeList, slot: usiz
                 // Wait for remote stream open + features. The connect
                 // deadline is already gone, so losing this arm strands the
                 // conn and every stanza queued behind the stream restart.
-                batch.addRead(conn.fd, OUTBOUND_UDATA_BASE + slot) catch {
+                batch.addRead(conn.fd, daemon.outboundUdata(slot)) catch {
                     failOutboundReadPath(daemon, batch, conn, "stream-open read arm");
                     return;
                 };
@@ -192,11 +192,6 @@ pub fn handleOutboundReadable(daemon: *S2sDaemon, batch: *ChangeList, slot: usiz
     const conn = daemon.outbound[slot] orelse return;
     if (conn.tls_pool_inflight) return;
 
-    // A readable event on a pre-establishment conn is peer progress. The
-    // refresh only touches an armed deadline: test rigs that never armed
-    // one stay unarmed.
-    if (conn.negotiation_ident != 0 and !daemon.touchNegotiationDeadline(batch, conn)) return;
-
     if (conn.isTlsHandshaking()) {
         continueOutboundTls(daemon, batch, slot, conn);
         return;
@@ -242,10 +237,19 @@ pub fn handleOutboundReadable(daemon: *S2sDaemon, batch: *ChangeList, slot: usiz
         };
         if (event == null) break;
 
+        // Meaningful progress refreshes the negotiation deadline: a step
+        // that moves either state machine forward. WouldBlock reads,
+        // whitespace and elements the negotiation ignores move nothing and
+        // never refresh, so a silent or padding peer expires on schedule.
+        const state_before = conn.state;
+        const stream_before = conn.stream.state;
         processOutboundEvent(daemon, batch, slot, conn, reader, event.?);
 
         // Connection may have been closed
         if (daemon.outbound[slot] == null) return;
+        if (conn.state != state_before or conn.stream.state != stream_before) {
+            if (!daemon.touchNegotiationDeadline(batch, conn)) return;
+        }
 
         // After STARTTLS, stop processing pre-TLS buffer (T250).
         if (conn.isTlsHandshaking()) break;
@@ -1185,14 +1189,14 @@ fn continueOutboundTls(daemon: *S2sDaemon, batch: *ChangeList, slot: usize, conn
                 // A lost arm strands the handshake with no interest and no
                 // deadline: fail the attempt instead (the queue survives and
                 // the next target or retry picks it up).
-                .handshake_want_read => batch.addRead(conn.fd, OUTBOUND_UDATA_BASE + slot) catch {
+                .handshake_want_read => batch.addRead(conn.fd, daemon.outboundUdata(slot)) catch {
                     daemon.outbound_kevent_closes += 1;
                     log.warn("outbound {s}: kevent read arm failed mid-handshake; failing the attempt", .{conn.remote_domain});
                     daemon.advanceOrFailOutbound(batch, conn, "remote-server-timeout", .temporary);
                 },
                 // One-shot: same persistent-write spin trap as the inbound
                 // hold (S10).
-                .handshake_want_write => batch.addWriteOnce(conn.fd, OUTBOUND_UDATA_BASE + slot) catch {
+                .handshake_want_write => batch.addWriteOnce(conn.fd, daemon.outboundUdata(slot)) catch {
                     daemon.outbound_kevent_closes += 1;
                     log.warn("outbound {s}: kevent write arm failed mid-handshake; failing the attempt", .{conn.remote_domain});
                     daemon.advanceOrFailOutbound(batch, conn, "remote-server-timeout", .temporary);
@@ -1217,6 +1221,13 @@ fn completeOutboundTls(daemon: *S2sDaemon, batch: *ChangeList, slot: usize, conn
         log.info("outbound TLS handshake complete for {s} mode=none", .{conn.remote_domain});
     }
     conn.tlsHandshakeComplete();
+
+    // The completed handshake is negotiation progress, and the conn now
+    // leaves the pool handoff behind: the deadline is re-armed mandatory.
+    // This is also the recovery point for a re-arm the deadline fire
+    // could not stage during the handoff; a conn that cannot arm here
+    // fails the attempt rather than continuing with no deadline.
+    if (!daemon.touchNegotiationDeadline(batch, conn)) return;
 
     // Reset XML reader for post-TLS stream restart.
     if (daemon.outbound_readers[slot]) |reader| reader.reset();
@@ -1255,7 +1266,7 @@ fn completeOutboundTls(daemon: *S2sDaemon, batch: *ChangeList, slot: usize, conn
     // Wait for remote stream open + features. The pooled handshake path
     // explicitly removed this read filter before another thread owned the
     // fd, so failing to restore it here must be terminal for the conn.
-    batch.addRead(conn.fd, OUTBOUND_UDATA_BASE + slot) catch {
+    batch.addRead(conn.fd, daemon.outboundUdata(slot)) catch {
         failOutboundReadPath(daemon, batch, conn, "post-TLS stream-open read arm");
         return;
     };
@@ -1397,7 +1408,7 @@ test "S2sDaemon: outbox bytes resume on the writable edge of an idle link" {
     try std.testing.expect(ev.filter == std.c.EVFILT.WRITE);
     try std.testing.expect(ev.flags & std.c.EV.ONESHOT != 0);
     try std.testing.expectEqual(@as(@TypeOf(ev.ident), @intCast(conn.fd)), ev.ident);
-    try std.testing.expectEqual(@as(@TypeOf(ev.udata), OUTBOUND_UDATA_BASE), ev.udata);
+    try std.testing.expectEqual(@as(@TypeOf(ev.udata), daemon.outboundUdata(0)), ev.udata);
 
     var received = try std.ArrayList(u8).initCapacity(alloc, 24 * 1024);
     defer received.deinit(alloc);
@@ -1661,6 +1672,58 @@ test "S2sDaemon: post-TLS stream-open read-arm failure closes the outbound conn"
 
     try std.testing.expect(daemon.outbound[0] == null);
     try std.testing.expect(daemon.pool.connections.get("them.example") == null);
+}
+
+test "S2sDaemon: handshake completion re-arms the negotiation deadline" {
+    const alloc = std.testing.allocator;
+    var daemon = try S2sDaemon.init(alloc, "us.example");
+    defer daemon.deinit();
+
+    var link = try makeTestTlsLink(&daemon, "them.example");
+    defer link.deinit();
+    daemon.outbound[0] = link.conn;
+
+    // An armed conn comes back from the pool handoff: the completion is
+    // negotiation progress and the recovery point for a re-arm the
+    // deadline fire could not stage during the handoff, so the conn must
+    // leave completion still timed.
+    var scratch: [16]posix.Kevent = undefined;
+    var cl = ChangeList.init(&scratch);
+    try std.testing.expect(daemon.armNegotiationDeadline(&cl, link.conn));
+    cl.reset();
+    completeOutboundTls(&daemon, &cl, 0, link.conn);
+
+    try std.testing.expect(daemon.outbound[0] == link.conn);
+    try std.testing.expect(link.conn.negotiation_ident != 0);
+    var saw_rearm = false;
+    for (cl.slice()) |ev| {
+        if (ev.filter == std.c.EVFILT.TIMER and ev.ident == link.conn.negotiation_ident and
+            ev.flags & std.c.EV.ADD != 0) saw_rearm = true;
+    }
+    try std.testing.expect(saw_rearm);
+}
+
+test "S2sDaemon: handshake completion re-arm failure fails the attempt" {
+    const alloc = std.testing.allocator;
+    var daemon = try S2sDaemon.init(alloc, "us.example");
+    defer daemon.deinit();
+
+    var link = try makeTestTlsLink(&daemon, "them.example");
+    defer link.deinit();
+    daemon.outbound[0] = link.conn;
+
+    // The completed conn must not continue untimed: when the mandatory
+    // completion re-arm cannot stage, the attempt fails instead of the
+    // conn holding its slot with no deadline.
+    var scratch0: [16]posix.Kevent = undefined;
+    var arm_cl = ChangeList.init(&scratch0);
+    try std.testing.expect(daemon.armNegotiationDeadline(&arm_cl, link.conn));
+    var scratch: [0]posix.Kevent = undefined;
+    var cl = ChangeList.init(&scratch);
+    completeOutboundTls(&daemon, &cl, 0, link.conn);
+
+    try std.testing.expect(daemon.outbound[0] == null or
+        link.conn.retry_ident != 0 or link.conn.state == .failed);
 }
 
 /// Outcome of a driven outbound handshake: the connection (whose DANE state
@@ -3914,7 +3977,7 @@ test "S2sDaemon: establishment disarms the outbound negotiation deadline" {
 
     // Rig conns skip the connect completion that would arm the deadline;
     // arm it directly so the disarm at establishment is observable.
-    try std.testing.expect(daemon.touchNegotiationDeadline(&cl, conn));
+    try std.testing.expect(daemon.armNegotiationDeadline(&cl, conn));
     try std.testing.expect(conn.negotiation_ident != 0);
 
     conn.stream.dane_verified = true;

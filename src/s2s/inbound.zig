@@ -55,7 +55,6 @@ const nsFixtureSocket = @import("testrig.zig").nsFixtureSocket;
 const testAttr = @import("testrig.zig").testAttr;
 const testStreamOpenElem = @import("testrig.zig").testStreamOpenElem;
 const waitFdEvent = @import("testrig.zig").waitFdEvent;
-const INBOUND_UDATA_BASE = daemon_mod.INBOUND_UDATA_BASE;
 const IPC_CLIENT_UDATA_BASE = daemon_mod.IPC_CLIENT_UDATA_BASE;
 const PoisonOnFreeAllocator = daemon_mod.PoisonOnFreeAllocator;
 const S2sDaemon = daemon_mod.S2sDaemon;
@@ -204,14 +203,18 @@ pub fn handleInboundReadable(daemon: *S2sDaemon, batch: *ChangeList, slot: usize
 
 /// Continue a non-blocking TLS handshake for an inbound session.
 fn continueTlsHandshake(daemon: *S2sDaemon, batch: *ChangeList, slot: usize, session: *S2sSession) void {
-    // Handshake activity on a pre-authentication session is peer progress;
-    // a stalled handshake produces no events and the deadline expires.
-    if (session.deadline_ident != 0 and !daemon.touchInboundDeadline(batch, session)) return;
+    const state_before = session.tls_state;
     const complete = session.continueHandshake() catch {
         log.err("inbound S2S id={d} TLS handshake failed", .{slot});
         daemon.closeInbound(batch, slot);
         return;
     };
+    // Handshake progress refreshes the lifecycle deadline: a completion or
+    // a wait-state change means a full flight was exchanged. A step that
+    // returns to the same wait state consumed nothing the peer can pad
+    // with, and a stalled handshake produces no events at all.
+    if ((complete or session.tls_state != state_before) and
+        !daemon.touchInboundDeadline(batch, session)) return;
 
     if (complete) {
         // Q11: offload fallback is silent, so engagement, version and cipher
@@ -242,7 +245,7 @@ fn continueTlsHandshake(daemon: *S2sDaemon, batch: *ChangeList, slot: usize, ses
         if (daemon.getInbound(slot) != null) {
             // A lost read arm leaves a live session with no interest and no
             // deadline: close it and count the loss (L5).
-            batch.addRead(session.fd, INBOUND_UDATA_BASE + slot) catch {
+            batch.addRead(session.fd, daemon.inboundUdata(slot)) catch {
                 daemon.inbound_kevent_closes += 1;
                 log.warn("inbound S2S id={d}: kevent read arm failed after the handshake; closing session", .{slot});
                 daemon.closeInbound(batch, slot);
@@ -253,14 +256,14 @@ fn continueTlsHandshake(daemon: *S2sDaemon, batch: *ChangeList, slot: usize, ses
         // Re-arm the appropriate kqueue filter
         if (session.tls_state) |state| {
             switch (state) {
-                .handshake_want_read => batch.addRead(session.fd, INBOUND_UDATA_BASE + slot) catch {
+                .handshake_want_read => batch.addRead(session.fd, daemon.inboundUdata(slot)) catch {
                     daemon.inbound_kevent_closes += 1;
                     log.warn("inbound S2S id={d}: kevent read arm failed mid-handshake; closing session", .{slot});
                     daemon.closeInbound(batch, slot);
                 },
                 // One-shot: a writable idle TLS socket is ALWAYS writable;
                 // a persistent arm would spin kevent at 100% CPU (S10).
-                .handshake_want_write => batch.addWriteOnce(session.fd, INBOUND_UDATA_BASE + slot) catch {
+                .handshake_want_write => batch.addWriteOnce(session.fd, daemon.inboundUdata(slot)) catch {
                     daemon.inbound_kevent_closes += 1;
                     log.warn("inbound S2S id={d}: kevent write arm failed mid-handshake; closing session", .{slot});
                     daemon.closeInbound(batch, slot);
@@ -271,13 +274,27 @@ fn continueTlsHandshake(daemon: *S2sDaemon, batch: *ChangeList, slot: usize, ses
     }
 }
 
+/// Whether an element is part of the pre-authentication negotiation
+/// vocabulary: STARTTLS, SASL or dialback. Stream opens count as progress
+/// the same way; whitespace, text and anything else do not, so a peer
+/// padding the stream never refreshes its lifecycle deadline.
+fn isInboundNegotiationElement(elem: xml.Element) bool {
+    return std.mem.eql(u8, elem.namespace_uri, xml.ns.tls) or
+        std.mem.eql(u8, elem.namespace_uri, xml.ns.sasl) or
+        std.mem.eql(u8, elem.namespace_uri, xml.ns.dialback);
+}
+
 /// Process a single XML event for an inbound S2S session.
 pub fn processInboundEvent(daemon: *S2sDaemon, session: *S2sSession, reader: *XmlReader, event: XmlEvent, batch: *ChangeList) void {
-    // A completed element before authentication is peer progress. The
-    // refresh only touches an armed deadline: test rigs that never armed
-    // one stay unarmed.
-    if (!session.stream.authenticated and session.deadline_ident != 0 and
-        !daemon.touchInboundDeadline(batch, session)) return;
+    // Meaningful progress refreshes the lifecycle deadline: a stream open
+    // or an element of the negotiation vocabulary. The touch is a no-op
+    // once authenticated, so established sessions are never re-armed.
+    const progress = switch (event) {
+        .stream_open => true,
+        .element_start => |elem| isInboundNegotiationElement(elem),
+        else => false,
+    };
+    if (progress and !daemon.touchInboundDeadline(batch, session)) return;
     switch (event) {
         .stream_open => |elem| processInboundStreamOpen(daemon, session, elem, batch),
         .element_start => |elem| processInboundElementStart(daemon, session, reader, elem, batch),
@@ -1238,7 +1255,7 @@ fn closeInboundWithStreamError(daemon: *S2sDaemon, batch: *ChangeList, slot: usi
 pub fn armInboundWriteRetry(daemon: *S2sDaemon, batch: *ChangeList, slot: usize, session: *S2sSession, op: []const u8) bool {
     if (session.write_retry == .read) return true;
     if (session.read_retry == .write) return true;
-    batch.addWriteOnce(session.fd, INBOUND_UDATA_BASE + slot) catch {
+    batch.addWriteOnce(session.fd, daemon.inboundUdata(slot)) catch {
         log.warn("inbound S2S id={d}: {s} failed; closing session", .{ slot, op });
         daemon.closeInbound(batch, slot);
         return false;
@@ -1253,12 +1270,12 @@ pub fn armInboundWriteRetry(daemon: *S2sDaemon, batch: *ChangeList, slot: usize,
 /// loop on every pass for a read that cannot run. Writable dispatch clears
 /// the state and re-enables reads once the re-drive no longer needs output.
 fn armInboundReadRetry(daemon: *S2sDaemon, batch: *ChangeList, slot: usize, session: *S2sSession) bool {
-    batch.addWriteOnce(session.fd, INBOUND_UDATA_BASE + slot) catch {
+    batch.addWriteOnce(session.fd, daemon.inboundUdata(slot)) catch {
         log.warn("inbound S2S id={d}: read retry arm failed; closing session", .{slot});
         daemon.closeInbound(batch, slot);
         return false;
     };
-    batch.disableRead(session.fd, INBOUND_UDATA_BASE + slot) catch {
+    batch.disableRead(session.fd, daemon.inboundUdata(slot)) catch {
         log.warn("inbound S2S id={d}: read retry hold failed; closing session", .{slot});
         daemon.closeInbound(batch, slot);
         return false;
@@ -1280,7 +1297,7 @@ fn finishInboundWriteFlush(daemon: *S2sDaemon, batch: *ChangeList, slot: usize, 
                 return;
             };
             log.info("inbound S2S id={d} starting TLS handshake (deferred)", .{session.id});
-            batch.addRead(session.fd, INBOUND_UDATA_BASE + slot) catch {
+            batch.addRead(session.fd, daemon.inboundUdata(slot)) catch {
                 log.warn("inbound S2S id={d}: deferred TLS read arm failed; closing session", .{slot});
                 daemon.closeInbound(batch, slot);
             };
@@ -1323,7 +1340,7 @@ pub fn handleInboundWritable(daemon: *S2sDaemon, batch: *ChangeList, slot: usize
         // A lost EV_ENABLE strands the session with reads disabled forever
         // (L5): close rather than lie.
         if (!session.dane_lookup_pending) {
-            batch.enableRead(session.fd, INBOUND_UDATA_BASE + slot) catch {
+            batch.enableRead(session.fd, daemon.inboundUdata(slot)) catch {
                 daemon.inbound_kevent_closes += 1;
                 log.warn("inbound S2S id={d}: kevent read re-enable failed after a read retry; closing session", .{slot});
                 daemon.closeInbound(batch, slot);
@@ -1384,7 +1401,7 @@ pub fn performInboundDane(
     // Inbound read interest is level-triggered: left armed while the
     // lookup pends, any peer byte spins the loop until the chain lands.
     if (session.dane_lookup_pending) {
-        batch.disableRead(session.fd, INBOUND_UDATA_BASE + session.id) catch {
+        batch.disableRead(session.fd, daemon.inboundUdata(session.id)) catch {
             // A lost EV_DISABLE leaves the read armed on a lookup that
             // refuses every byte: the loop spins (L5). Close rather
             // than lie; returning true keeps the caller off the freed
@@ -1551,7 +1568,7 @@ fn finishInboundDane(self: *S2sDaemon, session: *S2sSession, status: dns_async.T
     // spend most of the lifecycle window before the peer is asked anything.
     if (session.deadline_ident != 0 and !self.touchInboundDeadline(batch, session)) return;
     // Re-arm the read interest performInboundDane held for the wait.
-    batch.enableRead(session.fd, INBOUND_UDATA_BASE + slot) catch {
+    batch.enableRead(session.fd, self.inboundUdata(slot)) catch {
         // A lost EV_ENABLE strands the session with reads held off
         // forever (L5): close rather than lie.
         self.inbound_kevent_closes += 1;
@@ -2436,7 +2453,7 @@ test "S2sDaemon: a TLS read wanting writable progress arms the writable retry" {
     try std.testing.expect(hold.flags & std.c.EV.DISABLE != 0);
     // The hold keeps the session's dispatch tag: a change to an existing
     // knote rewrites its udata.
-    try std.testing.expectEqual(INBOUND_UDATA_BASE + 1, hold.udata);
+    try std.testing.expectEqual(daemon.inboundUdata(1), hold.udata);
 
     // Ordinary readable dispatch must not retry a read the writable pass
     // owns: no receive attempt on the wrong readiness direction and no new
@@ -2506,7 +2523,7 @@ test "S2sDaemon: a TLS read wanting writable progress arms the writable retry" {
     const lifted = cl.slice()[1];
     try std.testing.expect(lifted.filter == std.c.EVFILT.READ);
     try std.testing.expect(lifted.flags & std.c.EV.ENABLE != 0);
-    try std.testing.expectEqual(INBOUND_UDATA_BASE + 1, lifted.udata);
+    try std.testing.expectEqual(daemon.inboundUdata(1), lifted.udata);
 }
 
 test "S2sDaemon: a lifted read hold routes the next readable event to its session" {
@@ -2525,7 +2542,7 @@ test "S2sDaemon: a lifted read hold routes the next readable event to its sessio
     var cl = ChangeList.init(&scratch);
     var events: [8]posix.Kevent = undefined;
     const nowait: posix.timespec = .{ .sec = 0, .nsec = 0 };
-    try cl.addRead(in1.session.fd, INBOUND_UDATA_BASE + 1);
+    try cl.addRead(in1.session.fd, daemon.inboundUdata(1));
     try std.testing.expectEqual(@as(usize, 0), try posix.kevent(kq, cl.slice(), &events, &nowait));
 
     // A connect-state SSL_read first owes a ClientHello. Keep the kernel send
@@ -2574,7 +2591,7 @@ test "S2sDaemon: a lifted read hold routes the next readable event to its sessio
     const fired = try posix.kevent(kq, &.{}, &events, &wait);
     try std.testing.expectEqual(@as(usize, 1), fired);
     try std.testing.expectEqual(std.c.EVFILT.WRITE, events[0].filter);
-    try std.testing.expectEqual(INBOUND_UDATA_BASE + 1, events[0].udata);
+    try std.testing.expectEqual(daemon.inboundUdata(1), events[0].udata);
     cl.reset();
     handleInboundWritable(&daemon, &cl, 1);
     try std.testing.expectEqual(session_mod.ReadRetryState.none, in1.session.read_retry);
@@ -2587,7 +2604,7 @@ test "S2sDaemon: a lifted read hold routes the next readable event to its sessio
     const delivered = try posix.kevent(kq, &.{}, &events, &wait);
     try std.testing.expectEqual(@as(usize, 1), delivered);
     try std.testing.expectEqual(std.c.EVFILT.READ, events[0].filter);
-    try std.testing.expectEqual(INBOUND_UDATA_BASE + 1, events[0].udata);
+    try std.testing.expectEqual(daemon.inboundUdata(1), events[0].udata);
 }
 
 test "S2sDaemon: a post-SASL empty receive returns to kqueue readiness" {
