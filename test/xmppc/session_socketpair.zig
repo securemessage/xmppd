@@ -332,6 +332,15 @@ fn setupPolicyNamed(
     tls_policy: tls_mod.VerifyMode,
     dane_records: []const dns_mod.TlsaRecord,
 ) !SetupCtx {
+    const engine = try createPolicyEngine(alloc, use_tls);
+    return attachPolicySession(engine, domain, tls_policy, dane_records);
+}
+
+/// The engine half of setupPolicyNamed: creation reads the trust
+/// environment for the init-time store load, so tests pinning that load
+/// call this under their fixture overrides and attach only after the
+/// restore. Nothing here runs the loop or moves traffic.
+fn createPolicyEngine(alloc: std.mem.Allocator, use_tls: bool) !*Engine {
     cur_mutex.lock();
     cur_outcome = .{};
     cur_stanzas.clearRetainingCapacity();
@@ -341,7 +350,19 @@ fn setupPolicyNamed(
     engine.* = try xmppc.Engine.initTest(alloc);
     engine.setEventHandler(onEvent, null);
     if (use_tls) try engine.useTls(null);
+    return engine;
+}
 
+/// The session half of setupPolicyNamed: attach the socketpair, apply the
+/// lab rig controls and start the loop. Kept apart from creation so a
+/// trust-environment test can restore the process environment before the
+/// initial stream open can run on first writability.
+fn attachPolicySession(
+    engine: *Engine,
+    domain: []const u8,
+    tls_policy: tls_mod.VerifyMode,
+    dane_records: []const dns_mod.TlsaRecord,
+) !SetupCtx {
     var fds: [2]posix.fd_t = undefined;
     // std.posix lacks socketpair on FreeBSD in this zig version; std.c has it.
     if (std.c.socketpair(posix.AF.UNIX, posix.SOCK.STREAM | posix.SOCK.NONBLOCK, 0, &fds) != 0)
@@ -1759,4 +1780,326 @@ test "engine: schedule/cancelTimer from foreign threads while the loop runs" {
     engine.deinit();
     alloc.destroy(engine);
     try std.testing.expect(!probe.canceled_fired);
+}
+
+// Trust-environment control for the trust-load test: the load reads
+// SSL_CERT_FILE/SSL_CERT_DIR once at Engine.init, so the test points them
+// at its fixture before init and restores them right after. Tests run
+// sequentially in one process, and the restore completes before any other
+// engine is built.
+extern "c" fn setenv(name: [*:0]const u8, value: [*:0]const u8, overwrite: c_int) c_int;
+extern "c" fn unsetenv(name: [*:0]const u8) c_int;
+
+/// Snapshot one environment variable so a test can restore it exactly:
+/// getenv's slice aliases the environment block, so the value is copied
+/// before any setenv runs.
+fn snapshotEnv(alloc: std.mem.Allocator, name: [*:0]const u8) !?[:0]u8 {
+    const val = std.posix.getenv(std.mem.span(name)) orelse return null;
+    return try alloc.dupeZ(u8, val);
+}
+
+fn setEnvOrFail(name: [*:0]const u8, value: [*:0]const u8) !void {
+    if (setenv(name, value, 1) != 0) return error.SetEnvFailed;
+}
+
+fn restoreEnv(name: [*:0]const u8, saved: ?[:0]u8) !void {
+    if (saved) |val| {
+        if (setenv(name, val.ptr, 1) != 0) return error.SetEnvFailed;
+    } else {
+        if (unsetenv(name) != 0) return error.UnsetEnvFailed;
+    }
+}
+
+test "engine: the verified TLS contexts are trust-loaded at init, never on the loop" {
+    // The system trust store load walks the CA certificate directory;
+    // doing it in Engine.init keeps that file I/O off the event loop for
+    // every later begin_tls, so a first verified session cannot stall the
+    // sessions that never consult the store. A non-null context says
+    // nothing about the store, so the trust environment points at a
+    // fixture CA and a real handshake runs through the engine's context:
+    // dropping the load from init fails the chain, and the never-loaded
+    // control refuses the same peer, so completion cannot come from a
+    // verification-less context.
+    const alloc = std.testing.allocator;
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    try test_support.genDaneTaRig(alloc, tmp.dir);
+    try tmp.dir.makeDir("empty-certs");
+
+    const base = try tmp.dir.realpathAlloc(alloc, ".");
+    defer alloc.free(base);
+    const ca_z = try std.fmt.allocPrintSentinel(alloc, "{s}/ca.pem", .{base}, 0);
+    defer alloc.free(ca_z);
+    const dirs_z = try std.fmt.allocPrintSentinel(alloc, "{s}/empty-certs", .{base}, 0);
+    defer alloc.free(dirs_z);
+    const cert_z = try std.fmt.allocPrintSentinel(alloc, "{s}/cert.pem", .{base}, 0);
+    defer alloc.free(cert_z);
+    const key_z = try std.fmt.allocPrintSentinel(alloc, "{s}/key.pem", .{base}, 0);
+    defer alloc.free(key_z);
+
+    const saved_file = try snapshotEnv(alloc, "SSL_CERT_FILE");
+    defer if (saved_file) |v| alloc.free(v);
+    const saved_dir = try snapshotEnv(alloc, "SSL_CERT_DIR");
+    defer if (saved_dir) |v| alloc.free(v);
+    // The overrides must not outlive setup even when init fails: the
+    // restore defer is scoped to setup and init and armed before the
+    // first mutation, so an Engine.initTest failure cannot leak the
+    // fixture paths into the next test in this process, and the scope
+    // exits before any handshake so verification never rereads them.
+    // Setup errors are captured rather than propagated inside the block,
+    // so a restore failure surfacing at the same time is still observed;
+    // and cleanup registers before either error is returned, so a restore
+    // failure cannot strand the initialized engine.
+    var restore_err: ?anyerror = null;
+    var setup_err: ?anyerror = null;
+    var eng: Engine = undefined;
+    var eng_live = false;
+    {
+        defer {
+            restoreEnv("SSL_CERT_FILE", saved_file) catch |e| {
+                restore_err = e;
+            };
+            restoreEnv("SSL_CERT_DIR", saved_dir) catch |e| {
+                restore_err = e;
+            };
+        }
+        setup: {
+            setEnvOrFail("SSL_CERT_FILE", ca_z.ptr) catch |e| {
+                setup_err = e;
+                break :setup;
+            };
+            setEnvOrFail("SSL_CERT_DIR", dirs_z.ptr) catch |e| {
+                setup_err = e;
+                break :setup;
+            };
+            eng = Engine.initTest(alloc) catch |e| {
+                setup_err = e;
+                break :setup;
+            };
+            eng_live = true;
+        }
+    }
+    defer if (eng_live) eng.deinit();
+    if (setup_err) |e| {
+        if (restore_err) |re| std.debug.print(
+            "trust-environment restore also failed: {s}\n",
+            .{@errorName(re)},
+        );
+        return e;
+    }
+    if (restore_err) |e| return e;
+    try std.testing.expect(eng.tls_ctx_ca != null);
+    try std.testing.expect(eng.tls_ctx_dane != null);
+
+    // The positive: the leaf chains to the fixture CA alone, so only the
+    // anchors loaded at init can satisfy it.
+    var server_ctx = try ssl_mod.SslContext.initServer(cert_z, key_z);
+    defer server_ctx.deinit();
+    server_ctx.disableKtls();
+    try expectHandshakeVerifies(&eng.tls_ctx_ca.?, &server_ctx);
+
+    // The control: a verified context whose store was never loaded must
+    // refuse the same peer, or the positive proves nothing.
+    var bare_ctx = try ssl_mod.SslContext.initClientVerified();
+    defer bare_ctx.deinit();
+    bare_ctx.disableKtls();
+    try expectHandshakeRefused(&bare_ctx, cert_z, key_z);
+}
+
+test "engine: the DANE TLS context is trust-loaded at init" {
+    // tls_ctx_dane's store is consulted only by the PKIX-constrained
+    // usages (0 and 1); usages 2 and 3 anchor on TLSA-matched
+    // certificates alone, never on a store anchor, so they cannot prove
+    // the init-time load. A PKIX-EE record pins it instead: the leaf
+    // matches the TLSA either way, but the chain validates only when the
+    // fixture CA reached the context's store at init, so removing the
+    // load from Engine.init fails the session. The control dials the
+    // same peer through a context carrying the host's default store,
+    // which has never heard of the throwaway CA, and must be refused.
+    const alloc = std.testing.allocator;
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    try test_support.genDaneTaRig(alloc, tmp.dir);
+    try tmp.dir.makeDir("empty-certs");
+
+    const base = try tmp.dir.realpathAlloc(alloc, ".");
+    defer alloc.free(base);
+    const ca_z = try std.fmt.allocPrintSentinel(alloc, "{s}/ca.pem", .{base}, 0);
+    defer alloc.free(ca_z);
+    const dirs_z = try std.fmt.allocPrintSentinel(alloc, "{s}/empty-certs", .{base}, 0);
+    defer alloc.free(dirs_z);
+
+    var server = try makeTlsServerFrom(alloc, tmp.dir);
+    defer server.deinit();
+
+    // TLSA 1 0 1: PKIX-EE, full cert, SHA-256 of the leaf's DER.
+    const leaf_der = try test_support.readCertDer(alloc, tmp.dir, "leaf.pem");
+    defer alloc.free(leaf_der);
+    var hash_buf: [32]u8 = undefined;
+    const records = [_]dns_mod.TlsaRecord{
+        .{ .usage = 1, .selector = 0, .matching_type = 1, .association_data = testCertSha256(&hash_buf, leaf_der) },
+    };
+
+    const saved_file = try snapshotEnv(alloc, "SSL_CERT_FILE");
+    defer if (saved_file) |v| alloc.free(v);
+    const saved_dir = try snapshotEnv(alloc, "SSL_CERT_DIR");
+    defer if (saved_dir) |v| alloc.free(v);
+
+    // The trust environment must cover exactly the engine creation inside
+    // setupPolicy: the restore defer is armed before the first mutation
+    // and scoped to setup, so a setup failure cannot leak the overrides
+    // and the scope exits before any session traffic runs.
+    // The positive runs in its own scope so its engine is fully torn
+    // down before the control starts: the harness globals track one
+    // active session at a time.
+    {
+        // Only engine creation happens under the overrides: setup errors
+        // are captured rather than propagated inside the block so a
+        // simultaneous restore failure is still observed, and the engine
+        // cleanup registers before either error is returned. Attachment
+        // and the loop start wait until the environment is restored, so
+        // the initial stream open on first writability can never run
+        // under the overrides either.
+        var restore_err: ?anyerror = null;
+        var setup_err: ?anyerror = null;
+        var engine: ?*Engine = null;
+        {
+            defer {
+                restoreEnv("SSL_CERT_FILE", saved_file) catch |e| {
+                    restore_err = e;
+                };
+                restoreEnv("SSL_CERT_DIR", saved_dir) catch |e| {
+                    restore_err = e;
+                };
+            }
+            setup: {
+                setEnvOrFail("SSL_CERT_FILE", ca_z.ptr) catch |e| {
+                    setup_err = e;
+                    break :setup;
+                };
+                setEnvOrFail("SSL_CERT_DIR", dirs_z.ptr) catch |e| {
+                    setup_err = e;
+                    break :setup;
+                };
+                engine = createPolicyEngine(alloc, true) catch |e| {
+                    setup_err = e;
+                    break :setup;
+                };
+            }
+        }
+        var engine_pending = engine != null;
+        defer if (engine_pending) {
+            engine.?.deinit();
+            alloc.destroy(engine.?);
+        };
+        if (setup_err) |e| {
+            if (restore_err) |re| std.debug.print(
+                "trust-environment restore also failed: {s}\n",
+                .{@errorName(re)},
+            );
+            return e;
+        }
+        if (restore_err) |e| return e;
+
+        var ctx = try attachPolicySession(engine.?, "localhost", .dane_first, &records);
+        defer teardown(alloc, &ctx.rig, ctx.engine);
+        engine_pending = false;
+
+        try driveTlsUpgrade(&server, &ctx.rig, false);
+        defer if (ctx.rig.tls_conn) |*t| t.deinit();
+        try drivePostAuthPlain(&ctx.rig);
+
+        const out = waitTerminal(5000);
+        if (!out.established) std.debug.print("pkix-ee not established: failed={} reason='{s}'\n", .{ out.failed, out.reason });
+        try std.testing.expect(out.established);
+    }
+
+    // The control: the host store has never heard of this throwaway CA,
+    // so the same TLSA-constrained chain must fail there. A session that
+    // establishes here would mean verification never consulted the store
+    // at all and the positive above proves nothing.
+    var control = try setupPolicy(alloc, true, .dane_first, &records);
+    defer teardown(alloc, &control.rig, control.engine);
+    try driveTlsUpgrade(&server, &control.rig, true); // client aborts mid-handshake
+    defer if (control.rig.tls_conn) |*t| t.deinit();
+    const control_out = waitTerminal(5000);
+    try std.testing.expect(!control_out.established);
+    try std.testing.expect(control_out.failed);
+}
+
+/// Drive a socketpair handshake between a client on `client_ctx` and a
+/// server on `server_ctx` and require both ends to complete. AF_UNIX never
+/// offloads kTLS, and both contexts disable it regardless.
+fn expectHandshakeVerifies(client_ctx: *ssl_mod.SslContext, server_ctx: *ssl_mod.SslContext) !void {
+    var fds: [2]posix.fd_t = undefined;
+    if (std.c.socketpair(std.c.AF.UNIX, std.c.SOCK.STREAM | std.c.SOCK.NONBLOCK, 0, &fds) != 0)
+        return error.SocketPairFailed;
+    defer posix.close(fds[0]);
+    defer posix.close(fds[1]);
+
+    client_ctx.disableKtls();
+    var server = try ssl_mod.SslConn.init(server_ctx.*, fds[1]);
+    defer {
+        server.shutdown();
+        server.deinit();
+    }
+    var client = try ssl_mod.SslConn.initClient(client_ctx.*, fds[0], "localhost");
+    defer {
+        client.shutdown();
+        client.deinit();
+    }
+    try client.setHostname("localhost");
+
+    var c_done = false;
+    var s_done = false;
+    const deadline = std.time.milliTimestamp() + 5000;
+    while ((!c_done or !s_done) and std.time.milliTimestamp() < deadline) {
+        if (!c_done) c_done = (try client.doHandshake()) == .complete;
+        if (!s_done) s_done = (try server.doHandshake()) == .complete;
+    }
+    try std.testing.expect(c_done);
+    try std.testing.expect(s_done);
+}
+
+/// The refusal counterpart of expectHandshakeVerifies: a client on
+/// `client_ctx` must fail the chain built from `cert_z`/`key_z`, while the
+/// server side is driven so the client's alert is what ends the exchange.
+fn expectHandshakeRefused(
+    client_ctx: *ssl_mod.SslContext,
+    cert_z: [*:0]const u8,
+    key_z: [*:0]const u8,
+) !void {
+    var server_ctx = try ssl_mod.SslContext.initServer(cert_z, key_z);
+    defer server_ctx.deinit();
+    server_ctx.disableKtls();
+
+    var fds: [2]posix.fd_t = undefined;
+    if (std.c.socketpair(std.c.AF.UNIX, std.c.SOCK.STREAM | std.c.SOCK.NONBLOCK, 0, &fds) != 0)
+        return error.SocketPairFailed;
+    defer posix.close(fds[0]);
+    defer posix.close(fds[1]);
+
+    var server = try ssl_mod.SslConn.init(server_ctx, fds[1]);
+    defer {
+        server.shutdown();
+        server.deinit();
+    }
+    var client = try ssl_mod.SslConn.initClient(client_ctx.*, fds[0], "localhost");
+    defer {
+        client.shutdown();
+        client.deinit();
+    }
+    try client.setHostname("localhost");
+
+    var refused = false;
+    const deadline = std.time.milliTimestamp() + 5000;
+    while (!refused and std.time.milliTimestamp() < deadline) {
+        _ = server.doHandshake() catch {};
+        _ = client.doHandshake() catch {
+            refused = true;
+            break;
+        };
+        if (server.fatal) break;
+    }
+    try std.testing.expect(refused);
 }

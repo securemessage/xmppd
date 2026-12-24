@@ -106,16 +106,19 @@ pub fn initTestTlsContextsFrom(daemon: *S2sDaemon, cert_dir: std.fs.Dir) !void {
     }
 }
 
-/// Pre-seed one of the daemon's DANE contexts with `pem_file` (inside
-/// `cert_dir`) as its trust anchor. `initTestTlsContextsFrom` fills null
-/// slots only, so the harness then runs with this store-loaded context,
-/// which is what a PKIX usage (0 or 1) needs to verify at all. Tests that
-/// do not call this keep the store empty, the missing-store state.
+/// Pre-seed one of the daemon's verified contexts with `pem_file` (inside
+/// `cert_dir`) as its trust anchor: the DANE contexts (.client_dane,
+/// .verifier), where a PKIX usage (0 or 1) needs the store to verify at
+/// all, or the verified plain PKIX context (.client_ca), which the
+/// fallback arms verify against. `initTestTlsContextsFrom` fills null
+/// slots only, so the harness then runs with this store-loaded context.
+/// Tests that do not call this keep the store empty, the missing-store
+/// state.
 pub fn installTrustFileCtx(
     daemon: *S2sDaemon,
     cert_dir: std.fs.Dir,
     pem_file: []const u8,
-    kind: enum { client_dane, verifier },
+    kind: enum { client_dane, client_ca, verifier },
 ) !void {
     const alloc = std.testing.allocator;
     const base = try cert_dir.realpathAlloc(alloc, ".");
@@ -125,6 +128,7 @@ pub fn installTrustFileCtx(
 
     var ctx = switch (kind) {
         .client_dane => try SslContext.initClientDaneWithCert(null, null),
+        .client_ca => try SslContext.initClientVerified(),
         .verifier => try SslContext.initDaneVerifier(),
     };
     errdefer ctx.deinit();
@@ -132,6 +136,7 @@ pub fn installTrustFileCtx(
     try ctx.loadVerifyFile(pem_path);
     switch (kind) {
         .client_dane => daemon.tls_client_ctx_dane = ctx,
+        .client_ca => daemon.tls_client_ctx_ca = ctx,
         .verifier => daemon.dane_verify_ctx = ctx,
     }
 }

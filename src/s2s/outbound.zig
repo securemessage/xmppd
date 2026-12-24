@@ -2496,6 +2496,118 @@ test "S2sDaemon: an all-malformed RRset arms PKIX, not DANE" {
     try std.testing.expectEqual(ssl.DaneMode.pkix, conn.dane_state.?.mode());
 }
 
+test "S2sDaemon: an unusable RRset's PKIX fallback verifies against the loaded store" {
+    // The production .pkix arm end to end: a core-unusable RRset arms PKIX
+    // in startOutboundTls, which picks tls_client_ctx_ca, so the handshake
+    // verifies through whatever that context's store holds. The positive
+    // half loads the fixture CA into it and must establish; the negative
+    // half keeps the store empty and must be refused. The pair pins both
+    // directions: dropping the store load fails the positive, while a
+    // regression that picks the VERIFY_NONE plain context completes the
+    // negative instead of refusing it.
+    const alloc = std.testing.allocator;
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    try test_support.genDaneTaRig(alloc, tmp.dir);
+
+    const records = [_]ssl.DaneRecord{.{
+        .usage = 255,
+        .selector = 255,
+        .matching_type = 255,
+        .data = "",
+    }};
+
+    // Positive: the fixture CA anchors the chain through the loaded store.
+    {
+        var daemon = try S2sDaemon.init(alloc, "us.example");
+        defer daemon.deinit();
+        try installTrustFileCtx(&daemon, tmp.dir, "ca.pem", .client_ca);
+        try initTestTlsContextsFrom(&daemon, tmp.dir);
+
+        const fds = try makeS2sTestTcpPair();
+        defer posix.close(fds[1]);
+        var peer = try SslConn.init(daemon.tls_ctx.?, fds[1]);
+        defer {
+            peer.shutdown();
+            peer.deinit();
+        }
+
+        const conn = try daemon.pool.getOrCreate("us.example", "them.example");
+        conn.fd = fds[0];
+        conn.target_port = 5269;
+        try adoptTestTarget(conn, &records);
+        daemon.outbound[0] = conn;
+
+        var scratch: [8]posix.Kevent = undefined;
+        var cl = ChangeList.init(&scratch);
+        startOutboundTls(&daemon, &cl, 0, conn);
+        try std.testing.expect(daemon.outbound[0] == conn);
+
+        var peer_done = false;
+        const deadline = std.time.milliTimestamp() + 5000;
+        while (!peer_done and conn.tls_state != .established and !conn.isFailed() and
+            std.time.milliTimestamp() < deadline)
+        {
+            if (!peer_done) {
+                peer_done = (peer.doHandshake() catch break) == .complete;
+            }
+            if (conn.tls_state != .established and !conn.isFailed()) {
+                cl.reset();
+                continueOutboundTls(&daemon, &cl, 0, conn);
+                try std.testing.expect(daemon.outbound[0] == conn);
+            }
+        }
+        if (conn.isFailed()) std.debug.print("pkix-fallback rig failed: {s}\n", .{conn.error_msg});
+        try std.testing.expect(conn.tls_state == .established);
+        // Plain-CA completion is not a DANE peer: dialback still decides.
+        try std.testing.expectEqual(connector_mod.DaneStatus.no_records, conn.dane_status);
+        try std.testing.expect(conn.dane_state == null);
+    }
+
+    // Negative: the same rig with the store empty cannot anchor the chain.
+    // Driven through conn.continueHandshake rather than continueOutboundTls:
+    // the latter closes and frees the conn on failure.
+    {
+        var daemon = try S2sDaemon.init(alloc, "us.example");
+        defer daemon.deinit();
+        try initTestTlsContextsFrom(&daemon, tmp.dir);
+
+        const fds = try makeS2sTestTcpPair();
+        defer posix.close(fds[1]);
+        var peer = try SslConn.init(daemon.tls_ctx.?, fds[1]);
+        defer {
+            peer.shutdown();
+            peer.deinit();
+        }
+
+        const conn = try daemon.pool.getOrCreate("us.example", "them.example");
+        conn.fd = fds[0];
+        conn.target_port = 5269;
+        try adoptTestTarget(conn, &records);
+        daemon.outbound[0] = conn;
+
+        var scratch: [8]posix.Kevent = undefined;
+        var cl = ChangeList.init(&scratch);
+        startOutboundTls(&daemon, &cl, 0, conn);
+        try std.testing.expect(daemon.outbound[0] == conn);
+
+        var peer_done = false;
+        var refused = false;
+        const deadline = std.time.milliTimestamp() + 5000;
+        while (!peer_done and !refused and std.time.milliTimestamp() < deadline) {
+            if (!peer_done) {
+                peer_done = (peer.doHandshake() catch break) == .complete;
+            }
+            _ = conn.continueHandshake() catch {
+                refused = true;
+                break;
+            };
+        }
+        try std.testing.expect(refused);
+        try std.testing.expect(conn.tls_state != .established);
+    }
+}
+
 test "S2sDaemon: a malformed placeholder never blocks the parseable record's DANE arm" {
     const alloc = std.testing.allocator;
     var daemon = try S2sDaemon.init(alloc, "us.example");

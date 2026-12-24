@@ -143,6 +143,20 @@ const MAX_HEAD_SIZE: usize = 4096;
 /// Signature of Client.test_info_hook.
 const InfoHook = fn (host: []const u8, port: u16, path: []const u8) void;
 
+/// Signature of Client.test_refusal_hook.
+const RefusalHook = fn (host: []const u8, port: u16, reason: VerdictRefusal) void;
+
+/// Which post-handshake verdict arm refused the connection. Both arms
+/// return the same error, so a test watching only the error cannot tell
+/// the no-match boundary from a failed verification.
+const VerdictRefusal = enum {
+    /// The usable set held no record OpenSSL matched: verification fell
+    /// back to traditional anchors and no TLSA record participated.
+    no_match,
+    /// DANE verification failed.
+    failed,
+};
+
 /// Signature of Client.test_resolver_hook.
 const ResolverHook = fn (resolver: *dns_async.Resolver) void;
 
@@ -226,6 +240,12 @@ pub const Client = struct {
     /// Test seam: invoked exactly where the per-endpoint info line is
     /// emitted, so tests count emissions instead of scraping stderr.
     test_info_hook: if (builtin.is_test) ?*const InfoHook else void = if (builtin.is_test) null else {},
+    /// Test seam: invoked at the post-handshake verdict refusal arms.
+    /// The arms only run after a completed handshake, so the hook firing
+    /// proves both the handshake success and the refusing arm; the
+    /// in-handshake failure path never fires it.
+    test_refusal_hook: if (builtin.is_test) ?*const RefusalHook else void =
+        if (builtin.is_test) null else {},
 
     /// probe_dir is a private writable scratch directory the trust
     /// store's chain-semantics probe uses during setup; the embedding
@@ -760,6 +780,46 @@ fn danePathName(usage: ssl.Usage) []const u8 {
     };
 }
 
+/// The verdict boundary after a completed handshake: the verification
+/// path name on acceptance, the refusal otherwise. session.zig finishDane
+/// fails closed on both a mismatch and an armed handshake that proved
+/// nothing. The fallback verdict (.verified with matched == null) is the
+/// same case: OpenSSL accepted none of the set and validated against
+/// traditional anchors alone, so no TLSA record participated and the peer
+/// is not DANE-authenticated. Both refusal arms return the same error;
+/// the test hook records which one fired.
+fn verdictPathName(
+    client: *Client,
+    cw: *ssl.SslConn,
+    prepared: ssl.DanePrepared,
+    state: *const ssl.DaneState,
+    host: []const u8,
+    port: u16,
+) HttpError![]const u8 {
+    const v = cw.daneVerdict(prepared, state);
+    switch (v.outcome) {
+        .verified, .no_usable_records => {
+            if (v.matched) |m| return danePathName(m.usage);
+            log.warn("https: {s}:{d} TLSA set held no usable record, refusing", .{ host, port });
+            if (builtin.is_test) {
+                if (client.test_refusal_hook) |hook| hook(host, port, .no_match);
+            }
+            return HttpError.TlsHandshakeFailed;
+        },
+        .failed => {
+            log.warn("https: {s}:{d} failed DANE verification: {s}", .{
+                host,
+                port,
+                @tagName(v.failure orelse .backend_error),
+            });
+            if (builtin.is_test) {
+                if (client.test_refusal_hook) |hook| hook(host, port, .failed);
+            }
+            return HttpError.TlsHandshakeFailed;
+        },
+    }
+}
+
 /// TLS handshake on one connected target under the connect deadline.
 /// The verification path mirrors lib/xmppc's dane_first policy: the
 /// module's mode() over the usable TLSA set selects an empty-store DANE
@@ -893,30 +953,10 @@ fn handshakeTarget(
         }
     }
 
-    const path_name: []const u8 = if (conn_wrap) |*cw| blk: {
-        const v = cw.daneVerdict(dane_prepared, &dane_state.?);
-        switch (v.outcome) {
-            // session.zig finishDane fails closed on both: a mismatch and
-            // an armed handshake that proved nothing. The fallback verdict
-            // (.verified with matched == null) is the same case: OpenSSL
-            // accepted none of the set and validated against traditional
-            // anchors alone, so no TLSA record participated and the peer
-            // is not DANE-authenticated.
-            .verified, .no_usable_records => {
-                if (v.matched) |m| break :blk danePathName(m.usage);
-                log.warn("https: {s}:{d} TLSA set held no usable record, refusing", .{ parsed.host, parsed.port });
-                return HttpError.TlsHandshakeFailed;
-            },
-            .failed => {
-                log.warn("https: {s}:{d} failed DANE verification: {s}", .{
-                    parsed.host,
-                    parsed.port,
-                    @tagName(v.failure orelse .backend_error),
-                });
-                return HttpError.TlsHandshakeFailed;
-            },
-        }
-    } else "pkix";
+    const path_name: []const u8 = if (conn_wrap) |*cw|
+        try verdictPathName(client, cw, dane_prepared, &dane_state.?, parsed.host, parsed.port)
+    else
+        "pkix";
     // The verification path at debug per request, and at info only when
     // the endpoint's path is first seen or changes (path_log dedupes it
     // across the worker threads that share this Client).
@@ -2111,6 +2151,14 @@ var info_hook_count: usize = 0;
 
 fn countInfoHook(_: []const u8, _: u16, _: []const u8) void {
     info_hook_count += 1;
+}
+
+var refusal_hook_count: usize = 0;
+var refusal_hook_reason: VerdictRefusal = .failed;
+
+fn captureRefusalHook(_: []const u8, _: u16, reason: VerdictRefusal) void {
+    refusal_hook_count += 1;
+    refusal_hook_reason = reason;
 }
 
 test "TLS: the verification path logs at info once per endpoint" {
@@ -3740,10 +3788,21 @@ test "TLS: a TLSA record OpenSSL cannot load fails closed instead of claiming a 
     var client = try initTestClient(cert_path);
     defer client.deinit();
     useFakeDns(&client, dns_srv);
+    refusal_hook_count = 0;
+    client.test_refusal_hook = &captureRefusalHook;
     try std.testing.expectError(
         HttpError.TlsHandshakeFailed,
         client.get(std.testing.allocator, url, testOptions(5000, 2000)),
     );
+    // The pin: the refusal hook fired exactly once with the no-match
+    // reason. The hook only runs at the post-handshake verdict arms, so
+    // its firing proves the client's own handshake completed, and the
+    // reason proves the no-match boundary refused the peer rather than
+    // the failed-verification arm: both arms and the in-handshake failure
+    // path return the same error, so expectError alone cannot tell them
+    // apart.
+    try std.testing.expectEqual(@as(usize, 1), refusal_hook_count);
+    try std.testing.expectEqual(VerdictRefusal.no_match, refusal_hook_reason);
 }
 
 test "TLS: no TLSA published falls back to PKIX with the CA bundle" {
