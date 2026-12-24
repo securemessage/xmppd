@@ -381,6 +381,22 @@ fn processInboundElementStart(
     elem: xml.Element,
     batch: *ChangeList,
 ) void {
+    // STARTTLS is advertised as required: before the upgrade completes,
+    // the only legitimate element is the STARTTLS request itself. Anything
+    // else (dialback, SASL or a stanza) is a plaintext attempt to skip
+    // the TLS boundary, and the stream dies before it can authenticate or
+    // progress: a plaintext db:result key submission otherwise drove the
+    // callback exchange and authenticated the peer without any TLS.
+    if (session.stream.isPreTls()) {
+        const is_starttls = std.mem.eql(u8, elem.namespace_uri, xml.ns.tls) and
+            std.mem.eql(u8, elem.local_name, "starttls");
+        if (!is_starttls) {
+            log.warn("inbound S2S id={d}: plaintext {s} element before STARTTLS; failing the stream", .{ session.id, elem.local_name });
+            closeInboundWithStreamError(daemon, batch, session.id, .policy_violation);
+            return;
+        }
+    }
+
     // Child structure is still parsed and validated; raw capture owns
     // the bytes that will be forwarded.
     if (session.stanza_active) return;
@@ -1716,6 +1732,11 @@ test "S2sDaemon: G5 a small pre-auth item cap closes an unterminated stanza" {
     _ = try posix.write(client_fd, stream_open);
     handleInboundReadable(&daemon, &batch, 0);
     try std.testing.expect(daemon.getInbound(0) != null);
+    // Pre-TLS the only legitimate element is the STARTTLS request: the
+    // cap this test exercises is the pre-AUTH one, so the stream stands
+    // in the post-TLS auth phase where stanzas are still not established
+    // traffic and the reader cap is what closes them.
+    daemon.getInbound(0).?.stream.state = .features_auth;
 
     _ = try posix.write(client_fd, "<iq>");
     handleInboundReadable(&daemon, &batch, 0);
@@ -3578,6 +3599,209 @@ test "S2sDaemon: plaintext bytes while the inbound TLS upgrade pends fail the st
     try std.testing.expect(std.mem.indexOf(u8, resp, "policy-violation") != null);
 }
 
+test "S2sDaemon: a plaintext db:result key submission dies at the TLS boundary" {
+    const alloc = std.testing.allocator;
+    var daemon = try S2sDaemon.init(alloc, "us.example");
+    defer daemon.deinit();
+    const client_fd = try connectInboundForTest(&daemon);
+    defer posix.close(client_fd);
+
+    var scratch: [8]posix.Kevent = undefined;
+    var batch = ChangeList.init(&scratch);
+    const stream_open = "<stream:stream xmlns='jabber:server' xmlns:db='jabber:server:dialback'" ++
+        " xmlns:stream='http://etherx.jabber.org/streams' from='them.example' to='us.example' version='1.0'>";
+    _ = try posix.write(client_fd, stream_open);
+    handleInboundReadable(&daemon, &batch, 0);
+    // The open is answered with STARTTLS required; the peer skips it and
+    // submits a well-formed dialback key anyway.
+    try std.testing.expect(daemon.getInbound(0) != null);
+
+    const key = "4444444444444444444444444444444444444444444444444444444444444444";
+    const submission = "<db:result from='them.example' to='us.example'>" ++ key ++ "</db:result>";
+    _ = try posix.write(client_fd, submission);
+    handleInboundReadable(&daemon, &batch, 0);
+
+    // The stream dies before the key can drive the callback exchange: no
+    // outbound connection to the origin was ever created, no verdict
+    // answers, and nothing authenticates.
+    try std.testing.expect(daemon.getInbound(0) == null);
+    try std.testing.expect(daemon.pool.connections.get("them.example") == null);
+    var response: [4096]u8 = undefined;
+    const n = try posix.read(client_fd, &response);
+    try std.testing.expect(std.mem.indexOf(u8, response[0..n], "policy-violation") != null);
+    try std.testing.expect(std.mem.indexOf(u8, response[0..n], "type='valid'") == null);
+}
+
+test "S2sDaemon: plaintext db:verify and typed db:result verdicts die at the TLS boundary" {
+    const alloc = std.testing.allocator;
+    var daemon = try S2sDaemon.init(alloc, "us.example");
+    defer daemon.deinit();
+
+    const stream_open = "<stream:stream xmlns='jabber:server' xmlns:db='jabber:server:dialback'" ++
+        " xmlns:stream='http://etherx.jabber.org/streams' from='them.example' to='us.example' version='1.0'>";
+    const key = "6666666666666666666666666666666666666666666666666666666666666666";
+    const cases = [_][]const u8{
+        "<db:verify from='them.example' to='us.example' id='v1'>" ++ key ++ "</db:verify>",
+        "<db:result from='them.example' to='us.example' type='valid' id='v2'/>",
+    };
+    for (cases) |attack| {
+        const peer_fd = try attachInboundSocketpairForTest(&daemon, 0);
+        var scratch: [8]posix.Kevent = undefined;
+        var batch = ChangeList.init(&scratch);
+        _ = try posix.write(peer_fd, stream_open);
+        handleInboundReadable(&daemon, &batch, 0);
+        try std.testing.expect(daemon.getInbound(0) != null);
+
+        _ = try posix.write(peer_fd, attack);
+        handleInboundReadable(&daemon, &batch, 0);
+
+        // Neither element is answered: the stream dies with the stream
+        // error and no verdict or verify response leaves the daemon.
+        try std.testing.expect(daemon.getInbound(0) == null);
+        var response: [4096]u8 = undefined;
+        const resp = response[0..drainPeer(peer_fd, &response)];
+        try std.testing.expect(std.mem.indexOf(u8, resp, "policy-violation") != null);
+        try std.testing.expect(std.mem.indexOf(u8, resp, "type='valid'") == null);
+        try std.testing.expect(std.mem.indexOf(u8, resp, "type='invalid'") == null);
+        posix.close(peer_fd);
+    }
+}
+
+test "S2sDaemon: a plaintext SASL auth attempt dies at the TLS boundary" {
+    const alloc = std.testing.allocator;
+    var daemon = try S2sDaemon.init(alloc, "us.example");
+    defer daemon.deinit();
+    const client_fd = try connectInboundForTest(&daemon);
+    defer posix.close(client_fd);
+
+    var scratch: [8]posix.Kevent = undefined;
+    var batch = ChangeList.init(&scratch);
+    const stream_open = "<stream:stream xmlns='jabber:server'" ++
+        " xmlns:stream='http://etherx.jabber.org/streams' from='them.example' to='us.example' version='1.0'>";
+    _ = try posix.write(client_fd, stream_open);
+    handleInboundReadable(&daemon, &batch, 0);
+    try std.testing.expect(daemon.getInbound(0) != null);
+
+    _ = try posix.write(client_fd, "<auth xmlns='urn:ietf:params:xml:ns:xmpp-sasl' mechanism='EXTERNAL'>=</auth>");
+    handleInboundReadable(&daemon, &batch, 0);
+
+    try std.testing.expect(daemon.getInbound(0) == null);
+    var response: [4096]u8 = undefined;
+    const n = try posix.read(client_fd, &response);
+    try std.testing.expect(std.mem.indexOf(u8, response[0..n], "policy-violation") != null);
+    try std.testing.expect(std.mem.indexOf(u8, response[0..n], "<success") == null);
+}
+
+test "S2sDaemon: a plaintext stanza dies at the TLS boundary" {
+    const alloc = std.testing.allocator;
+    var daemon = try S2sDaemon.init(alloc, "us.example");
+    defer daemon.deinit();
+    const client_fd = try connectInboundForTest(&daemon);
+    defer posix.close(client_fd);
+
+    var scratch: [8]posix.Kevent = undefined;
+    var batch = ChangeList.init(&scratch);
+    const stream_open = "<stream:stream xmlns='jabber:server'" ++
+        " xmlns:stream='http://etherx.jabber.org/streams' from='them.example' to='us.example' version='1.0'>";
+    _ = try posix.write(client_fd, stream_open);
+    handleInboundReadable(&daemon, &batch, 0);
+    try std.testing.expect(daemon.getInbound(0) != null);
+
+    _ = try posix.write(client_fd, "<message from='them.example' to='juliet@us.example'><body>x</body></message>");
+    handleInboundReadable(&daemon, &batch, 0);
+
+    // The stream dies at the boundary, so the stanza can never be
+    // dispatched: only established streams forward, and nothing plaintext
+    // can reach established.
+    try std.testing.expect(daemon.getInbound(0) == null);
+    var response: [4096]u8 = undefined;
+    const n = try posix.read(client_fd, &response);
+    try std.testing.expect(std.mem.indexOf(u8, response[0..n], "policy-violation") != null);
+}
+
+test "S2sDaemon: dialback after the STARTTLS restart authenticates through the gate" {
+    // Positive control for the boundary: the same db:result bytes the
+    // plaintext tests die on flow through the real TLS data path once the
+    // stream has crossed the upgrade. The post-TLS stream open restarts
+    // into features_auth, the key submission drives the callback, the
+    // valid verdict authenticates the origin and the stream establishes.
+    const alloc = std.testing.allocator;
+    var daemon = try S2sDaemon.init(alloc, "us.example");
+    defer daemon.deinit();
+    daemon.bindResolver();
+    try ensureTestTlsContexts(&daemon);
+
+    const dead = try nsFixtureSocket();
+    defer posix.close(dead.fd);
+    daemon.resolver.setServer(try std.net.Address.parseIp("127.0.0.1", dead.port));
+
+    var cb = try makeTestCallbackConn(&daemon, "them.example");
+    defer cb.deinit();
+
+    const in1 = try makeTestInbound(alloc, &daemon, 1);
+    defer posix.close(in1.peer_fd);
+
+    // A real TLS link on both ends: the upgrade has completed and the
+    // stream stands where the restart wait begins.
+    in1.session.tls_conn = .{ .conn = try SslConn.init(daemon.tls_ctx.?, in1.session.fd) };
+    var peer = try SslConn.initClient(daemon.tls_client_ctx.?, in1.peer_fd, "localhost");
+    defer peer.deinit();
+    try completeTestTlsHandshake(&in1.session.tls_conn.?.conn, &peer);
+    in1.session.tls_state = .established;
+    in1.session.stream.state = .awaiting_stream_open_tls;
+
+    var scratch: [16]posix.Kevent = undefined;
+    var cl = ChangeList.init(&scratch);
+
+    // One write carries the post-TLS stream open and the key submission
+    // behind it; the DANE chain holds the second element while it runs.
+    const key = "4444444444444444444444444444444444444444444444444444444444444444";
+    const payload =
+        "<stream:stream xmlns='jabber:server' xmlns:db='jabber:server:dialback'" ++
+        " xmlns:stream='http://etherx.jabber.org/streams' from='them.example' to='us.example' version='1.0'>" ++
+        "<db:result from='them.example' to='us.example'>" ++ key ++ "</db:result>";
+    const wr = try peer.write(payload);
+    try std.testing.expectEqual(@as(usize, payload.len), wr.ok);
+
+    handleInboundReadable(&daemon, &cl, 1);
+    try std.testing.expect(in1.session.dane_lookup_pending);
+    try std.testing.expect(daemon.getInbound(1) != null);
+
+    // No TLSA records exist for the origin: the chain lands absent, the
+    // features restart offers dialback, and the buffered submission parses.
+    applyInboundDaneResult(&daemon, in1.session, .nxdomain, null);
+    applyInboundDaneResult(&daemon, in1.session, .nxdomain, null);
+    applyInboundDaneResult(&daemon, in1.session, .nxdomain, null);
+    try std.testing.expect(!in1.session.dane_lookup_pending);
+
+    // The gate passed the post-TLS submission: the stream restarted into
+    // the auth phase and the callback exchange is registered on the conn.
+    const session = daemon.getInbound(1) orelse return error.TestUnexpectedResult;
+    try std.testing.expectEqual(stream_mod.S2sStreamState.features_auth, session.stream.state);
+    try std.testing.expect(cb.conn.pendingVerifyCount() > 0);
+    _ = try session.flushWrite();
+    var fbuf: [4096]u8 = undefined;
+    const features = fbuf[0..drainTlsPeer(&peer, &fbuf)];
+    try std.testing.expect(std.mem.indexOf(u8, features, "stream:features") != null);
+
+    // The valid verdict authenticates the origin and establishes the
+    // stream; the answer goes back on the TLS link.
+    var reader = XmlReader.init(alloc);
+    defer reader.deinit();
+    const sid = try alloc.dupe(u8, session.getStreamId());
+    defer alloc.free(sid);
+    feedVerifyVerdict(&daemon, cb.conn, &cl, &reader, "valid", sid, "them.example", "us.example");
+
+    const live = daemon.getInbound(1) orelse return error.TestUnexpectedResult;
+    try std.testing.expect(live.isAuthenticatedDomain("them.example"));
+    try std.testing.expect(live.stream.isEstablished());
+    _ = try live.flushWrite();
+    var rbuf: [4096]u8 = undefined;
+    const resp = rbuf[0..drainTlsPeer(&peer, &rbuf)];
+    try std.testing.expect(std.mem.indexOf(u8, resp, "type='valid'") != null);
+    try std.testing.expect(std.mem.indexOf(u8, resp, "policy-violation") == null);
+}
+
 test "S2sDaemon: db:result addressed to a host we do not serve is rejected" {
     const alloc = std.testing.allocator;
     var daemon = try S2sDaemon.init(alloc, "us.example");
@@ -3698,6 +3922,10 @@ test "S2sDaemon: db:verify for the MUC host is answered as that host" {
     // We are the authoritative host; the key binds (verifier, MUC host, sid).
     const in1 = try makeTestInbound(alloc, &daemon, 1);
     defer posix.close(in1.peer_fd);
+    // The verify answering is exercised as a post-TLS peer would use it:
+    // the TLS-boundary gate refuses dialback elements that arrive before
+    // STARTTLS.
+    in1.session.stream.state = .features_auth;
     const sid = in1.session.getStreamId();
     const key = dialback.computeKeyHex(&daemon.dialback_secret, "them.example", "conference.us.example", sid);
 
@@ -3727,6 +3955,7 @@ test "S2sDaemon: db:verify for the MUC host is answered as that host" {
     // A db:verify for a host we do not serve fails the stream.
     const in2 = try makeTestInbound(alloc, &daemon, 2);
     defer posix.close(in2.peer_fd);
+    in2.session.stream.state = .features_auth;
     var attrs2 = [_]xml.Attribute{ testAttr("from", "them.example"), testAttr("to", "other.example"), testAttr("id", "x") };
     const elem2 = xml.Element{
         .name = "db:verify",

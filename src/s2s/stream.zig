@@ -256,6 +256,21 @@ pub const S2sStream = struct {
         self.dane_verified = verified;
     }
 
+    /// True while the stream has not crossed the TLS boundary: no stream
+    /// open yet, features offered with STARTTLS required, or the upgrade
+    /// handshake pending. STARTTLS is advertised as required, so in these
+    /// states the only legitimate element is the STARTTLS request itself;
+    /// authentication, dialback and stanzas may not arrive plaintext.
+    /// Reaching any later state is impossible without the upgrade: the
+    /// transitions live in tlsEstablished (handshake completion) and in
+    /// the auth completions that themselves require a post-TLS state.
+    pub fn isPreTls(self: *const S2sStream) bool {
+        return switch (self.state) {
+            .awaiting_stream_open, .features_tls, .starttls_pending => true,
+            else => false,
+        };
+    }
+
     /// Handle SASL EXTERNAL auth from peer (receiving role). The stream
     /// state moves only in completeSaslExternal, after the caller records
     /// the verified domain: an exchange that cannot be recorded must not
