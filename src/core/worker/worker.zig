@@ -6412,7 +6412,7 @@ test "F7 handshake pool queue time spends the admission deadline" {
     _ = peer2;
     try waitLaneOccupancy(&pool, 0, 1, 1);
     pool.lanes[0].mutex.lock();
-    pool.lanes[0].queue[pool.lanes[0].qhead].deadline_ms = 1;
+    pool.lanes[0].queue[pool.lanes[0].qhead].job.deadline_ms = 1;
     pool.lanes[0].mutex.unlock();
 
     // The active silent peer consumes its own deadline. When it finishes,
@@ -6601,6 +6601,299 @@ test "F7 handshake pool admission is bounded" {
     }));
     conn3.deinit();
     try std.testing.expect(pool.counters.refused.load(.monotonic) >= 1);
+}
+
+const PoolWakeProbe = struct {
+    comptime {
+        std.debug.assert(@import("builtin").is_test);
+    }
+
+    const Mode = enum { drain, drain_then_fail, fail, overlap_then_fail, fail_lane };
+
+    const Overlap = struct {
+        pool: *handshake_pool_mod.Pool,
+        server_ctx: ssl.SslContext,
+        done: std.Thread.ResetEvent = .{},
+        result: anyerror!posix.fd_t = undefined,
+        thread: ?std.Thread = null,
+
+        fn submit(self: *Overlap) void {
+            self.result = submitPoolServerHandshake(self.pool, self.server_ctx, 3, true);
+            self.done.set();
+        }
+
+        fn join(self: *Overlap) void {
+            if (self.thread) |thread| thread.join();
+        }
+    };
+
+    var current: ?*@This() = null;
+    pool: *handshake_pool_mod.Pool,
+    mode: Mode,
+    overlap: ?*Overlap = null,
+    calls: std.atomic.Value(usize) = .init(0),
+    unlocked: bool = false,
+    hook_error: ?anyerror = null,
+
+    fn install(self: *@This()) void {
+        current = self;
+        handshake_pool_mod.test_hooks.notify_hook = notify;
+    }
+
+    fn uninstall() void {
+        handshake_pool_mod.test_hooks.notify_hook = null;
+        current = null;
+    }
+
+    fn notify(lane_mutex: *std.Thread.Mutex) bool {
+        const self = current.?;
+        if (self.calls.fetchAdd(1, .monotonic) != 0) return false;
+        if (self.mode == .fail) {
+            self.unlocked = lane_mutex.tryLock();
+            if (!self.unlocked) return true;
+            lane_mutex.unlock();
+        }
+
+        return self.onFirstNotify() catch |err| {
+            self.hook_error = err;
+            return true;
+        };
+    }
+
+    fn onFirstNotify(self: *@This()) !bool {
+        switch (self.mode) {
+            .drain, .drain_then_fail => {
+                // An earlier wake can drain the job before this notification returns.
+                try self.pool.lanes[0].loop.waker().notify();
+                try waitPoolEndpointLen(self.pool, 0, 1);
+                return self.mode == .drain_then_fail;
+            },
+            .fail => return true,
+            .overlap_then_fail => {
+                // Publish another job to this lane while the first wake is outstanding.
+                const overlap = self.overlap.?;
+                overlap.thread = try std.Thread.spawn(.{}, Overlap.submit, .{overlap});
+                try overlap.done.timedWait(5 * std.time.ns_per_s);
+                _ = try overlap.result;
+                return true;
+            },
+            .fail_lane => {
+                self.pool.lanes[0].failed.store(true, .release);
+                return false;
+            },
+        }
+    }
+};
+
+test "F7 handshake pool notifies an idle lane at most once per accepted submit" {
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const pem_path = try connection_mod.makeTestPem(std.testing.allocator, tmp.dir);
+    defer std.testing.allocator.free(pem_path);
+    var server_ctx = try ssl.SslContext.initServer(pem_path, pem_path);
+    defer server_ctx.deinit();
+
+    var pool: handshake_pool_mod.Pool = undefined;
+    try pool.init(std.testing.allocator, .{
+        .workers = 1,
+        .threads = 1,
+        .active_per_thread = 1,
+        .queue_per_thread = 1,
+    });
+    defer pool.deinit();
+    try pool.start();
+
+    var probe: PoolWakeProbe = .{ .pool = &pool, .mode = .drain };
+    probe.install();
+    defer PoolWakeProbe.uninstall();
+
+    for (1..33) |index| {
+        probe.calls.store(0, .monotonic);
+        _ = try submitPoolServerHandshake(&pool, server_ctx, index, true);
+        try std.testing.expect(probe.hook_error == null);
+        try std.testing.expectEqual(@as(usize, 1), probe.calls.load(.monotonic));
+        var comp = try waitPoolCompletion(&pool, 0);
+        defer destroyPoolTestCompletion(&comp);
+        try std.testing.expectEqual(index, Token.fromUdata(comp.token_udata).index);
+    }
+    try std.testing.expectEqual(@as(u64, 32), pool.counters.submitted.load(.monotonic));
+}
+
+test "F7 handshake pool wake runs outside lane mutex and rolls back on notify failure" {
+    const allocator = std.testing.allocator;
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const pem_path = try connection_mod.makeTestPem(allocator, tmp.dir);
+    defer allocator.free(pem_path);
+    var server_ctx = try ssl.SslContext.initServer(pem_path, pem_path);
+    defer server_ctx.deinit();
+
+    var pool: handshake_pool_mod.Pool = undefined;
+    try pool.init(allocator, .{
+        .workers = 1,
+        .threads = 1,
+        .active_per_thread = 1,
+        .queue_per_thread = 1,
+        .timeout_ms = 2_000,
+    });
+    defer pool.deinit();
+    try pool.start();
+
+    const fds = try makeSocketPair();
+    defer posix.close(fds[1]);
+    var conn = try ssl.SslConn.init(server_ctx, fds[0]);
+    defer {
+        conn.deinit();
+        posix.close(fds[0]);
+    }
+
+    var probe: PoolWakeProbe = .{ .pool = &pool, .mode = .fail };
+    probe.install();
+    defer PoolWakeProbe.uninstall();
+
+    try std.testing.expectError(error.PoolStopped, pool.submit(.{
+        .worker_id = 0,
+        .token_udata = Token.init(1, 1, token_kinds.session).toUdata(),
+        .fd = fds[0],
+        .tls = .{ .conn = conn },
+    }));
+
+    try std.testing.expect(probe.unlocked);
+    try std.testing.expectEqual(@as(usize, 1), probe.calls.load(.monotonic));
+    try std.testing.expect(std.c.fcntl(fds[0], std.c.F.GETFD) >= 0);
+    try std.testing.expectEqual(
+        PoolEndpointState{ .len = 0, .reserved = 0 },
+        poolEndpointState(&pool, 0),
+    );
+    try std.testing.expectEqual(@as(usize, 0), pool.lanes[0].active_count.load(.acquire));
+    try std.testing.expectEqual(@as(usize, 0), pool.lanes[0].qlen);
+    try std.testing.expect(pool.popCompletion(0) == null);
+    try std.testing.expectEqual(@as(u64, 1), pool.counters.refused.load(.monotonic));
+}
+
+test "F7 handshake pool keeps lane ownership when the wake fails after dequeue" {
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const pem_path = try connection_mod.makeTestPem(std.testing.allocator, tmp.dir);
+    defer std.testing.allocator.free(pem_path);
+    var server_ctx = try ssl.SslContext.initServer(pem_path, pem_path);
+    defer server_ctx.deinit();
+
+    var pool: handshake_pool_mod.Pool = undefined;
+    try pool.init(std.testing.allocator, .{
+        .workers = 1,
+        .threads = 1,
+        .active_per_thread = 1,
+        .queue_per_thread = 1,
+    });
+    defer pool.deinit();
+    try pool.start();
+
+    var probe: PoolWakeProbe = .{ .pool = &pool, .mode = .drain_then_fail };
+    probe.install();
+    defer PoolWakeProbe.uninstall();
+    _ = try submitPoolServerHandshake(&pool, server_ctx, 1, true);
+    try std.testing.expect(probe.hook_error == null);
+    try std.testing.expectEqual(@as(usize, 1), probe.calls.load(.monotonic));
+    try std.testing.expectEqual(
+        PoolEndpointState{ .len = 1, .reserved = 1 },
+        poolEndpointState(&pool, 0),
+    );
+    var comp = try waitPoolCompletion(&pool, 0);
+    defer destroyPoolTestCompletion(&comp);
+    try std.testing.expectEqual(@as(u32, 1), Token.fromUdata(comp.token_udata).index);
+    try std.testing.expectEqual(
+        PoolEndpointState{ .len = 0, .reserved = 0 },
+        poolEndpointState(&pool, 0),
+    );
+    try std.testing.expectEqual(@as(u64, 0), pool.counters.refused.load(.monotonic));
+}
+
+test "F7 handshake pool failed wake removes only its job from a wrapped queue" {
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const pem_path = try connection_mod.makeTestPem(std.testing.allocator, tmp.dir);
+    defer std.testing.allocator.free(pem_path);
+    var server_ctx = try ssl.SslContext.initServer(pem_path, pem_path);
+    defer server_ctx.deinit();
+
+    var pool: handshake_pool_mod.Pool = undefined;
+    try pool.init(std.testing.allocator, .{
+        .workers = 1,
+        .threads = 1,
+        .active_per_thread = 1,
+        .queue_per_thread = 2,
+    });
+    defer pool.deinit();
+    try pool.start();
+
+    const peer = try submitPoolServerHandshake(&pool, server_ctx, 1, false);
+    var peer_open = true;
+    defer if (peer_open) posix.close(peer);
+    try waitLaneOccupancy(&pool, 0, 1, 0);
+    var overlap: PoolWakeProbe.Overlap = .{ .pool = &pool, .server_ctx = server_ctx };
+    var probe: PoolWakeProbe = .{ .pool = &pool, .mode = .overlap_then_fail, .overlap = &overlap };
+    probe.install();
+    defer PoolWakeProbe.uninstall();
+    defer overlap.join();
+    try std.testing.expectError(
+        error.PoolStopped,
+        submitPoolServerHandshake(&pool, server_ctx, 2, true),
+    );
+    try std.testing.expect(probe.hook_error == null);
+    try std.testing.expectEqual(@as(usize, 2), probe.calls.load(.monotonic));
+    try waitLaneOccupancy(&pool, 0, 1, 1);
+    try std.testing.expectEqual(
+        PoolEndpointState{ .len = 0, .reserved = 2 },
+        poolEndpointState(&pool, 0),
+    );
+
+    posix.close(peer);
+    peer_open = false;
+    for ([_]u32{ 1, 3 }) |index| {
+        var comp = try waitPoolCompletion(&pool, 0);
+        defer destroyPoolTestCompletion(&comp);
+        try std.testing.expectEqual(index, Token.fromUdata(comp.token_udata).index);
+    }
+    try std.testing.expectEqual(
+        PoolEndpointState{ .len = 0, .reserved = 0 },
+        poolEndpointState(&pool, 0),
+    );
+}
+
+test "F7 handshake pool tries the next lane when the first fails during submit" {
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const pem_path = try connection_mod.makeTestPem(std.testing.allocator, tmp.dir);
+    defer std.testing.allocator.free(pem_path);
+    var server_ctx = try ssl.SslContext.initServer(pem_path, pem_path);
+    defer server_ctx.deinit();
+
+    var pool: handshake_pool_mod.Pool = undefined;
+    try pool.init(std.testing.allocator, .{
+        .workers = 1,
+        .threads = 2,
+        .active_per_thread = 1,
+        .queue_per_thread = 1,
+    });
+    defer pool.deinit();
+    try pool.start();
+
+    var probe: PoolWakeProbe = .{ .pool = &pool, .mode = .fail_lane };
+    probe.install();
+    defer PoolWakeProbe.uninstall();
+    _ = try submitPoolServerHandshake(&pool, server_ctx, 1, true);
+    try std.testing.expectEqual(@as(usize, 2), probe.calls.load(.monotonic));
+    try waitLaneOccupancy(&pool, 0, 0, 0);
+    var comp = try waitPoolCompletion(&pool, 0);
+    defer destroyPoolTestCompletion(&comp);
+    try std.testing.expectEqual(@as(u32, 1), Token.fromUdata(comp.token_udata).index);
+    try std.testing.expectEqual(@as(u64, 1), pool.counters.submitted.load(.monotonic));
+    try std.testing.expectEqual(@as(u64, 0), pool.counters.refused.load(.monotonic));
+    try std.testing.expectEqual(
+        PoolEndpointState{ .len = 0, .reserved = 0 },
+        poolEndpointState(&pool, 0),
+    );
 }
 
 test "Server: pooled STARTTLS handoff removes fd and TLS ownership from the worker" {

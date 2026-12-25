@@ -16,6 +16,9 @@ pub const test_hooks = if (builtin.is_test) struct {
     /// Return true to make the next lane spawn fail. Test-only fault
     /// injection for startup cleanup; never present in production binaries.
     pub var spawn_hook: ?*const fn (lane_index: usize) bool = null;
+    /// Return true to fail a lane wake notification before it is issued.
+    /// Test-only fault injection; notified with the lane mutex unlocked.
+    pub var notify_hook: ?*const fn (lane_mutex: *std.Thread.Mutex) bool = null;
 } else struct {};
 
 pub const Error = error{
@@ -94,12 +97,15 @@ const Active = struct {
     timer: ?net.TimerId = null,
 };
 
+const Queued = struct { sequence: u64, job: Job };
+
 const Lane = struct {
     gpa: std.mem.Allocator,
     timeout_ms: u64,
-    queue: []Job,
+    queue: []Queued,
     qhead: usize = 0,
     qlen: usize = 0,
+    next_sequence: u64 = 0,
     mutex: std.Thread.Mutex = .{},
     active: []Active,
     active_count: std.atomic.Value(usize) = std.atomic.Value(usize).init(0),
@@ -137,6 +143,7 @@ pub const Pool = struct {
     lanes: []Lane,
     endpoints: []Endpoint,
     stopping: std.atomic.Value(bool) = std.atomic.Value(bool).init(false),
+    inflight_submits: std.atomic.Value(usize) = std.atomic.Value(usize).init(0),
     started: bool = false,
     loops_initialized: usize = 0,
     next_lane: std.atomic.Value(usize) = std.atomic.Value(usize).init(0),
@@ -176,7 +183,7 @@ pub const Pool = struct {
             gpa.free(lane.active);
         };
         for (lanes) |*lane| {
-            const queue = try gpa.alloc(Job, options.queue_per_thread);
+            const queue = try gpa.alloc(Queued, options.queue_per_thread);
             const active = gpa.alloc(Active, options.active_per_thread) catch |err| {
                 gpa.free(queue);
                 return err;
@@ -251,8 +258,11 @@ pub const Pool = struct {
                     lane.thread = null;
                 }
             }
-            self.deinitLoops();
         }
+        // In-flight submitters may still reference lanes until their wake
+        // path resolves; wait before tearing the loops down.
+        while (self.inflight_submits.load(.acquire) != 0) std.Thread.yield() catch {};
+        if (self.loops_initialized != 0) self.deinitLoops();
         for (0..self.options.workers) |worker_id| {
             while (self.popCompletion(@intCast(worker_id))) |comp| {
                 var owned = comp;
@@ -287,6 +297,8 @@ pub const Pool = struct {
     /// Move one fd/Tls pair into the pool. On success the caller no longer
     /// owns either object. On PoolBusy or any error the caller keeps both.
     pub fn submit(self: *Pool, job: Job) Error!void {
+        _ = self.inflight_submits.fetchAdd(1, .acq_rel);
+        defer _ = self.inflight_submits.fetchSub(1, .release);
         if (!self.started or self.stopping.load(.acquire)) {
             _ = self.counters.refused.fetchAdd(1, .monotonic);
             return error.PoolStopped;
@@ -302,33 +314,23 @@ pub const Pool = struct {
             return error.PoolBusy;
         }
 
-        const cap = self.options.active_per_thread + self.options.queue_per_thread;
         const base = self.next_lane.fetchAdd(1, .monotonic) % self.lanes.len;
         var live_lane_seen = false;
         for (0..self.lanes.len) |off| {
             const lane = &self.lanes[(base + off) % self.lanes.len];
-            lane.mutex.lock();
-            const lane_failed = lane.failed.load(.acquire);
-            if (!lane_failed) live_lane_seen = true;
-            const occupied = lane.active_count.load(.acquire) + lane.qlen;
-            if (!lane_failed and occupied < cap and lane.qlen < lane.queue.len) {
-                const at = (lane.qhead + lane.qlen) % lane.queue.len;
-                lane.queue[at] = accepted;
-                lane.qlen += 1;
-                const notify_result = lane.wakePtr().notify();
-                if (notify_result) |_| {
-                    lane.mutex.unlock();
+            const admission = submitToLane(lane, accepted) catch |err| {
+                self.releaseCompletionCredit(job.worker_id);
+                _ = self.counters.refused.fetchAdd(1, .monotonic);
+                return err;
+            };
+            switch (admission) {
+                .accepted => {
                     _ = self.counters.submitted.fetchAdd(1, .monotonic);
                     return;
-                } else |_| {
-                    lane.qlen -= 1;
-                    lane.mutex.unlock();
-                    self.releaseCompletionCredit(job.worker_id);
-                    _ = self.counters.refused.fetchAdd(1, .monotonic);
-                    return error.PoolStopped;
-                }
+                },
+                .busy => live_lane_seen = true,
+                .unavailable => {},
             }
-            lane.mutex.unlock();
         }
         self.releaseCompletionCredit(job.worker_id);
         _ = self.counters.refused.fetchAdd(1, .monotonic);
@@ -461,7 +463,9 @@ fn laneMain(lane: *Lane) void {
         }
         lane.loop.wait() catch |err| {
             runtime_wait_failure = !lane.stopping.load(.acquire);
+            lane.mutex.lock();
             lane.failed.store(true, .release);
+            lane.mutex.unlock();
             log.warn("handshake lane wait failed: {s}", .{@errorName(err)});
             break;
         };
@@ -529,8 +533,12 @@ fn queuedLen(lane: *Lane) usize {
 fn popQueued(lane: *Lane) ?Job {
     lane.mutex.lock();
     defer lane.mutex.unlock();
+    return popQueuedLocked(lane);
+}
+
+fn popQueuedLocked(lane: *Lane) ?Job {
     if (lane.qlen == 0) return null;
-    const job = lane.queue[lane.qhead];
+    const job = lane.queue[lane.qhead].job;
     lane.qhead = (lane.qhead + 1) % lane.queue.len;
     lane.qlen -= 1;
     return job;
@@ -542,12 +550,73 @@ fn popQueued(lane: *Lane) ?Job {
 fn popQueuedForActivation(lane: *Lane) ?Job {
     lane.mutex.lock();
     defer lane.mutex.unlock();
-    if (lane.qlen == 0 or lane.active_count.load(.acquire) >= lane.active.len) return null;
-    const job = lane.queue[lane.qhead];
-    lane.qhead = (lane.qhead + 1) % lane.queue.len;
-    lane.qlen -= 1;
-    lane.active_count.store(lane.active_count.load(.acquire) + 1, .release);
+    const active = lane.active_count.load(.acquire);
+    if (active >= lane.active.len) return null;
+    const job = popQueuedLocked(lane) orelse return null;
+    lane.active_count.store(active + 1, .release);
     return job;
+}
+
+const LaneAdmission = enum { accepted, busy, unavailable };
+
+fn notifyLane(lane: *Lane) net.Wake.NotifyError!void {
+    if (builtin.is_test) {
+        if (test_hooks.notify_hook) |hook| {
+            if (hook(&lane.mutex)) return error.LoopClosed;
+        }
+    }
+    // A submitter must not report success based on another submitter's pending
+    // trigger: that trigger can fail and roll back only its own job.
+    if (lane.failed.load(.acquire)) return error.LoopClosed;
+    return lane.wakePtr().notifyIndependent();
+}
+
+/// Remove one published job without disturbing FIFO order. Caller holds lane.mutex.
+fn removeQueued(lane: *Lane, sequence: u64) bool {
+    const len = lane.queue.len;
+    for (0..lane.qlen) |offset| {
+        const at = (lane.qhead + offset) % len;
+        if (lane.queue[at].sequence != sequence) continue;
+        for (offset..lane.qlen - 1) |i| {
+            lane.queue[(lane.qhead + i) % len] = lane.queue[(lane.qhead + i + 1) % len];
+        }
+        lane.qlen -= 1;
+        lane.queue[(lane.qhead + lane.qlen) % len] = undefined;
+        return true;
+    }
+    return false;
+}
+
+/// Publish before waking. A failed wake returns ownership only if the job
+/// is still queued; activation and terminal drain both take ownership on pop.
+fn submitToLane(lane: *Lane, job: Job) Error!LaneAdmission {
+    const pool = lane.pool;
+    const sequence = publish: {
+        lane.mutex.lock();
+        defer lane.mutex.unlock();
+        if (pool.stopping.load(.acquire)) return error.PoolStopped;
+        if (lane.failed.load(.acquire)) return .unavailable;
+        const occupied = lane.active_count.load(.acquire) + lane.qlen;
+        const cap = lane.active.len + lane.queue.len;
+        if (occupied >= cap or lane.qlen >= lane.queue.len) return .busy;
+
+        const sequence = lane.next_sequence;
+        if (sequence == std.math.maxInt(u64)) return error.Unexpected;
+        lane.next_sequence += 1;
+        const at = (lane.qhead + lane.qlen) % lane.queue.len;
+        lane.queue[at] = .{ .sequence = sequence, .job = job };
+        lane.qlen += 1;
+        break :publish sequence;
+    };
+
+    notifyLane(lane) catch {
+        lane.mutex.lock();
+        defer lane.mutex.unlock();
+        if (!removeQueued(lane, sequence)) return .accepted;
+        if (!pool.stopping.load(.acquire) and lane.failed.load(.acquire)) return .unavailable;
+        return error.PoolStopped;
+    };
+    return .accepted;
 }
 
 fn releaseActivationCredit(lane: *Lane) void {

@@ -33,6 +33,16 @@ pub const Wake = struct {
     /// Any thread. Writes to the kernel only on the false -> true transition.
     pub fn notify(self: *Wake) NotifyError!void {
         if (self.pending.swap(true, .acq_rel)) return;
+        self.notifyIndependent() catch |err| {
+            // Clear so a retry can trigger again; a dead loop surfaces once.
+            _ = self.pending.swap(false, .acq_rel);
+            return err;
+        };
+    }
+
+    /// Any thread. Submit a trigger without relying on another producer's
+    /// in-flight syscall. Use when a failed producer rolls back only its job.
+    pub fn notifyIndependent(self: *const Wake) NotifyError!void {
         const trigger = kev.Kevent{
             .ident = loop_mod.wake_ident,
             .filter = std.c.EVFILT.USER,
@@ -42,8 +52,6 @@ pub const Wake = struct {
             .udata = loop_mod.wake_token.toUdata(),
         };
         kev.applyNow(self.kq, &trigger, null) catch |err| {
-            // Clear so a retry can trigger again; a dead loop surfaces once.
-            _ = self.pending.swap(false, .acq_rel);
             return switch (err) {
                 error.NotFound, error.BadDescriptor, error.KqueueInvalid => error.LoopClosed,
                 error.SystemResources => error.SystemResources,
@@ -154,6 +162,19 @@ test "Wake: N producer threads coalesce to one pending flag flip" {
     loop.requestImmediate();
     try loop.wait();
     try std.testing.expect(loop.next() == null);
+}
+
+test "Wake: independent notify triggers even when another producer is pending" {
+    var loop = try testLoop();
+    defer loop.deinit(std.testing.allocator);
+
+    // Model another producer reserving the pending bit before its syscall.
+    loop.waker().pending.store(true, .release);
+    try loop.waker().notifyIndependent();
+    loop.requestImmediate();
+    try loop.wait();
+    const event = loop.next() orelse return error.TestExpectedWake;
+    try std.testing.expectEqual(.wake, event);
 }
 
 test "Broadcast: close reaches every watching loop exactly once" {
