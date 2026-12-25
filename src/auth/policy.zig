@@ -3,11 +3,12 @@
 //! `admitIp` counts the IP attempt before any identity is known;
 //! `admitAccount` counts the account attempt and runs the permanent lock
 //! check once the identity is parsed; `admitAccountPending` also counts
-//! in-flight crypto-pool jobs against the lockout threshold. `check`
-//! re-runs only the permanent and temporary locks, without counting or
-//! consulting the windows, for the SCRAM client-final and the IdP
-//! pre-check. `recordOutcome` records only the result of an attempt
-//! already counted at admission.
+//! in-flight crypto-pool jobs against the lockout threshold.
+//! `checkAccountWindow` checks a full account window without counting for
+//! the IdP PLAIN pre-check. `check` re-runs only the permanent and
+//! temporary locks, without counting or consulting the windows, for the
+//! SCRAM client-final and lock pre-checks. `recordOutcome` records only
+//! the result of an attempt already counted at admission.
 //!
 //! Account keys are the case-folded identity localpart, the same key the
 //! permanent lock store uses. Store errors and an untrackable key fail
@@ -244,11 +245,11 @@ pub const Policy = struct {
 
     /// Re-check only the permanent and temporary locks, without counting or
     /// consulting the rate windows. Used at SCRAM client-final before proof
-    /// verification and before IdP password validation, so a locked account
-    /// gets the same reply whether or not the password is right and an
-    /// in-flight attempt is not denied by a filled window.
-    /// Lock denials move only lockout_refusals: a re-check is not an
-    /// admission, so no admit/refuse pair exists for it.
+    /// verification, so a locked account gets the same reply whether or not
+    /// the password is right and an in-flight attempt is not denied by a
+    /// filled window, and for the IdP lock pre-check. Lock denials move
+    /// only lockout_refusals: a re-check is not an admission, so no
+    /// admit/refuse pair exists for it.
     pub fn check(self: Policy, username: []const u8, client_ip: []const u8) ?FailureReason {
         if (username.len > 0) {
             if (self.lock_checker) |checker| {
@@ -275,6 +276,43 @@ pub const Policy = struct {
                 break :blk .policy_violation;
             },
         };
+    }
+
+    /// Check whether the account window is full for the typed name without
+    /// counting. Used before IdP password validation so right and wrong
+    /// passwords get the same policy-violation before the IdP is called.
+    pub fn checkAccountWindow(self: Policy, username: []const u8) ?FailureReason {
+        if (username.len == 0) return null;
+        const limiter = self.limiter orelse return null;
+        var buf: [account_key_max]u8 = undefined;
+        const account = accountKey(username, &buf);
+        if (account.len == 0) return null;
+        return switch (limiter.checkAccountWindow(account)) {
+            .allowed => null,
+            .full => blk: {
+                metrics.accountRefused(false);
+                log.info("auth rejected: account '{s}' is rate limited", .{username});
+                break :blk .policy_violation;
+            },
+            .unavailable => blk: {
+                metrics.accountRefused(false);
+                log.warn("rate state cannot track the request: failing closed", .{});
+                break :blk .temporary_auth_failure;
+            },
+        };
+    }
+
+    /// IdP PLAIN pre-password check: locks first, then the typed account
+    /// window, without counting. A locked account keeps its lock reply; a
+    /// full window gives right and wrong passwords the same policy-violation
+    /// before the IdP is called.
+    pub fn checkIdpPreAuth(
+        self: Policy,
+        username: []const u8,
+        client_ip: []const u8,
+    ) ?FailureReason {
+        if (self.check(username, client_ip)) |reason| return reason;
+        return self.checkAccountWindow(username);
     }
 
     /// Record the outcome of an attempt already counted at admission.
@@ -371,6 +409,26 @@ test "Policy: a re-check does not count a second account attempt" {
     try std.testing.expect(policy.admitAccount("alice") == null);
     try std.testing.expect(policy.check("alice", "") == null);
     try std.testing.expectEqual(.policy_violation, policy.admitAccount("alice") orelse return error.ExpectedDenial);
+}
+
+test "Policy: a full account window denies the IdP pre-check" {
+    var limiter = try rate_limiter.RateLimiter.init(std.testing.allocator, .{
+        .max_per_account = 1,
+        .max_per_ip = 100,
+        .window_seconds = 60,
+        .lockout_duration = 300,
+        .lockout_threshold = 100,
+        .ip_lockout_threshold = 100,
+    });
+    defer limiter.deinit();
+    const policy = Policy{ .limiter = &limiter };
+
+    try std.testing.expect(policy.checkIdpPreAuth("alice", "10.0.0.1") == null);
+    try std.testing.expect(policy.admitAccount("alice") == null);
+    const denied = policy.checkIdpPreAuth("alice", "10.0.0.1") orelse return error.ExpectedDenial;
+    try std.testing.expectEqual(.policy_violation, denied);
+    // The pre-check does not record a failure, so the account stays unlocked.
+    try std.testing.expect(policy.check("alice", "10.0.0.1") == null);
 }
 
 test "Policy: Kelvin sign variants share the account budget" {

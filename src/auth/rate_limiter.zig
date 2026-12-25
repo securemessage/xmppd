@@ -90,6 +90,13 @@ pub const LockDecision = enum {
     ip_locked,
 };
 
+/// Verdict for checking whether the next account attempt fits the window.
+pub const WindowDecision = enum {
+    allowed,
+    full,
+    unavailable,
+};
+
 /// Rate limiting policy. Defaults are the configured defaults; the CLI help
 /// and doc/CONFIGURATION.md carry the same numbers.
 pub const RatePolicy = struct {
@@ -225,8 +232,8 @@ pub const RateLimiter = struct {
     }
 
     /// Test-only window re-check without counting. Production uses checkLock
-    /// at SCRAM client-final and before IdP validation; this remains to
-    /// compare the window and lock behaviours.
+    /// and checkAccountWindow; this remains to compare the window and lock
+    /// behaviours.
     pub fn check(self: *RateLimiter, username: []const u8, client_ip: []const u8) Decision {
         return self.checkAt(username, client_ip, currentEpoch());
     }
@@ -257,9 +264,9 @@ pub const RateLimiter = struct {
     }
 
     /// Re-check only the account and IP locks, without consulting the
-    /// windows. Used at SCRAM client-final and before IdP validation, where
-    /// an in-flight attempt must not be denied merely because other attempts
-    /// filled the window.
+    /// windows. Used at SCRAM client-final, where an in-flight attempt must
+    /// not be denied merely because other attempts filled the window, and
+    /// for lock-only pre-checks.
     pub fn checkLock(self: *RateLimiter, username: []const u8, client_ip: []const u8) LockDecision {
         return self.checkLockAt(username, client_ip, currentEpoch());
     }
@@ -279,6 +286,23 @@ pub const RateLimiter = struct {
                 if (entry.locked_until > now) return .ip_locked;
             }
         }
+        return .allowed;
+    }
+
+    /// Check whether the next account attempt would exceed the window,
+    /// without counting. Locks are left to checkLock.
+    pub fn checkAccountWindow(self: *RateLimiter, username: []const u8) WindowDecision {
+        return self.checkAccountWindowAt(username, currentEpoch());
+    }
+
+    pub fn checkAccountWindowAt(self: *RateLimiter, username: []const u8, now: u32) WindowDecision {
+        if (username.len == 0) return .allowed;
+        if (username.len > max_key_len) return .unavailable;
+        const shard = lockShard(&self.account_shards, username);
+        defer shard.unlock();
+        const entry = self.find(self.account_table, username) orelse return .allowed;
+        self.rollWindow(entry, now);
+        if (@as(u32, entry.count) >= self.policy.max_per_account) return .full;
         return .allowed;
     }
 
@@ -797,6 +821,31 @@ test "RateLimiter: a lock-only check ignores the window" {
     const ip = limiter.find(limiter.ip_table, "10.0.0.1").?;
     ip.locked_until = 200;
     try std.testing.expectEqual(LockDecision.ip_locked, limiter.checkLockAt("alice", "10.0.0.1", 100));
+}
+
+test "RateLimiter: account window check reports full without counting" {
+    var limiter = try testLimiter(.{
+        .max_per_account = 2,
+        .max_per_ip = 100,
+        .window_seconds = 60,
+        .lockout_duration = 300,
+        .lockout_threshold = 100,
+        .ip_lockout_threshold = 100,
+    });
+    defer limiter.deinit();
+
+    try std.testing.expectEqual(WindowDecision.allowed, limiter.checkAccountWindowAt("alice", 100));
+    try std.testing.expectEqual(KeyDecision.allowed, limiter.admitAccountAt("alice", 100));
+    try std.testing.expectEqual(WindowDecision.allowed, limiter.checkAccountWindowAt("alice", 100));
+    try std.testing.expectEqual(KeyDecision.allowed, limiter.admitAccountAt("alice", 100));
+    try std.testing.expectEqual(WindowDecision.full, limiter.checkAccountWindowAt("alice", 100));
+    try std.testing.expectEqual(@as(u16, 2), limiter.find(limiter.account_table, "alice").?.count);
+    try std.testing.expectEqual(WindowDecision.allowed, limiter.checkAccountWindowAt("alice", 161));
+
+    var big: [max_key_len + 1]u8 = undefined;
+    @memset(&big, 'a');
+    const big_decision = limiter.checkAccountWindowAt(&big, 161);
+    try std.testing.expectEqual(WindowDecision.unavailable, big_decision);
 }
 
 test "RateLimiter: pending jobs count against the account lockout threshold" {

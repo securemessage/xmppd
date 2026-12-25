@@ -83,6 +83,41 @@ pub fn takeCryptoReply(comptime Store: type, self: *handler_mod.AuthHandler(Stor
     };
 }
 
+/// Check the IdP-returned identity's own lock and account window, answering
+/// a denial like a wrong password where needed so a right password cannot be
+/// distinguished from a wrong one. Null when the identity is admitted.
+fn idpIdentityDenial(
+    comptime Store: type,
+    self: *handler_mod.AuthHandler(Store),
+    identity: []const u8,
+    typed_stable: []const u8,
+    username: []const u8,
+    req: protocol.AuthRequest,
+) ?protocol.Message {
+    // The pre-check ran on the typed name, which the IdP may resolve to a
+    // different identity. Check the identity's own lock now and answer it
+    // exactly like a wrong password.
+    if (self.policy.check(identity, "")) |reason| {
+        if (reason == .account_disabled) {
+            log.info("PLAIN auth failed (IdP): '{s}' maps to a locked identity", .{username});
+            // Same bookkeeping as a wrong password: the typed name and
+            // the IP, never the locked identity.
+            self.policy.recordOutcome(typed_stable, req.client_ip, .failure);
+            return authFailure(req.conn_id, .not_authorized);
+        }
+        return authFailure(req.conn_id, reason);
+    }
+    const reason = self.policy.admitAccount(identity) orelse return null;
+    if (reason == .policy_violation) {
+        log.info("PLAIN auth failed (IdP): '{s}' maps to a rate-limited identity", .{username});
+        // Same bookkeeping as a wrong password: the typed name and the
+        // IP, never the rate-limited identity.
+        self.policy.recordOutcome(typed_stable, req.client_ip, .failure);
+        return authFailure(req.conn_id, .not_authorized);
+    }
+    return authFailure(req.conn_id, reason);
+}
+
 pub fn handlePlainAuth(comptime Store: type, self: *handler_mod.AuthHandler(Store), req: protocol.AuthRequest, slot: u32, slot_gen: u32) handler_mod.HandleResult {
     const caps = handler_mod.AuthHandler(Store).capabilities;
     const auth_precis_scratch = &handler_mod.auth_precis_scratch;
@@ -122,15 +157,17 @@ pub fn handlePlainAuth(comptime Store: type, self: *handler_mod.AuthHandler(Stor
 
     // If the store supports validatePassword (OIDC/IdP delegation), use that
     if (comptime caps.validate_password) {
-        // Prepare the supplied name for its lock pre-check. An
+        // Prepare the supplied name for its lock and window pre-check. An
         // unpreparable name gets the wrong-password reply and an
-        // IP-only charge, never a store-error oracle or an IdP call.
+        // IP-only charge, never a store-error oracle or an IdP call. A
+        // full account window denies both right and wrong passwords here,
+        // before the IdP is called.
         const typed_username = auth_precis_scratch.localpart(localpartOf(username)) catch {
             log.info("PLAIN auth failed (IdP): invalid supplied name", .{});
             self.policy.recordOutcome("", req.client_ip, .failure);
             return .{ .reply = authFailure(req.conn_id, .not_authorized) };
         };
-        if (self.policy.check(typed_username, req.client_ip)) |reason| {
+        if (self.policy.checkIdpPreAuth(typed_username, req.client_ip)) |reason| {
             return .{ .reply = authFailure(req.conn_id, reason) };
         }
 
@@ -150,24 +187,14 @@ pub fn handlePlainAuth(comptime Store: type, self: *handler_mod.AuthHandler(Stor
                 self.policy.recordOutcome("", req.client_ip, .failure);
                 return .{ .reply = authFailure(req.conn_id, .not_authorized) };
             };
-            // The pre-check ran on the typed name, which the IdP may
-            // resolve to a different identity. Check the identity's
-            // own lock now and answer it exactly like a wrong
-            // password, so a right password for a locked identity is
-            // indistinguishable from a wrong one.
-            if (self.policy.check(identity, "")) |reason| {
-                if (reason == .account_disabled) {
-                    log.info("PLAIN auth failed (IdP): '{s}' maps to a locked identity", .{username});
-                    // Same bookkeeping as a wrong password: the typed
-                    // name and the IP, never the locked identity.
-                    self.policy.recordOutcome(typed_stable, req.client_ip, .failure);
-                    return .{ .reply = authFailure(req.conn_id, .not_authorized) };
-                }
-                return .{ .reply = authFailure(req.conn_id, reason) };
-            }
-            if (self.policy.admitAccount(identity)) |reason| {
-                return .{ .reply = authFailure(req.conn_id, reason) };
-            }
+            if (idpIdentityDenial(
+                Store,
+                self,
+                identity,
+                typed_stable,
+                username,
+                req,
+            )) |reply| return .{ .reply = reply };
             log.info("PLAIN auth success (IdP): '{s}' as '{s}'", .{ typed_stable, identity });
             self.policy.recordOutcome(identity, req.client_ip, .success);
             return .{ .reply = protocol.Message{ .auth_success = .{
@@ -901,6 +928,48 @@ test "AuthHandler: PLAIN counts the IP before the lookup" {
     const second = handleSync(&handler, plainRequest(171, "10.0.0.11", payload)) orelse return error.NoResponse;
     if (second != .auth_failure) return error.ExpectedAuthFailure;
     try std.testing.expectEqualStrings("policy-violation", second.auth_failure.reason);
+}
+
+test "AuthHandler: IdP PLAIN full account window replies alike to right and wrong passwords" {
+    const allocator = std.testing.allocator;
+
+    var store = TestIdpStore{
+        .password_user = "alice@idp.example",
+        .password_secret = "right",
+    };
+    var limiter = try RateLimiter.init(allocator, .{
+        .max_per_account = 1,
+        .max_per_ip = 100,
+        .window_seconds = 60,
+        .lockout_duration = 300,
+        .lockout_threshold = 100,
+        .ip_lockout_threshold = 100,
+    });
+    defer limiter.deinit();
+    var handler = try TestIdpHandler.init(allocator, &store, .{});
+    handler.setRateLimiter(&limiter);
+    defer handler.deinit();
+
+    // One admitted attempt fills the account window; no failure is recorded.
+    try std.testing.expect(handler.policy.admitAccount("alice") == null);
+
+    var buf: [64]u8 = undefined;
+    const right_reply = handleSync(
+        &handler,
+        plainRequest(450, "10.0.0.50", plainPayload(&buf, "alice", "right")),
+    ) orelse return error.NoResponse;
+    const wrong_reply = handleSync(
+        &handler,
+        plainRequest(450, "10.0.0.50", plainPayload(&buf, "alice", "wrong")),
+    ) orelse return error.NoResponse;
+
+    if (right_reply != .auth_failure or wrong_reply != .auth_failure) {
+        return error.ExpectedAuthFailure;
+    }
+    try std.testing.expectEqualDeep(right_reply, wrong_reply);
+    try std.testing.expectEqualStrings("policy-violation", right_reply.auth_failure.reason);
+    try std.testing.expectEqual(@as(u32, 0), store.password_calls);
+    try std.testing.expect(handler.policy.check("alice", "10.0.0.50") == null);
 }
 
 test "AuthHandler: PLAIN-IdP rejects a locked supplied name before the IdP" {

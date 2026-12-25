@@ -637,8 +637,9 @@ pub const Daemon = struct {
                 // so it falls through to the handler's own answer.
                 const creds = oidc.plainCredentials(req.payload) orelse return false;
                 // The same admission the handler runs before the IdP call:
-                // count the IP attempt, then re-check the locks. A denial
-                // is answered here because the replay no longer re-counts.
+                // count the IP attempt, then check locks and the account
+                // window. A denial is answered here because the replay no
+                // longer re-counts.
                 if (self.handler.policy.admitIp(req.client_ip)) |reason| {
                     self.replyAuthFailure(req.conn_id, slot, req.mechanism, reason);
                     return true;
@@ -745,13 +746,13 @@ pub const Daemon = struct {
     /// The pre-dispatch account admission check: one call site so the
     /// account identity the policy sees is decided in one place. The
     /// policy prepares the typed name itself (lock_store.prepareAccountKey)
-    /// before it consults locks and limits.
+    /// before it consults locks and the account window.
     fn checkAccountAdmission(
         self: *Daemon,
         typed_name: []const u8,
         client_ip: []const u8,
     ) ?policy_mod.FailureReason {
-        return self.handler.policy.check(typed_name, client_ip);
+        return self.handler.policy.checkIdpPreAuth(typed_name, client_ip);
     }
 
     /// Answer a request with an auth_failure reason without handler
