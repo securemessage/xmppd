@@ -955,7 +955,14 @@ pub const EventLoop = struct {
         var out: usize = 0;
         var offset: usize = 0;
         while (offset < changes.len) {
-            const end = @min(offset + self.event_buf.len, changes.len);
+            // Receipt space is what remains after the events the earlier
+            // chunks delivered: a chunk sized by the raw buffer length
+            // could again fail wholesale once survivors accumulate. One
+            // entry always goes down even at zero spare capacity; its
+            // failure then degrades into the isolate path rather than
+            // starving the rest of the batch of its arms.
+            const stride = @max(1, @min(self.event_buf.len - out, changes.len - offset));
+            const end = offset + stride;
             const tmo: ?*const posix.timespec = if (end == changes.len) timeout_ptr else null;
             out += try self.submitChunk(changes[offset..end], tmo, out);
             offset = end;
