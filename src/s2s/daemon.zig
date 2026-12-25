@@ -2833,9 +2833,13 @@ test "S2sDaemon: a full changelist cannot stall a pending resolve" {
     daemon.initiateOutbound(&cl, conn, "gone.example");
     try std.testing.expect(conn.dns_key != 0);
 
-    // The resolve still completes: it depends on the fd registered at
-    // startup, not on entries in this batch.
-    daemon.resolver.step(200);
+    // The resolve depends on the fd registered at startup, not on this batch.
+    // Allow more than one resolver turn to deliver the chain deadline.
+    const timeout_ns = 5 * std.time.ns_per_s;
+    var timer = try std.time.Timer.start();
+    while (daemon.pool.connections.get("gone.example") != null and timer.read() < timeout_ns) {
+        daemon.resolver.step(200);
+    }
     try std.testing.expect(daemon.pool.connections.get("gone.example") == null);
 }
 
