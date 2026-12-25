@@ -74,6 +74,7 @@ const Server = server_mod.Server;
 const c2s_sm = @import("sm.zig");
 
 const log = std.log.scoped(.xmppd);
+pub const discard_timer_base: usize = std.math.maxInt(usize) / 2;
 
 /// Cold error paths. The helper is noinline and marked cold so the log
 /// formatter's stack frame stays out of the per-message callers; the call
@@ -317,6 +318,7 @@ pub const Session = struct {
     /// failed closed at dispatch instead. Reset with the rest of the stanza
     /// state, so it never carries across stanzas.
     stanza_overflow: bool = false,
+    stanza_sm_counted: bool = false,
     stanza_to: []const u8 = "",
     stanza_id: []const u8 = "",
     stanza_type: []const u8 = "",
@@ -601,6 +603,11 @@ pub const Session = struct {
         self.stanza_type = "";
     }
 
+    pub fn clearIq(self: *Session) void {
+        self.iq_active = false;
+        iq_handler.resetIqPayload(self);
+    }
+
     /// The outcome of handing one outbound element to the send path
     /// (ADR-2). Only `.failed_closed` is a refusal; noteQueueDrop
     /// classifies it (dead fd vs full ring vs oversize).
@@ -879,7 +886,7 @@ pub fn handleReadable(self: *Server, id: usize, changes: *ChangeList) void {
                 xml.max_item_bytes_authenticated
             else
                 xml.max_item_bytes_pre_auth);
-            const event = session.reader.next(data, &pos) catch |err| {
+            const event = nextInboundEvent(self, session, changes, data, &pos) catch |err| {
                 // Client-side protocol violation, not a server fault.
                 log.warn("connection {d} XML parse error: {}", .{ id, err });
                 // Resource limits are policy violations, not malformed XML.
@@ -907,18 +914,6 @@ pub fn handleReadable(self: *Server, id: usize, changes: *ChangeList) void {
 
             if (self.sessions[id] == null) return;
 
-            // A stanza the accumulation buffer could not hold is already
-            // undescribable: the rest of the element would only append to a
-            // partial stanza the peer thinks is complete (H6). Fail now
-            // instead of waiting for the close tag, so a peer that never
-            // closes the stanza cannot hold the session open.
-            if (session.stanza_overflow) {
-                log.warn("connection {d} stanza exceeds {d} bytes: policy-violation", .{ id, session.stanza_buf.len });
-                sendStreamError(self, session, .policy_violation);
-                session.conn.flushSync();
-                session_lifecycle.forceCloseSession(self, id, changes);
-                return;
-            }
             // T215: anything past the complete <starttls/> element is
             // plaintext read-ahead — a protocol violation (RFC 6120
             // 5.4.3.2).
@@ -952,6 +947,90 @@ pub fn handleReadable(self: *Server, id: usize, changes: *ChangeList) void {
     }
 }
 
+fn nextInboundEvent(
+    server: *Server,
+    session: *Session,
+    changes: *ChangeList,
+    data: []const u8,
+    pos: *usize,
+) !?xml.Event {
+    if (session.stanza_overflow) try beginRefusal(server, session, changes);
+    while (true) {
+        if (session.reader.discard_names == null) {
+            if (session.reader.next(data, pos)) |event| {
+                return event;
+            } else |err| {
+                if (err != error.ItemTooLong) return err;
+                try beginRefusal(server, session, changes);
+            }
+        }
+        switch (try session.reader.discard(data, pos, MAX_ELEMENT_DEPTH)) {
+            .need_more => return null,
+            .limit => return error.ItemTooLong,
+            .done => try answerRefusal(server, session),
+        }
+    }
+}
+
+fn countInboundStanza(session: *Session) void {
+    if (!session.sm_enabled) return;
+    session.sm_in_h +%= 1;
+    session.stanza_sm_counted = true;
+}
+
+fn beginRefusal(server: *Server, session: *Session, changes: *ChangeList) !void {
+    if (!session.stream.isActive() or session.reader.stanza_header == null or
+        session.reader.depth < 2)
+        return error.ItemTooLong;
+    try session.reader.beginDiscard(MAX_ELEMENT_DEPTH);
+    const id = session.conn.id;
+    try changes.addTimer(
+        discard_timer_base + id,
+        xml.discard_timeout_ms,
+        true,
+        server.sessionToken(id).toUdata(),
+    );
+    if (!session.stanza_sm_counted) countInboundStanza(session);
+    session.resetStanza();
+    session.clearIq();
+    session.bind_pending = false;
+    session.bind_collecting_resource = false;
+    session.pep_payload.deinit(session.reader.allocator);
+    session.pep_payload = .empty;
+    session.pres_priority_collecting = false;
+    session.pres_priority_len = 0;
+}
+
+pub fn expireDiscard(server: *Server, session: *Session, changes: *ChangeList) void {
+    if (!session.reader.discardExpired() or session.sm_detached) return;
+    log.warn("connection {d}: stanza discard timed out", .{session.conn.id});
+    sendStreamError(server, session, .policy_violation);
+    session.conn.flushSync();
+    session_lifecycle.forceCloseSession(server, session.conn.id, changes);
+}
+
+noinline fn answerRefusal(server: *Server, session: *Session) !void {
+    const header = session.reader.stanza_header.?;
+    log.info("connection {d}: refused oversized {s}", .{ session.conn.id, header.tag });
+    if (!header.canReply()) return;
+    const to = session.stream.boundFull();
+    const from = header.to orelse server.server_host;
+    var small: [2048]u8 = undefined;
+    var fixed: std.Io.Writer = .fixed(&small);
+    if (header.writeRefusal(&fixed, from, to)) |_| {
+        queueStanzaOrDrop(session, fixed.buffered(), "size refusal");
+    } else |_| {
+        if (!std.mem.eql(u8, header.tag, "iq")) return error.ItemTooLong;
+        // Decoded bytes can grow by at most six on XML re-escaping.
+        const max = 6 * (xml.max_item_bytes_authenticated + to.len) + small.len;
+        const buf = try server.allocator.alloc(u8, max);
+        defer server.allocator.free(buf);
+        var large: std.Io.Writer = .fixed(buf);
+        header.writeRefusal(&large, from, to) catch return error.ItemTooLong;
+        queueStanzaOrDrop(session, large.buffered(), "size refusal");
+    }
+}
+
 pub fn processXmlEvent(self: *Server, session: *Session, event: xml.Event, changes: *ChangeList) void {
     switch (event) {
         .xml_declaration => {
@@ -970,6 +1049,8 @@ pub fn processXmlEvent(self: *Server, session: *Session, event: xml.Event, chang
             session_lifecycle.forceCloseSession(self, session.conn.id, changes);
         },
         .element_start => |elem| {
+            if (session.reader.depth == @as(u32, if (elem.self_closing) 1 else 2))
+                session.stanza_sm_counted = false;
             var e = elem;
             handleElementStart(self, session, &e, changes);
         },
@@ -1430,13 +1511,13 @@ pub fn handleElementStart(self: *Server, session: *Session, elem: *xml.Element, 
         }
 
         if (std.mem.eql(u8, elem.local_name, "message")) {
-            if (session.sm_enabled) session.sm_in_h +%= 1;
+            countInboundStanza(session);
             handleMessage(self, session, elem.*, changes);
         } else if (std.mem.eql(u8, elem.local_name, "presence")) {
-            if (session.sm_enabled) session.sm_in_h +%= 1;
+            countInboundStanza(session);
             handlePresence(self, session, elem.*, changes);
         } else if (std.mem.eql(u8, elem.local_name, "iq")) {
-            if (session.sm_enabled) session.sm_in_h +%= 1;
+            countInboundStanza(session);
             self.handleIq(session, elem.*, changes);
         }
     }
@@ -2182,6 +2263,8 @@ pub fn accumulatePepClose(self: *Server, session: *Session, name: []const u8) vo
 }
 
 pub fn dispatchStanza(self: *Server, session: *Session, changes: *ChangeList) void {
+    if (session.stanza_kind == .presence and
+        presence_handler.dispatchMucPresence(self, session, changes)) return;
     router.dispatchStanza(self, session, changes);
 }
 
@@ -2629,7 +2712,7 @@ test "H6: a stanza the accumulator can deliver is accepted after auth" {
     );
 }
 
-test "H6: a broken stanza closes the stream before its close tag arrives" {
+test "large stanza refusal: c2s skip limit closes an unfinished stanza" {
     var server: Server = undefined;
     try server.init("localhost", "127.0.0.1", 0, std.testing.allocator);
     defer server.deinit();
@@ -2668,20 +2751,17 @@ test "H6: a broken stanza closes the stream before its close tag arrives" {
         try fbs.writer().writeAll("</a>");
     }
     var fed: usize = 0;
-    const limit = 64 * 1024;
+    const limit = 2 * 1024 * 1024;
     while (fed < limit and server.sessions[1] != null) : (fed += fbs.pos) {
         _ = try posix.write(fds[1], fbs.getWritten());
         handleReadable(&server, 1, &changes);
     }
 
-    // Closed on the accumulator overflow, well before the children ran out and
-    // with no close tag ever sent. The accumulator is what a stanza is
-    // delivered through, so it must be the bound the peer hits first: reaching
-    // the reader's larger item cap instead would mean the session survived the
-    // first overflow and kept buffering.
+    // Neither the accumulator nor the reader limit closes an identifiable
+    // stanza. Once the discard budget is used, the incomplete item is fatal.
     try std.testing.expect(server.sessions[1] == null);
     try std.testing.expect(fed < limit);
-    try std.testing.expect(fed < xml.max_item_bytes_authenticated);
+    try std.testing.expect(fed > 1024 * 1024);
 
     var buf: [8192]u8 = undefined;
     const n = posix.read(fds[1], &buf) catch 0;
@@ -3083,6 +3163,220 @@ pub fn f6Feed(server: *Server, s: *Session, id: u32, fd: posix.fd_t, bytes: []co
 pub fn f6Read(fd: posix.fd_t, buf: []u8) []const u8 {
     const n = posix.read(fd, buf) catch 0;
     return buf[0..n];
+}
+
+fn feedRefusalWire(server: *Server, fd: posix.fd_t, wire: []const u8) !void {
+    var events: [64]posix.Kevent = undefined;
+    var changes = ChangeList.init(&events);
+    var pos: usize = 0;
+    while (pos != wire.len and server.sessions[9] != null) {
+        const end = @min(pos + 997, wire.len);
+        try std.testing.expectEqual(end - pos, try posix.write(fd, wire[pos..end]));
+        handleReadable(server, 9, &changes);
+        changes.reset();
+        pos = end;
+    }
+}
+
+test "large stanza refusal: c2s accumulation and reader limits preserve routing and SM" {
+    const alloc = std.testing.allocator;
+    var sm = try SessionMap.init(alloc, 2, 0);
+    defer sm.deinit();
+    var server: Server = undefined;
+    try server.initWithMaxSessions("localhost", "127.0.0.1", 0, alloc, 64);
+    defer server.deinit();
+    const tf = try makeSocketPair();
+    defer posix.close(tf[1]);
+    const af = try makeSocketPair();
+    defer posix.close(af[1]);
+    const pair = try f6WireSetup(alloc, &server, &sm, tf, af);
+    pair.alice.sm_enabled = true;
+    var body: [22000]u8 = @splat('x');
+    var wire: [23000]u8 = undefined;
+    var rx: [24000]u8 = undefined;
+    const template = "<message to='naplestb@localhost' from='untrusted@localhost' id='a&amp;&lt;&quot;&apos;'><body>{s}</body></message>";
+
+    for ([_]usize{ 8192, 16350, 16371 }) |size| {
+        try feedRefusalWire(&server, af[1], try std.fmt.bufPrint(&wire, template, .{body[0..size]}));
+        pair.target.conn.flushSync();
+        try std.testing.expect(std.mem.indexOf(u8, f6Read(tf[1], &rx), body[0..size]) != null);
+    }
+    for ([_]usize{ 16372, body.len }) |size| {
+        try feedRefusalWire(&server, af[1], try std.fmt.bufPrint(&wire, template, .{body[0..size]}));
+        try std.testing.expect(server.sessions[9] != null);
+        const reply = f6Read(af[1], &rx);
+        try std.testing.expectEqual(@as(usize, 1), std.mem.count(u8, reply, "<message "));
+        try std.testing.expect(std.mem.indexOf(u8, reply, "id='a&amp;&lt;&quot;&apos;'") != null);
+        try std.testing.expect(std.mem.indexOf(u8, reply, "from='naplestb@localhost' to='alice@localhost/mob'") != null);
+        try std.testing.expect(std.mem.indexOf(u8, reply, "<error type='modify'><policy-violation") != null);
+        _ = try pair.target.conn.flushSend();
+        try std.testing.expectEqual(@as(usize, 0), f6Read(tf[1], &rx).len);
+    }
+    try feedRefusalWire(&server, af[1], "<message to='naplestb@localhost'><body>next</body></message><r xmlns='urn:xmpp:sm:3'/>");
+    _ = try pair.target.conn.flushSend();
+    try std.testing.expect(std.mem.indexOf(u8, f6Read(tf[1], &rx), "<body>next</body>") != null);
+    try std.testing.expect(std.mem.indexOf(u8, f6Read(af[1], &rx), "h='6'") != null);
+}
+
+test "large stanza refusal: oversized MUC leave cannot part and normal joins defer" {
+    const alloc = std.testing.allocator;
+    var sm = try SessionMap.init(alloc, 2, 0);
+    defer sm.deinit();
+    var registry = RoomRegistry.init(alloc);
+    defer registry.deinit();
+    var server: Server = undefined;
+    try server.initWithMaxSessions("localhost", "127.0.0.1", 0, alloc, 64);
+    defer server.deinit();
+    const tf = try makeSocketPair();
+    defer posix.close(tf[1]);
+    const af = try makeSocketPair();
+    defer posix.close(af[1]);
+    _ = try f6WireSetup(alloc, &server, &sm, tf, af);
+    server.muc_host = "conference.localhost";
+    server.room_registry = &registry;
+    var rx: [8192]u8 = undefined;
+
+    try feedRefusalWire(&server, af[1], "<presence to='room@conference.localhost/Nick'><x xmlns='http://jabber.org/protocol/muc'><history maxstanzas='0'/></x>");
+    try std.testing.expectEqual(@as(usize, 0), f6Read(af[1], &rx).len);
+    try feedRefusalWire(&server, af[1], "</presence>");
+    try std.testing.expect(std.mem.indexOf(u8, f6Read(af[1], &rx), "code='110'") != null);
+    try feedRefusalWire(&server, af[1], "<presence to='room@conference.localhost/NewNick'/>");
+    const room = registry.findByJid("room@conference.localhost").?;
+    // An available presence from the same full JID is a rejoin in 0.9.1.
+    try std.testing.expect(room.findByNick("Nick") != null);
+    try std.testing.expect(room.findByNick("NewNick") == null);
+    _ = f6Read(af[1], &rx);
+    try feedRefusalWire(&server, af[1], "<presence to='room@conference.localhost/Nick' type='unavailable' id='leave'><status>");
+    const body: [22000]u8 = @splat('x');
+    try feedRefusalWire(&server, af[1], &body);
+    try feedRefusalWire(&server, af[1], "</status></presence>");
+    try std.testing.expect(server.sessions[9] != null);
+    try std.testing.expect(std.mem.indexOf(u8, f6Read(af[1], &rx), "policy-violation") != null);
+    try feedRefusalWire(&server, af[1], "<message to='room@conference.localhost' type='groupchat'><body>still here</body></message>");
+    try std.testing.expect(std.mem.indexOf(u8, f6Read(af[1], &rx), "still here") != null);
+    try feedRefusalWire(&server, af[1], "<presence to='room@conference.localhost/Nick' type='unavailable'/>");
+    try std.testing.expect(registry.findByJid("room@conference.localhost") == null);
+
+    _ = f6Read(af[1], &rx);
+    var config = room_store_mod.RoomConfig{ .persistent = false };
+    try config.setPassword("A&B");
+    const secret = try registry.createRoom("secret@conference.localhost", config);
+    try feedRefusalWire(&server, af[1], "<presence to='secret@conference.localhost/Nick'><x xmlns='http://jabber.org/protocol/muc'><password>A&amp;B</password></x></presence>");
+    try std.testing.expect(secret.findByNick("Nick") != null);
+}
+
+test "large stanza refusal: oversized avatar does not replace an existing PEP item" {
+    const alloc = std.testing.allocator;
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    try tmp.dir.makePath("op");
+    const path = try tmp.dir.realpathAlloc(alloc, "op");
+    defer alloc.free(path);
+    var db = try OpBackendType.open(path, .{});
+    defer db.close();
+    var pep = GenericPepStore.init(&db);
+    const node = "urn:xmpp:avatar:data";
+    const previous = "<data xmlns='urn:xmpp:avatar:data'>b2xk</data>";
+    try pep.publish("alice@localhost", node, "avatar", previous);
+
+    var sm = try SessionMap.init(alloc, 2, 0);
+    defer sm.deinit();
+    var server: Server = undefined;
+    try server.initWithMaxSessions("localhost", "127.0.0.1", 0, alloc, 64);
+    defer server.deinit();
+    const tf = try makeSocketPair();
+    defer posix.close(tf[1]);
+    const af = try makeSocketPair();
+    defer posix.close(af[1]);
+    const pair = try f6WireSetup(alloc, &server, &sm, tf, af);
+    server.pep_store = &pep;
+
+    const bytes = try alloc.alloc(u8, 100000);
+    defer alloc.free(bytes);
+    @memset(bytes, 'A');
+    var rx: [8192]u8 = undefined;
+    for ([_]usize{ 40000, 100000 }) |size| {
+        try feedRefusalWire(&server, af[1], "<iq type='set' id='update'><pubsub xmlns='http://jabber.org/protocol/pubsub'><publish node='urn:xmpp:avatar:data'><item id='avatar'><data xmlns='urn:xmpp:avatar:data'>");
+        try std.testing.expect(pair.alice.pep_payload.items.len > 0);
+        try feedRefusalWire(&server, af[1], bytes[0..size]);
+        try feedRefusalWire(&server, af[1], "</data></item></publish></pubsub></iq>");
+        try std.testing.expect(server.sessions[9] != null);
+        const reply = f6Read(af[1], &rx);
+        try std.testing.expect(std.mem.indexOf(u8, reply, "<iq type='error'") != null);
+        try std.testing.expect(std.mem.indexOf(u8, reply, "id='update'") != null);
+        try std.testing.expectEqual(@as(usize, 0), pair.alice.pep_payload.capacity);
+        const stored = (try pep.getItem(alloc, "alice@localhost", node, "avatar")) orelse
+            return error.MissingAvatar;
+        defer alloc.free(stored);
+        try std.testing.expectEqualStrings(previous, stored);
+    }
+    try feedRefusalWire(&server, af[1], "<iq type='get' id='read'><pubsub xmlns='http://jabber.org/protocol/pubsub'><items node='urn:xmpp:avatar:data'/></pubsub></iq>");
+    try std.testing.expect(std.mem.indexOf(u8, f6Read(af[1], &rx), "b2xk") != null);
+}
+
+test "large stanza refusal: resumption acknowledges drops and does not replay acked errors" {
+    const alloc = std.testing.allocator;
+    var sm = try SessionMap.init(alloc, 2, 0);
+    defer sm.deinit();
+    var server: Server = undefined;
+    try server.initWithMaxSessions("localhost", "127.0.0.1", 0, alloc, 64);
+    defer server.deinit();
+    const tf = try makeSocketPair();
+    defer posix.close(tf[1]);
+    const af = try makeSocketPair();
+    defer posix.close(af[1]);
+    const pair = try f6WireSetup(alloc, &server, &sm, tf, af);
+    const body: [22000]u8 = @splat('x');
+    var rx: [8192]u8 = undefined;
+    try feedRefusalWire(&server, af[1], "<enable xmlns='urn:xmpp:sm:3' resume='true'/>");
+    try std.testing.expect(pair.alice.sm_resume_enabled);
+    _ = f6Read(af[1], &rx);
+    const id = pair.alice.sm_id;
+    for ([_][]const u8{ "get", "set", "result", "error" }) |kind| {
+        var opening: [96]u8 = undefined;
+        const tag = try std.fmt.bufPrint(&opening, "<iq type='{s}' id='iq-{s}'><foo>", .{ kind, kind });
+        try feedRefusalWire(&server, af[1], tag);
+        try feedRefusalWire(&server, af[1], &body);
+        try feedRefusalWire(&server, af[1], "</foo></iq>");
+        try std.testing.expect(server.sessions[9] != null);
+        const reply = f6Read(af[1], &rx);
+        if (std.mem.eql(u8, kind, "get") or std.mem.eql(u8, kind, "set")) {
+            try std.testing.expect(std.mem.indexOf(u8, reply, "policy-violation") != null);
+            const expected_id = try std.fmt.bufPrint(&opening, "id='iq-{s}'", .{kind});
+            try std.testing.expect(std.mem.indexOf(u8, reply, expected_id) != null);
+        } else try std.testing.expectEqual(@as(usize, 0), reply.len);
+    }
+    for ([_][]const u8{ "message", "presence" }) |tag| {
+        var buf: [64]u8 = undefined;
+        const start = try std.fmt.bufPrint(&buf, "<{s} type='error'><x>", .{tag});
+        try feedRefusalWire(&server, af[1], start);
+        try feedRefusalWire(&server, af[1], &body);
+        const end = try std.fmt.bufPrint(&buf, "</x></{s}>", .{tag});
+        try feedRefusalWire(&server, af[1], end);
+        try std.testing.expect(server.sessions[9] != null);
+        try std.testing.expectEqual(@as(usize, 0), f6Read(af[1], &rx).len);
+    }
+    var events: [64]posix.Kevent = undefined;
+    var changes = ChangeList.init(&events);
+    session_lifecycle.closeSession(&server, 9, &changes);
+    try std.testing.expect(pair.alice.sm_detached);
+    const rf = try makeSocketPair();
+    defer posix.close(rf[1]);
+    const resumed = try alloc.create(Session);
+    resumed.init(rf[0], 10, "localhost", false, alloc);
+    server.sessions[10] = resumed;
+    try f6Feed(&server, resumed, 10, rf[1], "<stream:stream xmlns='jabber:client' xmlns:stream='http://etherx.jabber.org/streams' to='localhost' version='1.0'>");
+    _ = f6Read(rf[1], &rx);
+    resumed.stream.state = .features_bind;
+    resumed.stream.authenticated = true;
+    resumed.stream.authenticated_jid = .{ .local = "alice", .domain = "localhost" };
+    var resume_buf: [128]u8 = undefined;
+    const request = try std.fmt.bufPrint(&resume_buf, "<resume xmlns='urn:xmpp:sm:3' previd='{s}' h='2'/>", .{id});
+    try f6Feed(&server, resumed, 10, rf[1], request);
+    const reply = f6Read(rf[1], &rx);
+    try std.testing.expect(std.mem.indexOf(u8, reply, "<resumed") != null);
+    try std.testing.expect(std.mem.indexOf(u8, reply, "h='6'") != null);
+    try std.testing.expect(std.mem.indexOf(u8, reply, "policy-violation") == null);
 }
 
 test "F6: self-closing top-level message with malformed 'to' gets jid-malformed" {

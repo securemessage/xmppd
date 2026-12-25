@@ -94,20 +94,18 @@ pub fn handlePresence(server: *Server, session: *Session, elem: xml.Element, cha
     // Subscription stanzas also have 'to' but are NOT directed presence;
     // they fall through to the switch below.
     if (to_str.len > 0) {
-        const ptype_directed = xmpp.PresenceType.fromString(type_str);
-        const is_subscription = switch (ptype_directed) {
-            .subscribe, .subscribed, .unsubscribe, .unsubscribed => true,
-            else => false,
-        };
-
-        if (!is_subscription) {
+        if (!isSubscriptionType(type_str)) {
             const to_jid = xmpp.Jid.parse(to_str) catch return;
 
             // MUC domain → MUC join/part. The host compare is
             // case-insensitive; the room localpart keeps its spelling.
             if (server.muc_host) |muc_host| {
                 if (std.ascii.eqlIgnoreCase(to_jid.domain, muc_host)) {
-                    muc_handler.handleMucPresence(server, session, to_jid.local, to_jid.resource, type_str, changes);
+                    beginMucPresence(server, session, .{
+                        .to = to_str,
+                        .kind = type_str,
+                        .closed = elem.self_closing,
+                    }, changes);
                     return;
                 }
             }
@@ -202,6 +200,29 @@ pub fn handlePresence(server: *Server, session: *Session, elem: xml.Element, cha
         },
         else => {},
     }
+}
+
+fn beginMucPresence(
+    server: *Server,
+    session: *Session,
+    presence: struct { to: []const u8, kind: []const u8, closed: bool },
+    changes: *ChangeList,
+) void {
+    session.resetStanza();
+    session.stanza_kind = .presence;
+    session.stanza_to = presence.to;
+    session.stanza_type = presence.kind;
+    if (presence.closed) _ = dispatchMucPresence(server, session, changes);
+}
+
+pub fn dispatchMucPresence(server: *Server, session: *Session, changes: *ChangeList) bool {
+    const host = server.muc_host orelse return false;
+    const jid = xmpp.Jid.parse(session.stanza_to) catch return false;
+    if (!std.ascii.eqlIgnoreCase(jid.domain, host)) return false;
+    const kind = session.stanza_type;
+    muc_handler.handleMucPresence(server, session, jid.local, jid.resource, kind, changes);
+    session.resetStanza();
+    return true;
 }
 
 /// Check if a presence type string is a subscription management type.

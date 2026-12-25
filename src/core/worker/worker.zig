@@ -1561,7 +1561,7 @@ pub const Server = struct {
                         // session that reused it (ADR-4).
                         const timer_token = Token.fromUdata(t.udata);
                         if (self.validateSessionToken(timer_token)) {
-                            session_lifecycle.retryOfflineDrain(self, timer_token.index, changes);
+                            self.handleSessionTimer(t.ident, timer_token.index, changes);
                         } else {
                             self.stale_token_skips += 1;
                         }
@@ -1579,6 +1579,14 @@ pub const Server = struct {
                 else => {},
             }
         }
+    }
+
+    fn handleSessionTimer(self: *Server, ident: usize, index: usize, changes: *ChangeList) void {
+        if (ident != c2s_session.discard_timer_base + index) {
+            session_lifecycle.retryOfflineDrain(self, index, changes);
+            return;
+        }
+        if (self.sessions[index]) |session| c2s_session.expireDiscard(self, session, changes);
     }
 
     /// C11: settle the expiry wheel's arm state into at most one staged

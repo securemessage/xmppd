@@ -40,6 +40,7 @@ const executeAction = @import("inbound.zig").executeAction;
 const failInboundQueueWrite = @import("inbound.zig").failInboundQueueWrite;
 const handleInboundReadable = @import("inbound.zig").handleInboundReadable;
 const handleInboundWritable = @import("inbound.zig").handleInboundWritable;
+const expireInboundDiscard = @import("inbound.zig").expireDiscard;
 const makeTestInbound = @import("inbound.zig").makeTestInbound;
 const onQueryDone = @import("inbound.zig").onQueryDone;
 const performInboundDane = @import("inbound.zig").performInboundDane;
@@ -96,6 +97,9 @@ const MAX_INBOUND_SESSIONS = 256;
 pub const MAX_OUTBOUND_CONNS = 128;
 /// Matches the master's core worker cap (src/master/main.zig).
 const MAX_CORE_WORKERS = 64;
+const refusal_origin = std.math.maxInt(u16);
+const max_refusals_per_domain = 8;
+var outbound_refusal_drops = std.atomic.Value(u64).init(0);
 /// Deadline for one connect attempt to a resolved target (X2b).
 const CONNECT_DEADLINE_MS: u32 = 10_000;
 
@@ -136,6 +140,7 @@ const CONNECT_DEADLINE_IDENT_BASE: usize = 0x100000;
 /// above the connect-deadline space, whose counter would need 2^64 attempts
 /// to reach it, and handleTimerEvent checks it first.
 const LISTENER_RESUME_IDENT: usize = std.math.maxInt(usize);
+pub const inbound_discard_timer_base = LISTENER_RESUME_IDENT - MAX_INBOUND_SESSIONS;
 
 /// How long a paused listener waits before it tries accepting again.
 const LISTENER_RESUME_MS: u32 = 1_000;
@@ -552,6 +557,11 @@ pub const S2sDaemon = struct {
             return;
         }
 
+        if (origin_worker == refusal_origin and refusalQuotaFull(conn)) {
+            self.sendDeliveryFailed(batch, origin_worker, from, to, "refusal-quota");
+            return;
+        }
+
         // Queue the stanza first (delivery happens when connection is established)
         conn.queueStanza(self.allocator, origin_worker, from, to, stanza_xml) catch |err| {
             switch (err) {
@@ -577,6 +587,27 @@ pub const S2sDaemon = struct {
             self.initiateOutbound(batch, conn, domain);
         }
         // else: connection is in progress (TLS, auth, etc.) — stanza is queued
+    }
+
+    pub fn routeRefusal(
+        self: *S2sDaemon,
+        batch: *ChangeList,
+        from: []const u8,
+        to: []const u8,
+        wire: []const u8,
+    ) void {
+        self.handleDelivery(batch, refusal_origin, from, to, wire);
+    }
+
+    fn refusalQuotaFull(conn: *const OutboundConnection) bool {
+        var count: usize = 0;
+        for (conn.pending_stanzas.items) |item| if (item.origin_worker == refusal_origin) {
+            count += 1;
+        };
+        for (conn.write_stanzas.items) |item| if (item.origin_worker == refusal_origin) {
+            count += 1;
+        };
+        return count >= max_refusals_per_domain;
     }
 
     /// Initiate an outbound connection: async SRV/A/AAAA/TLSA resolution
@@ -1173,6 +1204,11 @@ pub const S2sDaemon = struct {
     /// durable provenance. A missing or unusable lane is counted: copying
     /// the notice to other workers would recreate the fan-out bug.
     pub fn sendDeliveryFailed(self: *S2sDaemon, batch: *ChangeList, origin_worker: u16, from: []const u8, to: []const u8, reason: []const u8) void {
+        if (origin_worker == refusal_origin) {
+            _ = outbound_refusal_drops.fetchAdd(1, .monotonic);
+            log.warn("outbound size refusal for {s} dropped: {s}", .{ to, reason });
+            return;
+        }
         const msg = protocol.Message{ .s2s_delivery_failed = .{
             .from_jid = from,
             .to_jid = to,
@@ -1382,7 +1418,13 @@ fn dispatchLoopEvent(daemon: *S2sDaemon, batch: *ChangeList, ev: event_loop_mod.
         .signal => |s| handleLoopSignal(daemon, s),
         .fd_readable => |e| dispatchLoopReadable(daemon, batch, e),
         .fd_writable => |e| dispatchLoopWritable(daemon, batch, e),
-        .timer => |t| daemon.handleTimerEvent(batch, t.ident),
+        .timer => |t| {
+            if (t.ident >= inbound_discard_timer_base and t.ident < LISTENER_RESUME_IDENT) {
+                expireInboundDiscard(daemon, batch, t.ident - inbound_discard_timer_base, t.udata);
+            } else {
+                daemon.handleTimerEvent(batch, t.ident);
+            }
+        },
         else => {},
     }
 }
@@ -1803,6 +1845,32 @@ test "S2sDaemon: flushOutboundStanzas frees from/to/xml as stanzas enter the out
     var cl = ChangeList.init(&scratch);
     _ = daemon.flushOutboundStanzas(&cl, conn);
     try std.testing.expectEqual(@as(usize, 0), conn.pendingCount());
+}
+
+test "large stanza refusal: outbound quota reserves slots and failures never notify core" {
+    const alloc = std.testing.allocator;
+    var daemon = try S2sDaemon.init(alloc, "us.example");
+    defer daemon.deinit();
+    const link = try @import("outbound.zig").makeTestCleartextConn(&daemon, "them.example");
+    defer posix.close(link.peer_fd);
+    var events: [32]posix.Kevent = undefined;
+    var batch = ChangeList.init(&events);
+    const before = outbound_refusal_drops.load(.monotonic);
+    const notice_losses = delivery_failure_notice_losses.load(.monotonic);
+    for (0..max_refusals_per_domain + 1) |_| {
+        daemon.routeRefusal(&batch, "us.example", "a@them.example", "<iq type='error'/>");
+    }
+    try std.testing.expectEqual(max_refusals_per_domain, link.conn.pendingCount());
+    try std.testing.expectEqual(before + 1, outbound_refusal_drops.load(.monotonic));
+    daemon.handleDelivery(&batch, 0, "us.example", "a@them.example", "<message/>");
+    try std.testing.expectEqual(max_refusals_per_domain + 1, link.conn.pendingCount());
+    // Remove only the ordinary stanza so any notice loss below means an
+    // error entry wrongly tried to notify a core worker.
+    const normal = link.conn.pending_stanzas.pop().?;
+    normal.deinit(alloc);
+    daemon.failOutboundInitiation(&batch, link.conn, "remote-server-not-found");
+    try std.testing.expectEqual(before + 1 + max_refusals_per_domain, outbound_refusal_drops.load(.monotonic));
+    try std.testing.expectEqual(notice_losses, delivery_failure_notice_losses.load(.monotonic));
 }
 
 test "S2sDaemon: an oversize stanza is delivery-failed instead of wedging the queue (T275)" {

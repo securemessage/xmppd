@@ -171,6 +171,62 @@ pub const NamespaceBinding = struct {
     uri: []const u8,
 };
 
+pub const StanzaHeader = struct {
+    tag: []const u8,
+    id: ?[]const u8 = null,
+    to: ?[]const u8 = null,
+    stanza_type: []const u8 = "",
+
+    fn fromElement(elem: Element) ?StanzaHeader {
+        const tag = elem.local_name;
+        if (!(std.mem.eql(u8, tag, "message") or std.mem.eql(u8, tag, "presence") or
+            std.mem.eql(u8, tag, "iq"))) return null;
+        var header: StanzaHeader = .{ .tag = tag };
+        for (elem.attributes) |attr| {
+            if (attr.prefix.len != 0) continue;
+            if (std.mem.eql(u8, attr.name, "id")) header.id = attr.value;
+            if (std.mem.eql(u8, attr.name, "to")) header.to = attr.value;
+            if (std.mem.eql(u8, attr.name, "type")) header.stanza_type = attr.value;
+        }
+        return header;
+    }
+
+    pub fn canReply(self: StanzaHeader) bool {
+        return !std.mem.eql(u8, self.stanza_type, "error") and
+            (!std.mem.eql(u8, self.tag, "iq") or !std.mem.eql(u8, self.stanza_type, "result"));
+    }
+
+    pub fn writeRefusal(
+        self: StanzaHeader,
+        w: *std.Io.Writer,
+        from: []const u8,
+        to: []const u8,
+    ) !void {
+        try w.print("<{s} type='error' from='", .{self.tag});
+        try escapeWrite(w, from);
+        try w.writeAll("' to='");
+        try escapeWrite(w, to);
+        if (self.id) |id| {
+            try w.writeAll("' id='");
+            try escapeWrite(w, id);
+        }
+        try w.writeAll("'><error type='modify'><policy-violation xmlns='" ++ ns.stanzas ++
+            "'/><text xmlns='" ++ ns.stanzas ++
+            "' xml:lang='en'>stanza exceeds the server size limit</text></error>");
+        try w.print("</{s}>", .{self.tag});
+    }
+};
+
+pub const DiscardResult = enum { done, need_more, limit };
+pub const discard_timeout_ms = 30_000;
+
+const DiscardNames = struct {
+    bytes: [max_item_bytes_authenticated]u8 = undefined,
+    marks: [max_ns_depth]usize = @splat(0),
+    len: usize = 0,
+    started_at: std.time.Instant,
+};
+
 pub const Reader = struct {
     scan: Scanner,
     /// Current element depth (0 = outside stream, 1 = inside stream, 2+ = inside stanza)
@@ -221,6 +277,8 @@ pub const Reader = struct {
     current_element_name: []const u8 = "",
     current_element_prefix: []const u8 = "",
     current_element_local: []const u8 = "",
+    stanza_header: ?StanzaHeader = null,
+    discard_names: ?*DiscardNames = null,
 
     pub fn init(allocator: std.mem.Allocator) Reader {
         return .{
@@ -296,10 +354,100 @@ pub const Reader = struct {
     }
 
     pub fn deinit(self: *Reader) void {
+        self.freeDiscardNames();
         self.scan.deinit();
         self.attrs.deinit(self.allocator);
         self.arena.deinit();
         self.ns_arena.deinit();
+    }
+
+    pub fn beginDiscard(self: *Reader, max_depth: u32) !void {
+        if (self.depth > max_depth) return error.TooDeep;
+        std.debug.assert(self.stanza_header != null and self.depth >= 2);
+        const started_at = try std.time.Instant.now();
+        try self.scan.beginDiscard();
+        self.discard_names = try self.allocator.create(DiscardNames);
+        self.discard_names.?.marks = @splat(0);
+        self.discard_names.?.len = 0;
+        self.discard_names.?.started_at = started_at;
+        if (self.pending_scope_pop) {
+            self.pending_scope_pop = false;
+            self.popScope();
+        }
+    }
+
+    pub fn discard(self: *Reader, input: []const u8, pos: *usize, max_depth: u32) !DiscardResult {
+        if (self.discardExpired()) return .limit;
+        while (self.depth > 1) {
+            const token = (self.scan.next(input, pos) catch |err| switch (err) {
+                error.DiscardLimit => return .limit,
+                else => return err,
+            }) orelse return .need_more;
+            try self.discardToken(token, max_depth);
+        }
+        self.scan.finishDiscard();
+        self.freeDiscardNames();
+        self.item_memory_base = self.memoryBytes();
+        return .done;
+    }
+
+    pub fn discardExpired(self: *const Reader) bool {
+        const names = self.discard_names orelse return false;
+        const now = std.time.Instant.now() catch return true;
+        return now.since(names.started_at) >= discard_timeout_ms * std.time.ns_per_ms;
+    }
+
+    fn discardToken(self: *Reader, token: Token, max_depth: u32) !void {
+        const names = self.discard_names.?;
+        switch (token.type) {
+            .element_open => {
+                if (self.depth >= @min(max_depth, max_ns_depth)) return error.TooDeep;
+                if (token.name.len > names.bytes.len - names.len) return error.TokenTooLong;
+                names.marks[self.depth] = names.len;
+                const dest = names.bytes[names.len..][0..token.name.len];
+                @memcpy(dest, token.name);
+                names.len += dest.len;
+                self.current_element_name = dest;
+                self.attribute_count = 0;
+                self.ns_marks[self.ns_mark_depth] = self.ns_binding_count;
+                self.ns_mark_depth += 1;
+            },
+            .attribute => try self.accountAttribute(),
+            .namespace_decl => {
+                try self.accountAttribute();
+                if (token.prefix.len == 0) return;
+                if (self.ns_binding_count == max_ns_bindings) return error.TooManyNsBindings;
+                self.ns_binding_count += 1;
+            },
+            .element_open_end => {
+                self.elem_names[self.depth] = self.current_element_name;
+                self.depth += 1;
+            },
+            .element_self_close => self.discardScope(names),
+            .element_close => {
+                self.depth -= 1;
+                if (!std.mem.eql(u8, self.elem_names[self.depth], token.name))
+                    return error.MismatchedCloseTag;
+                self.discardScope(names);
+            },
+            .xml_declaration => return error.ForbiddenXmlConstruct,
+            else => {},
+        }
+    }
+
+    fn discardScope(self: *Reader, names: *DiscardNames) void {
+        names.len = names.marks[self.depth];
+        self.ns_mark_depth -= 1;
+        self.ns_binding_count = self.ns_marks[self.ns_mark_depth];
+        if (self.depth != 1) return;
+        self.elem_depth = 1;
+        self.ns_stack_depth = 1;
+        self.default_ns = self.ns_stack[1];
+    }
+
+    fn freeDiscardNames(self: *Reader) void {
+        if (self.discard_names) |names| self.allocator.destroy(names);
+        self.discard_names = null;
     }
 
     /// Feed input data and get the next XMPP stream event.
@@ -312,11 +460,15 @@ pub const Reader = struct {
             self.popScope();
         }
         while (true) {
-            const token = try self.scan.next(input, pos) orelse return null;
+            const token = try self.scan.nextToken(input, pos) orelse return null;
             // Charge the item for what the previous token added and stop
             // before the next one: names and text are held by the scanner and
             // again by the reader, up to 4x the source bytes (H6).
-            if (self.itemMemory() > self.max_item_memory) return error.ItemTooLong;
+            if (self.itemMemory() > self.max_item_memory) {
+                try self.scan.pending.insert(self.allocator, 0, token);
+                return error.ItemTooLong;
+            }
+            self.scan.advance(token);
 
             switch (token.type) {
                 .xml_declaration => {
@@ -324,6 +476,7 @@ pub const Reader = struct {
                 },
                 .element_open => {
                     if (self.depth <= 1) {
+                        self.stanza_header = null;
                         // Every root or top-level stanza starts a new item.
                         // Reset by depth even for a rejected root; the stream
                         // root name and namespace context remain in ns_arena.
@@ -409,6 +562,7 @@ pub const Reader = struct {
                         return Event{ .stream_open = elem };
                     }
 
+                    if (self.depth == 2) self.stanza_header = StanzaHeader.fromElement(elem);
                     return Event{ .element_start = elem };
                 },
                 .element_self_close => {
@@ -436,32 +590,7 @@ pub const Reader = struct {
                     self.pending_scope_pop = true;
                     return Event{ .element_start = elem };
                 },
-                .element_close => {
-                    // The close must match the innermost open element: a
-                    // stray or mismatched close would otherwise desync depth
-                    // and defeat the per-stanza arena reset (S11).
-                    if (self.elem_depth == 0 or
-                        !std.mem.eql(u8, self.elem_names[self.elem_depth - 1], token.name))
-                    {
-                        return error.MismatchedCloseTag;
-                    }
-                    self.elem_depth -= 1;
-                    self.depth -= 1;
-                    // Pop the ns scope mark: any prefix bound inside this
-                    // element's tag disappears with the element.
-                    self.popScope();
-
-                    // Stream close: the validated root close (the name check
-                    // above matched elem_names[0]). Detected by closing the
-                    // root while a stream is open, not by the literal prefix,
-                    // so a differently-prefixed stream root closes cleanly (S27).
-                    if (self.elem_depth == 0 and self.stream_opened) {
-                        self.stream_opened = false;
-                        return Event.stream_close;
-                    }
-
-                    return Event{ .element_end = try self.arenaDupe(token.name) };
-                },
+                .element_close => return try self.closeElement(token.name),
                 .text => {
                     if (token.name.len > 0) {
                         if (self.depth >= 2) {
@@ -476,6 +605,19 @@ pub const Reader = struct {
                 .eof => return null,
             }
         }
+    }
+
+    fn closeElement(self: *Reader, name: []const u8) !Event {
+        if (self.elem_depth == 0 or !std.mem.eql(u8, self.elem_names[self.elem_depth - 1], name))
+            return error.MismatchedCloseTag;
+        self.elem_depth -= 1;
+        self.depth -= 1;
+        self.popScope();
+        if (self.elem_depth == 0 and self.stream_opened) {
+            self.stream_opened = false;
+            return .stream_close;
+        }
+        return .{ .element_end = try self.arenaDupe(name) };
     }
 
     /// Get the current stanza depth (0 = stream level, 1 = stanza level, 2+ = inside stanza)
@@ -545,6 +687,8 @@ pub const Reader = struct {
     /// Clears both the Reader state and the underlying Scanner so a fresh
     /// XML stream can be parsed from scratch.
     pub fn reset(self: *Reader) void {
+        self.freeDiscardNames();
+        self.stanza_header = null;
         self.depth = 0;
         self.elem_depth = 0;
         self.stream_opened = false;
@@ -1262,6 +1406,85 @@ test "reader: arena stays bounded over 200k stanzas on a long-lived stream (S11)
 fn drainAll(reader: *Reader, input: []const u8) !void {
     var pos: usize = 0;
     while (try reader.next(input, &pos)) |_| {}
+}
+
+test "large stanza refusal: a text run over the token cap leaves the next raw item intact" {
+    const alloc = std.testing.allocator;
+    var reader = Reader.init(alloc);
+    defer reader.deinit();
+    reader.setRawItemCapture(true);
+    try drainAll(&reader, "<s:stream xmlns:s='http://etherx.jabber.org/streams'>");
+    reader.setMaxItemBytes(64);
+    try drainAll(&reader, "<message id='big'><body>");
+    const bytes: [512]u8 = @splat('a');
+    var pos: usize = 0;
+    try std.testing.expectError(error.ItemTooLong, reader.next(&bytes, &pos));
+    try std.testing.expectEqual(@as(usize, 64 - "<message id='big'><body>".len), pos);
+    try reader.beginDiscard(max_ns_depth);
+    try std.testing.expectEqual(.need_more, try reader.discard(&bytes, &pos, max_ns_depth));
+    const memory = reader.scan.memoryBytes();
+    for (0..1100) |_| {
+        pos = 0;
+        try std.testing.expectEqual(.need_more, try reader.discard(&bytes, &pos, max_ns_depth));
+        try std.testing.expectEqual(memory, reader.scan.memoryBytes());
+    }
+    const suffix = "</body><extra a='&amp;'/></message><presence id=\"next\"/>";
+    for (suffix, 0..) |byte, i| {
+        pos = 0;
+        const result = try reader.discard(&.{byte}, &pos, max_ns_depth);
+        if (result == .done) {
+            try std.testing.expectEqualStrings("<presence id=\"next\"/>", suffix[i + 1 ..]);
+            try std.testing.expect(reader.lastRawItem() == null);
+            try drainAll(&reader, suffix[i + 1 ..]);
+            try std.testing.expectEqualStrings(suffix[i + 1 ..], reader.lastRawItem().?);
+            return;
+        }
+        try std.testing.expectEqual(DiscardResult.need_more, result);
+    }
+    return error.DiscardDidNotFinish;
+}
+
+test "large stanza refusal: memory-cap transition replays a structural token" {
+    var reader = Reader.init(std.testing.allocator);
+    defer reader.deinit();
+    try drainAll(&reader, "<s:stream xmlns:s='http://etherx.jabber.org/streams'><iq><a>");
+    reader.item_memory_base = 0;
+    reader.setMaxItemMemory(0);
+    const wire = "</a></iq>";
+    var pos: usize = 0;
+    try std.testing.expectError(error.ItemTooLong, reader.next(wire, &pos));
+    try reader.beginDiscard(max_ns_depth);
+    try std.testing.expectEqual(.done, try reader.discard(wire, &pos, max_ns_depth));
+    try std.testing.expectEqual(wire.len, pos);
+    reader.setMaxItemBytes(max_item_bytes_authenticated);
+    try drainAll(&reader, "<presence/>");
+}
+
+test "large stanza refusal: discard distinguishes malformed, resource and byte limits" {
+    for ([_][]const u8{ "</wrong>", "<a key=no>", "<a><b>" }) |wire| {
+        var reader = Reader.init(std.testing.allocator);
+        defer reader.deinit();
+        try drainAll(&reader, "<s:stream xmlns:s='http://etherx.jabber.org/streams'><iq>");
+        try reader.beginDiscard(3);
+        const err: anyerror = if (wire[1] == '/') error.MismatchedCloseTag else if (wire[2] == ' ')
+            error.InvalidName
+        else
+            error.TooDeep;
+        var pos: usize = 0;
+        try std.testing.expectError(err, reader.discard(wire, &pos, 3));
+    }
+    var reader = Reader.init(std.testing.allocator);
+    defer reader.deinit();
+    try drainAll(&reader, "<s:stream xmlns:s='http://etherx.jabber.org/streams'><iq>");
+    try reader.beginDiscard(max_ns_depth);
+    const bytes: [8192]u8 = @splat('x');
+    for (0..scanner.max_discard_bytes / bytes.len) |_| {
+        var pos: usize = 0;
+        try std.testing.expectEqual(.need_more, try reader.discard(&bytes, &pos, max_ns_depth));
+    }
+    var pos: usize = 0;
+    try std.testing.expectEqual(.limit, try reader.discard("x", &pos, max_ns_depth));
+    try std.testing.expectEqual(@as(usize, 0), pos);
 }
 
 test "reader: c2s stream close after stanzas still matches the root name (S11)" {
