@@ -311,6 +311,16 @@ pub fn processInboundEvent(daemon: *S2sDaemon, session: *S2sSession, reader: *Xm
                 initiateDialbackCallback(daemon, batch, session);
                 return;
             }
+            // A verify close with the capture still pending answered
+            // nothing: key text would have arrived before the close and
+            // answered through the text path, so what is left is an empty
+            // or abandoned verify. db:verify carries no children, so no
+            // other close can interpose, and the capture must not survive
+            // to be completed by text that belongs to a later item.
+            if (session.db_verify_pending) {
+                session.db_verify_pending = false;
+                return;
+            }
         },
         .text => |text_content| processInboundText(daemon, session, text_content, batch),
     }
@@ -557,9 +567,6 @@ fn answerInboundDbVerify(
     text_content: []const u8,
     batch: *ChangeList,
 ) void {
-    // Key text is the acceptance point: the exchange actually advanced,
-    // so the deadline renews here rather than at the bare element.
-    if (!daemon.touchInboundDeadline(batch, session)) return;
     const from = session.getDbVerifyFrom();
     const to = session.getDbVerifyTo();
     const verify_id = session.getDbVerifyId();
@@ -603,6 +610,10 @@ fn answerInboundDbVerify(
         failInboundQueueWrite(daemon, session, batch, "db:verify response");
         return;
     };
+    // The verdict is queued: the exchange actually advanced, so the
+    // deadline renews here. A request rejected without an answer, and
+    // text that never becomes one, earns nothing.
+    if (!daemon.touchInboundDeadline(batch, session)) return;
     session.db_verify_pending = false;
     if (valid) {
         log.info("dialback verify: valid key from {s} for stream {s}", .{ from, verify_id });
@@ -4562,6 +4573,44 @@ test "S2sDaemon: an empty db:verify element does not refresh the lifecycle deadl
     for (cl.slice()) |ev| {
         try std.testing.expect(!(ev.filter == std.c.EVFILT.TIMER and ev.ident == 4246));
     }
+}
+
+test "S2sDaemon: an empty db:verify abandons its capture at the close" {
+    // Both empty spellings close without key text: the capture must end
+    // there, or text belonging to a later unrelated item completes it and
+    // earns a verdict for a key it never carried.
+    const alloc = std.testing.allocator;
+    var daemon = try S2sDaemon.init(alloc, "us.example");
+    defer daemon.deinit();
+
+    const in1 = try makeTestInbound(alloc, &daemon, 1);
+    defer posix.close(in1.peer_fd);
+    in1.session.stream.state = .features_auth;
+
+    var scratch: [16]posix.Kevent = undefined;
+    var cl = ChangeList.init(&scratch);
+
+    // Self-closing spelling: the capture opens and the close abandons it.
+    dispatchDbVerify(&daemon, in1.session, &cl);
+    try std.testing.expect(in1.session.db_verify_pending);
+    processInboundEvent(&daemon, in1.session, daemon.readers[1].?, .{ .element_end = "db:verify" }, &cl);
+    try std.testing.expect(!in1.session.db_verify_pending);
+
+    // Text arriving now belongs to something else: no verdict is built,
+    // no capture completes, the session is unanswered.
+    cl.reset();
+    processInboundEvent(&daemon, in1.session, daemon.readers[1].?, .{ .text = "stray" }, &cl);
+    try std.testing.expect(!in1.session.db_verify_pending);
+    if (daemon.getInbound(1)) |s| _ = try s.flushWrite();
+    var rbuf: [1024]u8 = undefined;
+    const resp = rbuf[0..drainPeer(in1.peer_fd, &rbuf)];
+    try std.testing.expect(std.mem.indexOf(u8, resp, "db:verify") == null);
+
+    // Paired spelling behaves the same: open, close empty, capture gone.
+    dispatchDbVerify(&daemon, in1.session, &cl);
+    try std.testing.expect(in1.session.db_verify_pending);
+    processInboundEvent(&daemon, in1.session, daemon.readers[1].?, .{ .element_end = "db:verify" }, &cl);
+    try std.testing.expect(!in1.session.db_verify_pending);
 }
 
 test "S2sDaemon: db:verify key text refreshes the lifecycle deadline at the answer" {
