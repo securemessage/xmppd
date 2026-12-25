@@ -596,7 +596,7 @@ pub const Server = struct {
         errdefer allocator.free(slot_gen);
         @memset(slot_gen, 1);
 
-        const loop = try EventLoop.init(allocator, 256);
+        const loop = try EventLoop.initWithArmBacklog(allocator, 256, CHANGE_BUF_SIZE);
         errdefer {
             var l = loop;
             l.deinit();
@@ -667,7 +667,7 @@ pub const Server = struct {
         errdefer allocator.free(slot_gen);
         @memset(slot_gen, 1);
 
-        const loop = try EventLoop.init(allocator, 256);
+        const loop = try EventLoop.initWithArmBacklog(allocator, 256, CHANGE_BUF_SIZE);
         errdefer {
             var l = loop;
             l.deinit();
@@ -1270,7 +1270,10 @@ pub const Server = struct {
             // reference an fd purged by a same-iteration close.
             changes.assertNoPurgedEntries();
             const staged_changes = changes.count();
-            const events = try self.loop.submitAndPoll(changes.slice(), null);
+            // The wait ceiling comes from the paced re-arm debts: nothing
+            // else in the kernel wakes an idle loop for them, and a null
+            // timeout is an indefinite sleep.
+            const events = try self.loop.submitAndPoll(changes.slice(), self.pacedRearmWaitMs());
             changes.reset();
 
             // M1: time event processing only, not the blocked kevent wait.
@@ -1622,6 +1625,32 @@ pub const Server = struct {
                 self.stale_token_skips += 1;
             }
         }
+    }
+
+    /// The longest the next poll may sleep given the paced re-arm debts:
+    /// zero when one is already due (or an un-paced full-batch arm is
+    /// owed), the delta to the nearest one otherwise, null when none
+    /// exists. Kernel timers wake the loop themselves, but a paced debt
+    /// exists precisely because no kernel timer does, so an idle loop
+    /// would never settle it without contributing to the wait.
+    fn pacedRearmWaitMs(self: *const Server) ?u32 {
+        const now = monotonicMs();
+        if (self.sm_expiry_pending and self.sm_expiry_arm_retry_after_ms == 0) return 0;
+        var wait: ?u32 = null;
+        const stamps = [4]i64{
+            self.sm_expiry_arm_retry_after_ms,
+            self.auth_reconnect_arm_retry_after_ms,
+            self.s2s_reconnect_arm_retry_after_ms,
+            self.offline_retry_arm_retry_after_ms,
+        };
+        for (stamps) |stamp| {
+            if (stamp == 0) continue;
+            const delta = stamp - now;
+            if (delta <= 0) return 0;
+            const ms: u32 = @intCast(@min(delta, std.math.maxInt(u32)));
+            if (wait == null or ms < wait.?) wait = ms;
+        }
+        return wait;
     }
 
     /// A kernel-rejected timer arm is not elapsed time: the timer the
@@ -5400,6 +5429,23 @@ test "Server: an arm-failure receipt never fires the owner early" {
     try server.init("localhost", "127.0.0.1", 0, std.testing.allocator);
     defer server.deinit();
 
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    // Cwd-relative so the path fits sun_path however deep the checkout is.
+    var sock_buf: [std.fs.max_path_bytes]u8 = undefined;
+    const sock_path = try std.fmt.bufPrint(&sock_buf, ".zig-cache/tmp/{s}/auth.sock", .{&tmp.sub_path});
+
+    // The listener is what makes the assertion distinguishing: were the
+    // receipt treated as a fire, the reconnect would run and the link
+    // would come up. With the interception it must not even try. The path
+    // is configured without a live link, exactly the state a rejected
+    // re-arm receipt arrives in.
+    var listener = try TestIpcListener.init(sock_path);
+    defer listener.deinit();
+    @memcpy(server.auth_ipc_path_buf[0..sock_path.len], sock_path);
+    server.auth_ipc_path_len = sock_path.len;
+    try std.testing.expect(!server.ipc.connected);
+
     var change_buf: [4]posix.Kevent = undefined;
     var changes = ChangeList.init(&change_buf);
 
@@ -5457,6 +5503,43 @@ test "Server: S10 a reconnect owed by a full batch still gets its timer" {
         timer_found = true;
     }
     try std.testing.expect(timer_found);
+}
+
+test "Server: a paced re-arm debt bounds the idle poll wait" {
+    // The debts exist precisely because no kernel timer does: an idle
+    // loop polling null would never wake to settle them. The wait ceiling
+    // is the delta to the nearest stamp, zero once one is due, and null
+    // only when nothing is owed.
+    var server: Server = undefined;
+    try server.init("localhost", "127.0.0.1", 0, std.testing.allocator);
+    defer server.deinit();
+
+    try std.testing.expectEqual(@as(?u32, null), server.pacedRearmWaitMs());
+
+    const now = monotonicMs();
+    server.auth_reconnect_pending = true;
+    server.auth_reconnect_arm_retry_after_ms = now + 900;
+    const wait1 = server.pacedRearmWaitMs().?;
+    try std.testing.expect(wait1 > 0 and wait1 <= 900);
+
+    // The nearest debt wins.
+    server.offline_retry_pending = true;
+    server.offline_retry_arm_retry_after_ms = now + 300;
+    const wait2 = server.pacedRearmWaitMs().?;
+    try std.testing.expect(wait2 > 0 and wait2 <= 300);
+
+    // A due debt is a zero wait, never a sleep.
+    server.s2s_reconnect_pending = true;
+    server.s2s_reconnect_arm_retry_after_ms = now - 1;
+    try std.testing.expectEqual(@as(?u32, 0), server.pacedRearmWaitMs());
+
+    // An un-paced full-batch wheel debt is owed immediately.
+    server.s2s_reconnect_arm_retry_after_ms = 0;
+    server.auth_reconnect_arm_retry_after_ms = 0;
+    server.offline_retry_arm_retry_after_ms = 0;
+    server.sm_expiry_pending = true;
+    server.sm_expiry_arm_retry_after_ms = 0;
+    try std.testing.expectEqual(@as(?u32, 0), server.pacedRearmWaitMs());
 }
 
 test "Server: S10 a reconnect that cannot arm reads drops the link and owes a retry" {
