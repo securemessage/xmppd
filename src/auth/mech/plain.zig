@@ -1103,6 +1103,45 @@ test "AuthHandler: a locked IdP alias gets the wrong-password reply" {
     try std.testing.expectEqual(@as(u32, 2), store.password_calls);
 }
 
+test "AuthHandler: a rate-limited IdP identity gives its alias the wrong-password reply" {
+    const allocator = std.testing.allocator;
+    const client_ip = "10.0.0.2";
+    var store = TestIdpStore{
+        .password_user = "alice@idp.example",
+        .password_secret = "right",
+    };
+    var replies: [2]protocol.Message = undefined;
+    var buf: [64]u8 = undefined;
+    for ([_][]const u8{ "right", "wrong" }, &replies) |password, *reply| {
+        // Each password starts with only the identity's window full.
+        var limiter = try RateLimiter.init(allocator, .{
+            .max_per_account = 1,
+            .max_per_ip = 100,
+            .window_seconds = 120,
+            .lockout_duration = 300,
+            .lockout_threshold = 1,
+            .ip_lockout_threshold = 1,
+        });
+        defer limiter.deinit();
+        var handler = try TestIdpHandler.init(allocator, &store, .{});
+        handler.setRateLimiter(&limiter);
+        defer handler.deinit();
+        try std.testing.expect(handler.policy.admitAccount("alice") == null);
+
+        reply.* = handleSync(
+            &handler,
+            plainRequest(411, client_ip, plainPayload(&buf, "a.smith", password)),
+        ) orelse return error.NoResponse;
+        if (reply.* != .auth_failure) return error.ExpectedAuthFailure;
+        try std.testing.expectEqualStrings("not-authorized", reply.auth_failure.reason);
+        try std.testing.expectEqual(.account_locked, limiter.checkLock("a.smith", ""));
+        try std.testing.expectEqual(.ip_locked, limiter.checkLock("", client_ip));
+        try std.testing.expectEqual(.allowed, limiter.checkLock("alice", ""));
+    }
+    try std.testing.expectEqualDeep(replies[0], replies[1]);
+    try std.testing.expectEqual(@as(u32, 2), store.password_calls);
+}
+
 test "AuthHandler: an alias failure charges the typed name" {
     const allocator = std.testing.allocator;
 

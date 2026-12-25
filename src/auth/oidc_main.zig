@@ -2074,6 +2074,40 @@ test "a rate-limited or locked request is denied before the IdP is asked" {
     try std.testing.expect(fx.daemon.pending.count() <= 2);
 }
 
+test "a full PLAIN account window is denied before the IdP is asked" {
+    const allocator = std.testing.allocator;
+    const port = try refusedPort();
+    var url_buf: [128]u8 = undefined;
+    const url = try std.fmt.bufPrint(&url_buf, "https://127.0.0.1:{d}/token", .{port});
+
+    var fx: DaemonFixture = undefined;
+    try fx.init(allocator, url, null, null, .{
+        .max_per_account = 1,
+        .max_per_ip = 100,
+        .window_seconds = 120,
+    }, .{
+        .threads = 1,
+        .max_outstanding = 8,
+        .connect_timeout_ms = 500,
+        .timeout_ms = 2000,
+    });
+    defer fx.deinit(allocator);
+
+    // Fill the account window without using the IP window or the exchange pool.
+    try std.testing.expect(fx.handler.policy.admitAccount("alice") == null);
+    var client = try connectClient(allocator, &fx);
+    defer client.close();
+
+    const m = plainAuth(1, "alice", "pw", "10.0.0.5");
+    defer allocator.free(m.auth_request.payload);
+    try client.send(m);
+    const reply = (try client.nextReplyPumped(&fx.daemon, 512)) orelse return error.NoReply;
+    if (reply != .auth_failure) return error.ExpectedAuthFailure;
+    try std.testing.expectEqual(@as(u32, 1), reply.auth_failure.conn_id);
+    try std.testing.expectEqualStrings("policy-violation", reply.auth_failure.reason);
+    try std.testing.expectEqual(@as(usize, 0), fx.daemon.pool.exchanges_run.load(.monotonic));
+}
+
 test "admission is charged at dispatch; the replay does not charge again" {
     const allocator = std.testing.allocator;
     var tmp = std.testing.tmpDir(.{});
