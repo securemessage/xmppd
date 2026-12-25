@@ -22,6 +22,10 @@
 #                  silent drops rework: dir_entries[256] + reply builders)
 #   muc.handler.handleMucGroupchat +32 2e67b8b (S32 mints a stanza id into
 #                  sid_buf[32] for id-less groupchat), +32 8b91874 (R5)
+#   main.main +64 / main.workerThread +64 PR #136 round 4: Server-embedded
+#     arm-rejection pacing state (per-timer monotonic re-arm stamps); the
+#     functions themselves were shrunk back under their caps by extracting
+#     the timer dispatch helper and the iteration tail drain.
 #   C2 merge: Connection's 16 KiB outbox ring backing moved to a lazy heap
 #     block (ensureWriteBuf), so by-value Connection frames shrank ~16 KiB
 #     per slot and Session.init fell under the 16 KiB threshold entirely;
@@ -76,8 +80,8 @@
 archive_queue.ArchiveWriteQueue.init	186000
 c2s.lifecycle.acceptConnections	17312
 listener.Listener.accept	25952
-main.main	983144
-main.workerThread	402976
+main.main	983208
+main.workerThread	403040
 muc.fanout.longestEncodedRealJid	212224
 muc.handler.handleMucDiscoItems	179040
 muc.handler.handleMucGroupchat	17048

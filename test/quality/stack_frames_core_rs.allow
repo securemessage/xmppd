@@ -15,6 +15,9 @@
 #   worker.Server.dispatchEvents +112 M1 merge a56c464 (363da75 SIGUSR1
 #                  metrics dump branch)
 #   worker.Server.run +32 M1 merge a56c464 (363da75 iter_timer + dump args)
+#   main.main +128 PR #136 round 4: Server-embedded arm-rejection pacing
+#     state as in the Debug lane; dispatchEvents itself was shrunk back to
+#     its cap by extracting the timer dispatch helper.
 #   main.main -192 Q1 203a49b (pre-rebase fc7d7de): -Dallocator default c
 #                  lands an empty TrivialRoot where the DebugAllocator sat
 #   worker.worker.Server.dispatchEvents -32256 C2 9799e21: dirty-list
@@ -54,7 +57,7 @@
 #       event loop, not just at startup, so this is not startup state and is
 #       not justified as such; the cap is the exact measurement with no
 #       headroom, and further growth is flagged.
-main.main	980760
+main.main	980888
 muc.fanout.longestEncodedRealJid	210536
 muc.handler.handleMucDiscoItems	175928
 worker.worker.Server.dispatchEvents	39672
