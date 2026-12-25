@@ -1398,70 +1398,121 @@ pub const S2sDaemon = struct {
     /// lifetime ends while its re-arm is still pacing bounces at the cap,
     /// not a pace interval late. The nearest outstanding debt is published
     /// for the poll timeout, because an idle loop must still wake for it.
+    /// One conn's retry-backoff re-arm debt for the sweep: re-stage it
+    /// when the pace ripens inside the queue's remaining lifetime, publish
+    /// the cap-clipped wake while it paces, and report true when the queue
+    /// is already past its lifetime and owed to the failure path.
+    fn sweepRetryRearm(
+        batch: *ChangeList,
+        conn: *OutboundConnection,
+        now: i64,
+        next_due: *i64,
+    ) bool {
+        if (conn.retry_rearm_after_ms == 0 or conn.retry_ident == 0) return false;
+        const remaining = QUEUE_LIFETIME_MS - (now - conn.queue_started_ms);
+        if (remaining <= 0) {
+            conn.retry_rearm_after_ms = 0;
+            conn.retry_ident = 0;
+            return true;
+        }
+        if (now < conn.retry_rearm_after_ms) {
+            // The wake is the earlier of the pace and the cap: the
+            // conn bounces at the cap even while its re-arm is still
+            // pacing, so publishing the pace alone would bounce the
+            // queue the difference late.
+            const cap_at = conn.queue_started_ms + QUEUE_LIFETIME_MS;
+            const wake = @min(conn.retry_rearm_after_ms, cap_at);
+            if (next_due.* == 0 or wake < next_due.*) next_due.* = wake;
+            return false;
+        }
+        const delay: u32 = @intCast(@min(@as(i64, conn.retry_delay_ms), remaining));
+        batch.addTimer(conn.retry_ident, delay, true, 0) catch {
+            if (next_due.* == 0 or conn.retry_rearm_after_ms < next_due.*) {
+                next_due.* = conn.retry_rearm_after_ms;
+            }
+            return false;
+        };
+        conn.retry_rearm_after_ms = 0;
+        log.warn("outbound {s}: retry backoff re-armed after kernel rejected its arm", .{conn.remote_domain});
+        return false;
+    }
+
     pub fn sweepRetryRearms(self: *S2sDaemon, batch: *ChangeList) void {
         const now = self.now_ms();
         var next_due: i64 = 0;
+        var doomed: [64]*OutboundConnection = undefined;
+        var doomed_len: usize = 0;
         var it = self.pool.connections.valueIterator();
         while (it.next()) |conn_ptr| {
             const conn = conn_ptr.*;
-            if (conn.retry_rearm_after_ms == 0 or conn.retry_ident == 0) continue;
-            const remaining = QUEUE_LIFETIME_MS - (now - conn.queue_started_ms);
-            if (remaining <= 0) {
-                conn.retry_rearm_after_ms = 0;
-                conn.retry_ident = 0;
-                self.failOutboundInitiation(batch, conn, "remote-server-timeout");
-                continue;
+            if (!sweepRetryRearm(batch, conn, now, &next_due)) continue;
+            // destroyOutbound removes the conn from the map under
+            // iteration, so the failure waits for the loop to finish.
+            // Past the collection bound the conn keeps its cleared
+            // debt and the next pass fails it instead.
+            if (doomed_len < doomed.len) {
+                doomed[doomed_len] = conn;
+                doomed_len += 1;
             }
-            if (now < conn.retry_rearm_after_ms) {
-                if (next_due == 0 or conn.retry_rearm_after_ms < next_due) {
-                    next_due = conn.retry_rearm_after_ms;
-                }
-                continue;
-            }
-            const delay: u32 = @intCast(@min(@as(i64, conn.retry_delay_ms), remaining));
-            batch.addTimer(conn.retry_ident, delay, true, 0) catch {
-                if (next_due == 0 or conn.retry_rearm_after_ms < next_due) {
-                    next_due = conn.retry_rearm_after_ms;
-                }
-                continue;
-            };
-            conn.retry_rearm_after_ms = 0;
-            log.warn("outbound {s}: retry backoff re-armed after kernel rejected its arm", .{conn.remote_domain});
+        }
+        for (doomed[0..doomed_len]) |conn| {
+            self.failOutboundInitiation(batch, conn, "remote-server-timeout");
         }
         var it2 = self.pool.connections.valueIterator();
         while (it2.next()) |conn_ptr| {
-            const conn = conn_ptr.*;
-            if (conn.negotiation_rearm_after_ms == 0 or conn.negotiation_ident == 0) continue;
-            if (!conn.tls_pool_inflight) {
-                conn.negotiation_rearm_after_ms = 0;
-                continue;
-            }
-            // The window decides before the pace does: a conn already past
-            // the cap has nothing to re-arm for, and owing the debt until
-            // the pace elapsed would bounce its queue a full interval late.
-            if (negotiationWindowMs(conn, now)) |window| {
-                if (now < conn.negotiation_rearm_after_ms) {
-                    if (next_due == 0 or conn.negotiation_rearm_after_ms < next_due) {
-                        next_due = conn.negotiation_rearm_after_ms;
-                    }
-                    continue;
-                }
-                batch.addTimer(conn.negotiation_ident, window, true, 0) catch {
-                    if (next_due == 0 or conn.negotiation_rearm_after_ms < next_due) {
-                        next_due = conn.negotiation_rearm_after_ms;
-                    }
-                    continue;
-                };
-                conn.negotiation_refresh_pass = self.pass_seq;
-                conn.negotiation_rearm_after_ms = 0;
-                log.warn("outbound {s}: negotiation watchdog re-armed after kernel rejected its arm", .{conn.remote_domain});
-                continue;
-            }
+            self.sweepNegotiationRearm(batch, conn_ptr.*, now, &next_due);
+        }
+        self.next_rearm_due_ms = next_due;
+    }
+
+    /// One conn's negotiation re-arm debt for the sweep: clear it when the
+    /// pool handoff ended, re-stage it when the pace ripens inside the
+    /// window, bounce the queue when the window is gone, and publish the
+    /// earliest wake either way.
+    fn sweepNegotiationRearm(
+        self: *S2sDaemon,
+        batch: *ChangeList,
+        conn: *OutboundConnection,
+        now: i64,
+        next_due: *i64,
+    ) void {
+        if (conn.negotiation_rearm_after_ms == 0 or conn.negotiation_ident == 0) return;
+        if (!conn.tls_pool_inflight) {
+            conn.negotiation_rearm_after_ms = 0;
+            return;
+        }
+        // The window decides before the pace does: a conn already past
+        // the cap has nothing to re-arm for, and owing the debt until
+        // the pace elapsed would bounce its queue a full interval late.
+        const window = negotiationWindowMs(conn, now) orelse {
             conn.negotiation_rearm_after_ms = 0;
             conn.negotiation_ident = 0;
             markInflightQueueExpired(self, batch, conn);
+            return;
+        };
+        if (now < conn.negotiation_rearm_after_ms) {
+            // The cap decides at its own time even while the pace
+            // is unripe: the wake is the earlier of the two, or
+            // the bounce lands the difference late.
+            var wake = conn.negotiation_rearm_after_ms;
+            if (conn.negotiation_started_ms != 0) {
+                wake = @min(wake, conn.negotiation_started_ms + NEGOTIATION_CAP_MS);
+            }
+            if (conn.queue_started_ms != 0) {
+                wake = @min(wake, conn.queue_started_ms + QUEUE_LIFETIME_MS);
+            }
+            if (next_due.* == 0 or wake < next_due.*) next_due.* = wake;
+            return;
         }
-        self.next_rearm_due_ms = next_due;
+        batch.addTimer(conn.negotiation_ident, window, true, 0) catch {
+            if (next_due.* == 0 or conn.negotiation_rearm_after_ms < next_due.*) {
+                next_due.* = conn.negotiation_rearm_after_ms;
+            }
+            return;
+        };
+        conn.negotiation_refresh_pass = self.pass_seq;
+        conn.negotiation_rearm_after_ms = 0;
+        log.warn("outbound {s}: negotiation watchdog re-armed after kernel rejected its arm", .{conn.remote_domain});
     }
 
     /// Flush queued stanzas on an established outbound connection.
@@ -2033,9 +2084,15 @@ pub fn runLoopPass(daemon: *S2sDaemon, loop: *EventLoop, batch: *ChangeList) voi
         daemon.ipc_write_arm_retry = false;
         daemon.rearmIpcWrites(batch);
     }
-    daemon.sweepRetryRearms(batch);
 
     for (events) |ev| dispatchLoopEvent(daemon, batch, ev);
+
+    // The sweep runs after dispatch, not before it: a rejection receipt
+    // delivered this pass creates its paced debt in dispatch, and only a
+    // sweep ordered behind that can publish the wake the next poll needs.
+    // Ordered ahead it would publish an empty deadline, and an idle loop
+    // would sleep indefinitely with the debt unstaged and unpublished.
+    daemon.sweepRetryRearms(batch);
 }
 
 fn dispatchLoopEvent(daemon: *S2sDaemon, batch: *ChangeList, ev: event_loop_mod.Event) void {
@@ -3025,6 +3082,109 @@ test "S2sDaemon: a permanent resolution failure bounces at once" {
 
     try expectInitiationFailure(&daemon, rig, "to='them.example'", "remote-server-not-found", "remote-server-not-found");
     try std.testing.expect(daemon.pool.connections.get("them.example") == null);
+}
+
+test "S2sDaemon: the published wake never sits later than the nearest cap" {
+    // The pace on a re-arm debt can outlive the queue lifetime: a debt
+    // stamped late in the window is still pacing when the cap arrives.
+    // Publishing only the debt's own due would sleep the daemon past the
+    // cap, so the sweep clips the wake at the cap instead.
+    const alloc = std.testing.allocator;
+    var daemon = try S2sDaemon.init(alloc, "us.example");
+    defer daemon.deinit();
+    daemon.bindResolver();
+    daemon.now_ms = testNowMs;
+    test_now_ms.store(1_000_000, .monotonic);
+    makeBufferOnlyClient(&daemon, alloc);
+
+    const dead = try nsFixtureSocket();
+    defer posix.close(dead.fd);
+    daemon.resolver.setServer(try std.net.Address.parseIp("127.0.0.1", dead.port));
+
+    const rig = try makeVerifyRig(alloc, &daemon, "them.example");
+    defer posix.close(rig.submitter_peer);
+    defer posix.close(rig.other_peer);
+
+    var scratch: [16]posix.Kevent = undefined;
+    var cl = ChangeList.init(&scratch);
+    daemon.deliverResolution(&cl, rig.conn, .failed, null);
+    try std.testing.expect(rig.conn.retry_ident != 0);
+    rig.conn.queue_started_ms = daemon.now_ms();
+
+    // An unripe debt deep inside the window publishes its own due.
+    rig.conn.retry_rearm_after_ms = daemon.now_ms() + 30_000;
+    cl.reset();
+    daemon.sweepRetryRearms(&cl);
+    try std.testing.expectEqual(daemon.now_ms() + 30_000, daemon.next_rearm_due_ms);
+
+    // The same debt paced past the cap publishes the cap instead: the
+    // queue bounces at its lifetime even while the pace is unripe.
+    const near_cap = 1_000_000 + QUEUE_LIFETIME_MS - 500;
+    test_now_ms.store(near_cap, .monotonic);
+    rig.conn.retry_rearm_after_ms = near_cap + 1_000;
+    cl.reset();
+    daemon.next_rearm_due_ms = 0;
+    daemon.sweepRetryRearms(&cl);
+    try std.testing.expectEqual(
+        rig.conn.queue_started_ms + QUEUE_LIFETIME_MS,
+        daemon.next_rearm_due_ms,
+    );
+}
+
+test "S2sDaemon: a rejected backoff arm in a production pass publishes its wake" {
+    // Drives runLoopPass itself: the kernel rejection is real (negative
+    // timer data is EINVAL), the receipt is dispatched inside the pass,
+    // and the sweep ordered behind dispatch must publish the wake the
+    // next poll needs. The pre-reorder pass ran the sweep first and
+    // published nothing, stranding an idle daemon until unrelated traffic.
+    const alloc = std.testing.allocator;
+    var daemon = try S2sDaemon.init(alloc, "us.example");
+    defer daemon.deinit();
+    daemon.bindResolver();
+    daemon.now_ms = testNowMs;
+    test_now_ms.store(1_000_000, .monotonic);
+    makeBufferOnlyClient(&daemon, alloc);
+
+    const dead = try nsFixtureSocket();
+    defer posix.close(dead.fd);
+    daemon.resolver.setServer(try std.net.Address.parseIp("127.0.0.1", dead.port));
+
+    const rig = try makeVerifyRig(alloc, &daemon, "them.example");
+    defer posix.close(rig.submitter_peer);
+    defer posix.close(rig.other_peer);
+
+    var scratch: [16]posix.Kevent = undefined;
+    var cl = ChangeList.init(&scratch);
+    daemon.deliverResolution(&cl, rig.conn, .failed, null);
+    const ident = rig.conn.retry_ident;
+    try std.testing.expect(ident != 0);
+
+    var loop = try EventLoop.init(alloc, 8);
+    defer loop.deinit();
+    daemon.event_loop = &loop;
+    defer daemon.event_loop = null;
+
+    // The bad arm stands in for the backoff arm the kernel refuses: same
+    // ident, negative data, rejected synchronously with EINVAL.
+    cl.reset();
+    cl.buf[0] = posix.Kevent{
+        .ident = ident,
+        .filter = std.c.EVFILT.TIMER,
+        .flags = std.c.EV.ADD | std.c.EV.ONESHOT,
+        .fflags = 0,
+        .data = -1,
+        .udata = 0,
+    };
+    cl.len = 1;
+
+    try std.testing.expectEqual(@as(i64, 0), daemon.next_rearm_due_ms);
+    runLoopPass(&daemon, &loop, &cl);
+
+    // The debt exists and the pass published it: an idle daemon now wakes
+    // for the paced re-arm instead of sleeping past it.
+    try std.testing.expect(rig.conn.retry_rearm_after_ms != 0);
+    try std.testing.expect(daemon.next_rearm_due_ms != 0);
+    try std.testing.expect(pollWaitMs(&daemon) != null);
 }
 
 pub var test_now_ms = std.atomic.Value(i64).init(0);
