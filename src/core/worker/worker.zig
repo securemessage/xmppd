@@ -1734,6 +1734,12 @@ pub const Server = struct {
             };
             self.sm_expiry_armed = false;
         }
+        // An empty wheel owes no re-arm no matter what the kernel did to
+        // the last one: the debt exists to restore a timer the wheel
+        // needs, and a wheel with no entries needs none. Keeping the stamp
+        // would hold the poll at zero time past the pace with nothing to
+        // ever settle it.
+        self.sm_expiry_arm_retry_after_ms = 0;
         self.sm_expiry_pending = false;
     }
 
@@ -5380,6 +5386,28 @@ test "Server: S10 failed reconnect timer staging keeps retries pending" {
     try std.testing.expectEqual(@as(usize, 1), changes.count());
     try std.testing.expect(server.auth_reconnect_pending);
     try std.testing.expect(server.s2s_reconnect_pending);
+}
+
+test "Server: an emptied expiry wheel settles its own re-arm debt" {
+    // The debt exists to restore a timer the wheel needs. Once the wheel
+    // empties there is nothing left to re-arm, and a stamp kept past the
+    // pace would hold the poll at zero time forever with nothing able to
+    // settle it.
+    var server: Server = undefined;
+    try server.init("localhost", "127.0.0.1", 0, std.testing.allocator);
+    defer server.deinit();
+
+    server.sm_expiry_armed = true;
+    server.sm_expiry_pending = true;
+    server.sm_expiry_arm_retry_after_ms = monotonicMs() + 60_000;
+
+    var scratch: [8]posix.Kevent = undefined;
+    var changes = ChangeList.init(&scratch);
+    server.armSmExpiry(&changes);
+
+    try std.testing.expectEqual(@as(i64, 0), server.sm_expiry_arm_retry_after_ms);
+    try std.testing.expect(!server.sm_expiry_pending);
+    try std.testing.expect(!server.sm_expiry_armed);
 }
 
 test "Server: a kernel-rejected timer arm owes a re-arm, never an early fire" {
