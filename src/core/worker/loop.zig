@@ -375,30 +375,31 @@ pub const ChangeList = struct {
         try self.append(ev);
     }
 
-    /// Remove a timer. A same-batch staged arm is cancelled outright:
-    /// pairing the add with a delete would still submit the add when the
-    /// changelist is too full to take the delete, and the owner that
-    /// already cleared its ident would leave a timer nothing ever
-    /// disarms. Only an arm that already went to the kernel needs the
-    /// delete staged.
+    /// Remove a timer. Every staged entry for the ident leaves the batch
+    /// and exactly one delete is appended, so neither a same-batch arm nor
+    /// a refresh of a live kernel timer survives the cancellation.
     pub fn removeTimer(self: *ChangeList, ident: usize) !void {
-        var i = self.len;
-        while (i > 0) {
-            i -= 1;
+        // Every staged entry for the ident leaves the batch, not just the
+        // last one: duplicate adds would otherwise keep the earliest. Then
+        // exactly one delete goes down. The delete is unconditional because
+        // the batch cannot know whether the timer already lives kernel-side
+        // means a cancelled refresh of a live knote must not leave the old
+        // callout firing into an owner that already cleared the ident, and
+        // for a never-armed timer the delete is harmless ENOENT churn the
+        // receipt filter drops. Stripping first guarantees the slot.
+        var i: usize = 0;
+        while (i < self.len) {
             const ev = self.buf[i];
-            if (ev.filter != std.c.EVFILT.TIMER or ev.ident != ident) continue;
-            if (ev.flags & std.c.EV.DELETE != 0) return;
-            if (ev.flags & std.c.EV.ADD != 0) {
-                // Order-preserving removal, the purgeFd compaction rule:
-                // a swap would invert another timer's staged add/delete pair.
+            if (ev.filter == std.c.EVFILT.TIMER and ev.ident == ident) {
                 var dst = i;
-                for (i + 1..self.len) |src| {
-                    self.buf[dst] = self.buf[src];
+                for (i + 1..self.len) |s| {
+                    self.buf[dst] = self.buf[s];
                     dst += 1;
                 }
                 self.len -= 1;
+                continue;
             }
-            return;
+            i += 1;
         }
         try self.append(makeKevent(ident, std.c.EVFILT.TIMER, std.c.EV.DELETE, 0));
     }
@@ -502,6 +503,13 @@ pub const EventLoop = struct {
     event_buf: []posix.Kevent,
     /// Converted events returned to the caller (avoids allocation per poll).
     result_buf: []Event,
+    /// Timer-arm failure receipts that did not fit the batch they were
+    /// generated in. Genuine knote events redeliver when unreported, but a
+    /// receipt is one-shot: dropping it would leave the owner believing in
+    /// a deadline that never armed. They lead the next poll's event buffer,
+    /// so the owner always learns at most one pass late.
+    deferred: []posix.Kevent,
+    deferred_len: usize = 0,
     /// Allocator used for buffer allocation (needed for deinit).
     allocator: std.mem.Allocator,
 
@@ -522,6 +530,10 @@ pub const EventLoop = struct {
         errdefer allocator.free(event_buf);
 
         const result_buf = try allocator.alloc(Event, max_events);
+        errdefer allocator.free(result_buf);
+
+        const deferred = try allocator.alloc(posix.Kevent, max_events);
+        errdefer allocator.free(deferred);
 
         // The self-wake knote lives for the loop's lifetime; EV_CLEAR so a
         // delivered trigger resets state and a fresh trigger refires. Its
@@ -535,6 +547,7 @@ pub const EventLoop = struct {
             .udata = (Token{ .index = 0, .gen = 0, .kind = token_kinds.self_wake }).toUdata(),
         };
         keventctl(kq, &.{add_user}) catch |err| {
+            allocator.free(deferred);
             allocator.free(result_buf);
             allocator.free(event_buf);
             posix.close(kq);
@@ -547,6 +560,7 @@ pub const EventLoop = struct {
             .kq = kq,
             .event_buf = event_buf,
             .result_buf = result_buf,
+            .deferred = deferred,
             .allocator = allocator,
         };
     }
@@ -559,6 +573,7 @@ pub const EventLoop = struct {
         posix.close(self.kq);
         self.allocator.free(self.event_buf);
         self.allocator.free(self.result_buf);
+        self.allocator.free(self.deferred);
         self.* = undefined;
     }
 
@@ -907,11 +922,28 @@ pub const EventLoop = struct {
 
         const timeout_ptr: ?*const posix.timespec = if (timeout) |*t| t else null;
 
-        const count = self.keventHardened(changelist, timeout_ptr) catch |err| {
+        // Deferred arm-failure receipts lead the batch: they already exist
+        // in userspace, so they occupy event capacity ahead of anything the
+        // kernel delivers this pass.
+        var base: usize = 0;
+        if (self.deferred_len > 0) {
+            const n = @min(self.deferred_len, self.event_buf.len);
+            @memcpy(self.event_buf[0..n], self.deferred[0..n]);
+            if (n < self.deferred_len) {
+                std.log.scoped(.xmppd).warn(
+                    "kevent: dropped {d} deferred arm-failure receipts (deferral exceeded one batch)",
+                    .{self.deferred_len - n},
+                );
+            }
+            base = n;
+            self.deferred_len = 0;
+        }
+
+        const count = base + (self.keventHardened(changelist, timeout_ptr, base) catch |err| {
             return switch (err) {
                 error.SystemResources => error.SystemResources,
             };
-        };
+        });
 
         // Convert raw kevents to typed Event union
         for (self.event_buf[0..count], 0..) |kev, i| {
@@ -941,17 +973,29 @@ pub const EventLoop = struct {
     /// batch that big can always fail wholesale and take every timer-arm
     /// receipt with it. The submission chunks at event-buffer capacity
     /// instead, so even the all-changes-fail case leaves room for every
-    /// receipt. Only the last chunk carries the caller's timeout; the
-    /// earlier chunks return at once (their events redeliver regardless,
-    /// since a knote that cannot be reported stays pending).
+    /// receipt. Only the last chunk carries the caller's timeout; every
+    /// earlier chunk is a zero-time poll, because a null timeout is an
+    /// indefinite wait in the kernel, not a nonblocking scan; an idle
+    /// registration chunk would otherwise park the loop with the tail
+    /// unsubmitted and any already-harvested events stuck in userspace.
     fn keventHardened(
         self: *EventLoop,
         changes: []const posix.Kevent,
         timeout_ptr: ?*const posix.timespec,
+        base: usize,
     ) !usize {
-        if (changes.len <= self.event_buf.len) {
-            return self.submitChunk(changes, timeout_ptr, 0);
+        const spare = self.event_buf.len - base;
+        if (changes.len <= spare) {
+            // Deferred receipts leading the buffer are already events, so
+            // the one syscall this batch needs is a zero-time scan, never
+            // a wait that would hold them undispatched.
+            if (base > 0) {
+                const zero_single = posix.timespec{ .sec = 0, .nsec = 0 };
+                return self.submitChunk(changes, &zero_single, base);
+            }
+            return self.submitChunk(changes, timeout_ptr, base);
         }
+        var zero = posix.timespec{ .sec = 0, .nsec = 0 };
         var out: usize = 0;
         var offset: usize = 0;
         while (offset < changes.len) {
@@ -961,10 +1005,17 @@ pub const EventLoop = struct {
             // entry always goes down even at zero spare capacity; its
             // failure then degrades into the isolate path rather than
             // starving the rest of the batch of its arms.
-            const stride = @max(1, @min(self.event_buf.len - out, changes.len - offset));
+            const stride = @max(1, @min(spare - out, changes.len - offset));
             const end = offset + stride;
-            const tmo: ?*const posix.timespec = if (end == changes.len) timeout_ptr else null;
-            out += try self.submitChunk(changes[offset..end], tmo, out);
+            // The caller's timeout bounds the wait for the first event
+            // only: once any earlier scan (or the deferred drain) has
+            // events sitting in userspace, even the tail chunk is a
+            // zero-time poll, because sleeping here would hold them
+            // undispatched for the whole timeout.
+            const harvested = base + out > 0;
+            const is_tail = end == changes.len and !harvested;
+            const tmo: ?*const posix.timespec = if (is_tail) timeout_ptr else &zero;
+            out += try self.submitChunk(changes[offset..end], tmo, base + out);
             offset = end;
         }
         return out;
@@ -982,6 +1033,7 @@ pub const EventLoop = struct {
         const changelist = changes;
         var tmo = timeout_ptr;
         var reissued = false;
+        var zero_reissue = posix.timespec{ .sec = 0, .nsec = 0 };
         while (true) {
             const rc = std.c.kevent(
                 self.kq,
@@ -1000,12 +1052,15 @@ pub const EventLoop = struct {
                     // failure receipt, and erring the call here would stop
                     // the daemon with every owner blind to the arms it lost.
                     if (!reissued) {
-                        // No room for receipts: re-issue once, no timeout,
+                        // No room for receipts: re-issue once with a
+                        // zero-time poll (null would be an indefinite wait
+                        // whenever the failures are not there to report),
                         // so every failed change comes back as an EV_ERROR
-                        // receipt (handled above) instead of erring the call.
+                        // receipt instead of erring the call.
                         logChangeFailure("batch", null, rc);
                         reissued = true;
-                        tmo = null;
+                        zero_reissue = posix.timespec{ .sec = 0, .nsec = 0 };
+                        tmo = &zero_reissue;
                         continue;
                     }
                     return self.isolateBatch(changelist, base);
@@ -1016,8 +1071,12 @@ pub const EventLoop = struct {
     }
 
     /// Drop changelist-failure receipts from the n events a submission
-    /// returned, compacting the survivors down at base; every other event
-    /// passes through untouched. Returns the surviving count.
+    /// returned, compacting the survivors down at base. A still-ready
+    /// level-triggered knote is reported by every intermediate chunk scan
+    /// until its handler consumes it, so a genuine event already harvested
+    /// earlier in this batch is dropped here; EV_ERROR receipts never
+    /// dedupe, since each one is information the owner has no other way
+    /// to learn. Returns the surviving count.
     fn compactReceipts(
         self: *EventLoop,
         changelist: []const posix.Kevent,
@@ -1029,6 +1088,9 @@ pub const EventLoop = struct {
         for (self.event_buf[base..][0..n]) |ev| {
             if (isDroppedReceipt(changelist, ev)) {
                 receipts += 1;
+                continue;
+            }
+            if (ev.flags & std.c.EV.ERROR == 0 and self.alreadyHarvested(ev, base + out)) {
                 continue;
             }
             self.event_buf[base + out] = ev;
@@ -1053,23 +1115,21 @@ pub const EventLoop = struct {
         var isolated: usize = 0;
         var out: usize = 0;
         var none_ptr: [0]posix.Kevent = undefined;
+        var zero = posix.timespec{ .sec = 0, .nsec = 0 };
         for (changelist) |ch| {
             const one = [_]posix.Kevent{ch};
-            const r1 = std.c.kevent(self.kq, &one, 1, &none_ptr, 0, null);
+            const r1 = std.c.kevent(self.kq, &one, 1, &none_ptr, 0, &zero);
             if (posix.errno(r1) == .SUCCESS) continue;
             isolated += 1;
             logChangeFailure("isolated", ch, r1);
             const failed_arm = ch.filter == std.c.EVFILT.TIMER and ch.flags & std.c.EV.ADD != 0;
-            if (failed_arm and base + out < self.event_buf.len) {
-                self.event_buf[base + out] = posix.Kevent{
-                    .ident = ch.ident,
-                    .filter = std.c.EVFILT.TIMER,
-                    .flags = std.c.EV.ERROR,
-                    .fflags = 0,
-                    .data = 0,
-                    .udata = ch.udata,
-                };
-                out += 1;
+            if (failed_arm) {
+                if (base + out < self.event_buf.len) {
+                    self.event_buf[base + out] = armFailureReceipt(ch);
+                    out += 1;
+                } else {
+                    self.deferArmFailure(ch);
+                }
             }
         }
         if (isolated > 0) {
@@ -1079,7 +1139,9 @@ pub const EventLoop = struct {
             );
         }
         // Re-poll with an empty changelist for the actual events; capacity
-        // after the synthesized receipts goes to them.
+        // after the synthesized receipts goes to them. Zero-time like every
+        // recovery scan: a null timeout here is an indefinite wait that
+        // would park any receipts synthesized above in userspace.
         if (base + out >= self.event_buf.len) return out;
         var no_changes: [0]posix.Kevent = undefined;
         const rp = std.c.kevent(
@@ -1088,11 +1150,51 @@ pub const EventLoop = struct {
             0,
             self.event_buf[base + out ..].ptr,
             @intCast(self.event_buf.len - base - out),
-            null,
+            &zero,
         );
         if (posix.errno(rp) != .SUCCESS) return out;
         const rn: usize = @intCast(rp);
         return out + self.compactReceipts(changelist, base + out, rn);
+    }
+
+    /// The one-shot EV_ERROR receipt the owner of a rejected timer arm must
+    /// see, synthesized for an isolated entry the kernel rejected.
+    fn armFailureReceipt(ch: posix.Kevent) posix.Kevent {
+        return posix.Kevent{
+            .ident = ch.ident,
+            .filter = std.c.EVFILT.TIMER,
+            .flags = std.c.EV.ERROR,
+            .fflags = 0,
+            .data = 0,
+            .udata = ch.udata,
+        };
+    }
+
+    /// A rejected arm whose receipt fits nowhere in this batch defers into
+    /// the next one: genuine events redeliver when unreported, but this
+    /// receipt exists only in userspace, so dropping it would strand the
+    /// owner on a deadline that never armed.
+    fn deferArmFailure(self: *EventLoop, ch: posix.Kevent) void {
+        if (self.deferred_len >= self.deferred.len) {
+            std.log.scoped(.xmppd).warn(
+                "kevent: dropped arm-failure receipt for timer {d} (deferral full)",
+                .{ch.ident},
+            );
+            return;
+        }
+        self.deferred[self.deferred_len] = armFailureReceipt(ch);
+        self.deferred_len += 1;
+    }
+
+    /// Whether an identical genuine event was already harvested earlier in
+    /// this batch submission (an earlier chunk's scan, or the deferral
+    /// drain at the front of the buffer).
+    fn alreadyHarvested(self: *EventLoop, ev: posix.Kevent, end: usize) bool {
+        for (self.event_buf[0..end]) |prior| {
+            if (prior.flags & std.c.EV.ERROR != 0) continue;
+            if (prior.ident == ev.ident and prior.filter == ev.filter) return true;
+        }
+        return false;
     }
 
     /// A submission receipt (EV_ERROR for a changelist entry) matches one of
@@ -1879,24 +1981,49 @@ test "ChangeList: purgeFd leaves a staged timer that shares the fd's ident" {
     try std.testing.expectEqual(std.c.EVFILT.TIMER, out[0].filter);
 }
 
-test "ChangeList: removeTimer cancels a staged add outright, even when full" {
+test "ChangeList: removeTimer cancels a staged add and stages exactly one delete, even when full" {
     var scratch: [4]posix.Kevent = undefined;
     var batch = ChangeList.init(&scratch);
 
     try batch.addTimer(42, 5_000, true, 0xD);
-    // Fill the rest of the changelist: a delete would have no room, so
-    // pairing add+delete would submit the ownerless add. True cancellation
-    // needs no slot: the staged add leaves the batch instead.
+    // Fill the rest of the changelist: stripping the add first is what
+    // guarantees the delete a slot even here.
     try batch.addTimer(43, 5_000, true, 0);
     try batch.addTimer(44, 5_000, true, 0);
     try batch.addTimer(45, 5_000, true, 0);
     try std.testing.expectError(error.ChangeListFull, batch.addTimer(46, 5_000, true, 0));
 
     try batch.removeTimer(42);
+    var adds: usize = 0;
+    var deletes: usize = 0;
     for (batch.slice()) |ev| {
-        try std.testing.expect(!(ev.filter == std.c.EVFILT.TIMER and ev.ident == 42));
+        if (ev.filter != std.c.EVFILT.TIMER or ev.ident != 42) continue;
+        if (ev.flags & std.c.EV.ADD != 0) adds += 1;
+        if (ev.flags & std.c.EV.DELETE != 0) deletes += 1;
     }
-    try std.testing.expectEqual(@as(usize, 3), batch.count());
+    try std.testing.expectEqual(@as(usize, 0), adds);
+    try std.testing.expectEqual(@as(usize, 1), deletes);
+    try std.testing.expectEqual(@as(usize, 4), batch.count());
+}
+
+test "ChangeList: removeTimer strips every staged entry for the ident" {
+    var scratch: [8]posix.Kevent = undefined;
+    var batch = ChangeList.init(&scratch);
+
+    // A delete followed by a re-arm leaves two adds in the batch when the
+    // coalescing is bypassed; cancellation must not stop at the last match
+    // and leave the earliest behind.
+    try batch.addTimer(42, 5_000, true, 0);
+    batch.buf[batch.len] = makeKevent(42, std.c.EVFILT.TIMER, std.c.EV.ADD | std.c.EV.ONESHOT, 0);
+    batch.len += 1;
+
+    try batch.removeTimer(42);
+    var entries: usize = 0;
+    for (batch.slice()) |ev| {
+        if (ev.filter == std.c.EVFILT.TIMER and ev.ident == 42) entries += 1;
+    }
+    try std.testing.expectEqual(@as(usize, 1), entries);
+    try std.testing.expect(batch.slice()[0].flags & std.c.EV.DELETE != 0);
 }
 
 test "ChangeList: removeTimer stages a delete only for a kernel-side timer" {
@@ -1956,6 +2083,223 @@ test "EventLoop: a changelist beyond the event buffer still arms its timers" {
         }
     }
     try std.testing.expectEqual(@as(usize, 2), fired);
+}
+
+test "EventLoop: cancelling a staged refresh also disarms the live kernel timer" {
+    // Arm the timer in a first submission so it lives kernel-side, then
+    // stage a refresh and cancel it before the second submission. The
+    // cancellation must reach the kernel knote: without the delete the old
+    // callout survives and fires into an owner that already forgot it.
+    var loop = try EventLoop.init(std.testing.allocator, 4);
+    defer loop.deinit();
+
+    var scratch: [4]posix.Kevent = undefined;
+    var batch1 = ChangeList.init(&scratch);
+    try batch1.addTimer(42, 50, true, 0);
+    _ = try loop.submitAndPoll(batch1.slice(), 0);
+
+    var scratch2: [4]posix.Kevent = undefined;
+    var batch2 = ChangeList.init(&scratch2);
+    try batch2.addTimer(42, 5_000, true, 0);
+    try batch2.removeTimer(42);
+    _ = try loop.submitAndPoll(batch2.slice(), 0);
+
+    var fired = false;
+    var attempts: usize = 0;
+    while (attempts < 4 and !fired) : (attempts += 1) {
+        for (try loop.poll(60)) |ev| {
+            if (ev == .timer and ev.timer.ident == 42) fired = true;
+        }
+    }
+    try std.testing.expect(!fired);
+}
+
+test "EventLoop: an all-valid oversize batch submits its tail without parking" {
+    // Nothing in this batch fails, so no receipts exist to interrupt the
+    // scan: if an intermediate chunk were submitted with a null timeout it
+    // would wait indefinitely on never-ready timer arms, the pipe
+    // registration in the tail would never reach the kernel, and this test
+    // would hang rather than fail. Zero-time intermediate polls are what
+    // let the batch complete.
+    var loop = try EventLoop.init(std.testing.allocator, 4);
+    defer loop.deinit();
+
+    const pipe_fds = try posix.pipe();
+    defer posix.close(pipe_fds[0]);
+    defer posix.close(pipe_fds[1]);
+    _ = try posix.write(pipe_fds[1], "x");
+
+    var changes: [7]posix.Kevent = undefined;
+    for (0..6) |i| {
+        changes[i] = posix.Kevent{
+            .ident = 600 + i,
+            .filter = std.c.EVFILT.TIMER,
+            .flags = std.c.EV.ADD | std.c.EV.ONESHOT,
+            .fflags = 0,
+            .data = 60000,
+            .udata = 0,
+        };
+    }
+    changes[6] = posix.Kevent{
+        .ident = @intCast(pipe_fds[0]),
+        .filter = std.c.EVFILT.READ,
+        .flags = std.c.EV.ADD,
+        .fflags = 0,
+        .data = 0,
+        .udata = 0,
+    };
+
+    const events = try loop.submitAndPoll(&changes, 0);
+    var pipe_seen = false;
+    for (events) |ev| {
+        if (ev == .fd_readable and ev.fd_readable.fd == pipe_fds[0]) pipe_seen = true;
+    }
+    try std.testing.expect(pipe_seen);
+}
+
+test "EventLoop: a harvested event makes the tail chunk nonblocking" {
+    // The pipe readiness lands in the first chunk's scan; the tail is a
+    // valid timer arm nothing reports on. A null caller timeout must not
+    // let the tail sleep: the batch already holds an event, so correct
+    // behavior returns promptly. Ten seconds is orders of magnitude past
+    // the worst loaded-machine time for the scan itself, so the bound
+    // cannot flake; a blocking tail never returns at all and the suite
+    // timeout catches it.
+    var loop = try EventLoop.init(std.testing.allocator, 4);
+    defer loop.deinit();
+
+    const pipe_fds = try posix.pipe();
+    defer posix.close(pipe_fds[0]);
+    defer posix.close(pipe_fds[1]);
+    _ = try posix.write(pipe_fds[1], "x");
+
+    var changes: [6]posix.Kevent = undefined;
+    changes[0] = posix.Kevent{
+        .ident = @intCast(pipe_fds[0]),
+        .filter = std.c.EVFILT.READ,
+        .flags = std.c.EV.ADD,
+        .fflags = 0,
+        .data = 0,
+        .udata = 0,
+    };
+    for (1..6) |i| {
+        changes[i] = posix.Kevent{
+            .ident = 800 + i,
+            .filter = std.c.EVFILT.TIMER,
+            .flags = std.c.EV.ADD | std.c.EV.ONESHOT,
+            .fflags = 0,
+            .data = 60000,
+            .udata = 0,
+        };
+    }
+
+    var timer = try std.time.Timer.start();
+    const events = try loop.submitAndPoll(&changes, null);
+    const elapsed_ms = timer.read() / std.time.ns_per_ms;
+    try std.testing.expect(elapsed_ms < 10_000);
+    var pipe_seen = false;
+    for (events) |ev| {
+        if (ev == .fd_readable and ev.fd_readable.fd == pipe_fds[0]) pipe_seen = true;
+    }
+    try std.testing.expect(pipe_seen);
+}
+
+test "EventLoop: a level-triggered fd harvested early is not duplicated across chunks" {
+    // The pipe is ready before registration, so the first chunk's scan
+    // harvests it; the later chunk's scan sees the same untouched readiness
+    // and would report it a second time. Level-triggered readiness is a
+    // state, not an event stream: one report per batch is the correct
+    // dispatch.
+    var loop = try EventLoop.init(std.testing.allocator, 4);
+    defer loop.deinit();
+
+    const pipe_fds = try posix.pipe();
+    defer posix.close(pipe_fds[0]);
+    defer posix.close(pipe_fds[1]);
+    _ = try posix.write(pipe_fds[1], "x");
+
+    var changes: [7]posix.Kevent = undefined;
+    changes[0] = posix.Kevent{
+        .ident = @intCast(pipe_fds[0]),
+        .filter = std.c.EVFILT.READ,
+        .flags = std.c.EV.ADD,
+        .fflags = 0,
+        .data = 0,
+        .udata = 0,
+    };
+    for (1..7) |i| {
+        changes[i] = posix.Kevent{
+            .ident = 700 + i,
+            .filter = std.c.EVFILT.TIMER,
+            .flags = std.c.EV.ADD | std.c.EV.ONESHOT,
+            .fflags = 0,
+            .data = 60000,
+            .udata = 0,
+        };
+    }
+
+    const events = try loop.submitAndPoll(&changes, 0);
+    var pipe_count: usize = 0;
+    for (events) |ev| {
+        if (ev == .fd_readable and ev.fd_readable.fd == pipe_fds[0]) pipe_count += 1;
+    }
+    try std.testing.expectEqual(@as(usize, 1), pipe_count);
+}
+
+test "EventLoop: a rejected timer arm reaches its owner even with a full event buffer" {
+    // Four ready pipes fill all four event slots in the first chunk, so the
+    // invalid timer arm (negative data is EINVAL in the kernel) is submitted
+    // with zero receipt capacity: the batch fails, the reissue fails, and
+    // the isolate probe fails, yet the owner must still learn its deadline
+    // never armed. The synthesized receipt defers into the next batch
+    // because a genuine-event redelivery cannot carry it.
+    var loop = try EventLoop.init(std.testing.allocator, 4);
+    defer loop.deinit();
+
+    var pipes: [4][2]posix.fd_t = undefined;
+    for (0..4) |i| {
+        pipes[i] = try posix.pipe();
+        _ = try posix.write(pipes[i][1], "x");
+    }
+    defer for (0..4) |i| {
+        posix.close(pipes[i][0]);
+        posix.close(pipes[i][1]);
+    };
+
+    var changes: [5]posix.Kevent = undefined;
+    for (0..4) |i| {
+        changes[i] = posix.Kevent{
+            .ident = @intCast(pipes[i][0]),
+            .filter = std.c.EVFILT.READ,
+            .flags = std.c.EV.ADD,
+            .fflags = 0,
+            .data = 0,
+            .udata = 0,
+        };
+    }
+    changes[4] = posix.Kevent{
+        .ident = 4242,
+        .filter = std.c.EVFILT.TIMER,
+        .flags = std.c.EV.ADD | std.c.EV.ONESHOT,
+        .fflags = 0,
+        .data = -1,
+        .udata = 0,
+    };
+
+    const first = try loop.submitAndPoll(&changes, 0);
+    try std.testing.expectEqual(@as(usize, 4), first.len);
+    for (first) |ev| {
+        if (ev == .timer) return error.TestUnexpectedResult;
+    }
+
+    var found = false;
+    var attempts: usize = 0;
+    while (attempts < 4 and !found) : (attempts += 1) {
+        for (try loop.poll(0)) |ev| {
+            if (ev == .timer and ev.timer.ident == 4242 and ev.timer.arm_failed) found = true;
+        }
+    }
+    try std.testing.expect(found);
 }
 
 test "EventLoop: a timer receipt with EV_ERROR translates as the timer, fail-closed" {
