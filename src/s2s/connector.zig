@@ -259,6 +259,21 @@ pub const OutboundConnection = struct {
     /// Interval the armed backoff carries, so a kernel-rejected arm can
     /// re-stage the same wait instead of firing the retry early.
     retry_delay_ms: u32 = 0,
+    /// Wallclock before which a kernel-rejected retry arm must not be
+    /// re-staged; 0 while no rejection is owed. The failure receipt is
+    /// synchronous, so re-staging at once would spin the loop.
+    retry_rearm_after_ms: i64 = 0,
+    /// Same pacing for the negotiation watchdog while the handshake pool
+    /// owns the attempt: its rejection otherwise re-arms inline forever.
+    negotiation_rearm_after_ms: i64 = 0,
+    /// Post-auth stream negotiation has completed (features end handled).
+    /// SASL success alone only ends authentication: stanzas must not drain
+    /// and lifecycle guards must not lift until this is set.
+    post_auth_complete: bool = false,
+    /// The lifecycle cap passed while the handshake pool owned fd and TLS.
+    /// The queue is already bounced; the completion path tears the conn
+    /// down instead of establishing or advancing it.
+    queue_expired_inflight: bool = false,
     /// Count of temporary failures so far; indexes the backoff schedule.
     retry_attempt: u8 = 0,
     /// When the first queued stanza arrived (ms); 0 while the queue is
@@ -383,6 +398,8 @@ pub const OutboundConnection = struct {
         self.dropDaneState();
         self.dane_status = .pending;
         self.state = .connecting;
+        self.post_auth_complete = false;
+        self.queue_expired_inflight = false;
         self.negotiation_started_ms = 0;
         self.stream = S2sStream.init(.initiating, self.local_domain);
         self.remote_stream_id_len = 0;
