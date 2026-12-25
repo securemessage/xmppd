@@ -160,6 +160,48 @@ const warnCall = struct {
     }
 };
 
+// Read-only open txn seam: this LMDB has no read-only commit failure path,
+// so tests can inject one. The injected commit ends the txn the way a failed
+// mdb_txn_commit does (LMDB aborts it internally), and a later abort is
+// recorded instead of ending the freed txn twice.
+const readOpenTxn = struct {
+    var fail_commit = false;
+    var commit_failed = false;
+    var abort_after_failure = false;
+    var aborts: usize = 0;
+
+    fn reset() void {
+        if (!builtin.is_test) return;
+        fail_commit = false;
+        commit_failed = false;
+        abort_after_failure = false;
+        aborts = 0;
+    }
+
+    fn commit(txn: lmdb.Transaction) !void {
+        if (builtin.is_test) {
+            if (fail_commit) {
+                fail_commit = false;
+                commit_failed = true;
+                txn.abort();
+                return error.MDB_MAP_FULL;
+            }
+        }
+        return txn.commit();
+    }
+
+    fn abort(txn: lmdb.Transaction) void {
+        if (builtin.is_test) {
+            if (commit_failed) {
+                abort_after_failure = true;
+                return;
+            }
+            aborts += 1;
+        }
+        txn.abort();
+    }
+};
+
 /// Exclude the env map from core dumps: a crash would otherwise write
 /// every touched LMDB page (SCRAM keys, rosters, archive contents) into
 /// the core file. LMDB reports me_mapaddr only for MDB_FIXEDMAP envs,
@@ -438,16 +480,24 @@ pub const LmdbBackend = struct {
     /// lock checks only, so a missing DBI other than "locks" (a store
     /// provisioned by an older version or another daemon) is skipped with a
     /// warning; a missing "locks" DBI fails the open (S3 N8).
+    // No errdefer+commit pairing: mdb_txn_commit ends the txn itself on
+    // failure, so an errdefer abort() would end it twice on the commit
+    // error path (S9).
     fn openCanonicalNamespacesReadOnly(self: *LmdbBackend) !void {
         const txn = try lmdb.Transaction.init(self.env, .{ .mode = .ReadOnly });
-        errdefer txn.abort();
         for (backend.canonical_namespaces) |ns| {
             var name_z: [65]u8 = undefined;
-            if (ns.len > 64) return error.MDB_BAD_VALSIZE;
+            if (ns.len > 64) {
+                readOpenTxn.abort(txn);
+                return error.MDB_BAD_VALSIZE;
+            }
             @memcpy(name_z[0..ns.len], ns);
             name_z[ns.len] = 0;
             const db = lmdb.Database.open(txn, @ptrCast(name_z[0..ns.len :0]), .{}) catch |err| {
-                if (std.mem.eql(u8, ns, "locks")) return err;
+                if (std.mem.eql(u8, ns, "locks")) {
+                    readOpenTxn.abort(txn);
+                    return err;
+                }
                 log.warn("read-only open: namespace '{s}' missing; skipping", .{ns});
                 continue;
             };
@@ -459,7 +509,9 @@ pub const LmdbBackend = struct {
         }
         // Commit (not abort): handles opened in an aborted read txn are not
         // usable in later read txns on this LMDB (get() returned EINVAL).
-        try txn.commit();
+        // commit() needs no error-guard: on failure mdb_txn_commit ends the
+        // txn internally (S9).
+        try readOpenTxn.commit(txn);
     }
 
     pub fn close(self: *LmdbBackend) void {
@@ -1177,11 +1229,52 @@ test "LmdbBackend: read-only open needs only the locks namespace" {
         const txn = try lmdb.Transaction.init(env, .{ .mode = .ReadWrite });
         try txn.commit();
     }
+    readOpenTxn.reset();
+    defer readOpenTxn.reset();
     if (LmdbBackend.open(path2, .{ .create = false, .read_only = true })) |opened| {
         var m = opened;
         m.close();
         return error.ShouldHaveFailed;
     } else |_| {}
+    // The missing locks DBI is a sub-operation error: the read txn must
+    // still be aborted before the open returns.
+    try std.testing.expectEqual(@as(usize, 1), readOpenTxn.aborts);
+}
+
+test "LmdbBackend: a failed read-only open commit does not abort the txn again" {
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    var dir_buf: [160]u8 = undefined;
+    const path = try testStoreDir(&tmp, &dir_buf, "db");
+    try std.fs.cwd().makePath(path);
+    {
+        var path_buf: [256:0]u8 = undefined;
+        @memcpy(path_buf[0..path.len], path);
+        path_buf[path.len] = 0;
+        const env = try lmdb.Environment.init(
+            &path_buf,
+            .{ .map_size = 1024 * 1024, .max_dbs = MAX_DBS },
+        );
+        defer env.deinit();
+        const txn = try lmdb.Transaction.init(env, .{ .mode = .ReadWrite });
+        var db = try lmdb.Database.open(txn, "locks", .{ .create = true });
+        try db.set("alice", "locked");
+        try txn.commit();
+    }
+
+    readOpenTxn.reset();
+    defer readOpenTxn.reset();
+    readOpenTxn.fail_commit = true;
+
+    const before = countOpenFds();
+    try std.testing.expectError(
+        error.MDB_MAP_FULL,
+        LmdbBackend.open(path, .{ .create = false, .read_only = true }),
+    );
+    // mdb_txn_commit ends the txn on failure (it aborts internally): the
+    // error path must not abort it a second time, and the env must close.
+    try std.testing.expect(!readOpenTxn.abort_after_failure);
+    try std.testing.expectEqual(before, countOpenFds());
 }
 
 /// Count the open file descriptors of this process: a failed
