@@ -28,6 +28,7 @@ const makeTestInbound = @import("inbound.zig").makeTestInbound;
 const processInboundEvent = @import("inbound.zig").processInboundEvent;
 const sendStreamError = @import("inbound.zig").sendStreamError;
 const fabricateResolution = @import("outbound.zig").fabricateResolution;
+const feedFeaturesEnd = @import("outbound.zig").feedFeaturesEnd;
 const handleOutboundReadable = @import("outbound.zig").handleOutboundReadable;
 const handleOutboundWritable = @import("outbound.zig").handleOutboundWritable;
 const makeTestCleartextConn = @import("outbound.zig").makeTestCleartextConn;
@@ -93,6 +94,16 @@ pub fn initiateDialbackCallback(daemon: *S2sDaemon, batch: *ChangeList, session:
         answerDbResultInvalid(daemon, batch, session, target, origin);
         return;
     };
+
+    // A conn marked past the lifecycle cap in the pool's hands discards
+    // every exchange at completion: a verify registered now would time
+    // out for a verdict that can never arrive, so the exchange is refused
+    // here exactly as a stanza delivery is.
+    if (conn.queue_expired_inflight) {
+        log.warn("dialback callback: conn to {s} is past the lifecycle cap; answering type=invalid", .{origin});
+        answerDbResultInvalid(daemon, batch, session, target, origin);
+        return;
+    }
 
     // Register the callback keyed by (stream id, origin) with the slot
     // generation: each concurrent db:result for the same origin keeps its
@@ -333,6 +344,39 @@ test "S2sDaemon: a dialback callback that cannot open its conn answers the submi
     try std.testing.expect(daemon.getInbound(1) != null);
 }
 
+test "S2sDaemon: a callback for a capped conn answers invalid instead of registering" {
+    // The conn is marked past the pool lifecycle cap: its completion
+    // discards every exchange, so a verify registered now would wait on a
+    // verdict that can never arrive. The submission is refused exactly
+    // like a stanza delivery to the same conn.
+    const alloc = std.testing.allocator;
+    var daemon = try S2sDaemon.init(alloc, "us.example");
+    defer daemon.deinit();
+
+    const in1 = try makeTestInbound(alloc, &daemon, 1);
+    defer posix.close(in1.peer_fd);
+
+    const conn = try daemon.pool.getOrCreate(daemon.local_domain, "them.example");
+    conn.queue_expired_inflight = true;
+    defer conn.queue_expired_inflight = false;
+
+    const key = "abababababababababababababababababababababababababababababababab";
+    in1.session.startDbResult("them.example", "us.example");
+    @memcpy(in1.session.db_result_key_buf[0..key.len], key);
+    in1.session.db_result_key_len = key.len;
+
+    var scratch: [8]posix.Kevent = undefined;
+    var cl = ChangeList.init(&scratch);
+    initiateDialbackCallback(&daemon, &cl, in1.session);
+
+    if (daemon.getInbound(1)) |s| _ = try s.flushWrite();
+    var rbuf: [1024]u8 = undefined;
+    const resp = rbuf[0..drainPeer(in1.peer_fd, &rbuf)];
+    try std.testing.expect(std.mem.indexOf(u8, resp, "type='invalid'") != null);
+    // Nothing registered: the pending table stays empty.
+    try std.testing.expectEqual(@as(usize, 0), conn.pendingVerifyCount());
+}
+
 test "S2sDaemon: a full pending-verify table answers the submission invalid" {
     const alloc = std.testing.allocator;
     var daemon = try S2sDaemon.init(alloc, "us.example");
@@ -542,7 +586,7 @@ test "S2sDaemon: a dialback key is never sent before TLS" {
     var cl = ChangeList.init(&scratch);
     var reader = XmlReader.init(alloc);
     defer reader.deinit();
-    processOutboundEvent(&daemon, &cl, 0, t.conn, &reader, .{ .element_end = "features" });
+    feedFeaturesEnd(&daemon, &cl, t.conn, &reader);
 
     try std.testing.expect(t.conn.isFailed());
     try std.testing.expectEqualStrings("dialback-key-before-tls", t.conn.error_msg);
@@ -919,7 +963,7 @@ test "S2sDaemon: a typed db:result verdict answers the dialback key this connect
     // and sends our key over this connection.
     ob.conn.stream.state = .awaiting_stream_open_tls;
     ob.conn.handleRemoteStreamOpen("them.example", "streamid-77");
-    processOutboundEvent(&daemon, &cl, 0, ob.conn, &reader, .{ .element_end = "features" });
+    feedFeaturesEnd(&daemon, &cl, ob.conn, &reader);
     try std.testing.expect(ob.conn.db_assertion_pending);
 
     var kbuf: [1024]u8 = undefined;
@@ -1004,7 +1048,7 @@ test "S2sDaemon: a db:result error verdict on our key bounces only that pair" {
     defer reader.deinit();
     ob.conn.stream.state = .awaiting_stream_open_tls;
     ob.conn.handleRemoteStreamOpen("them.example", "streamid-88");
-    processOutboundEvent(&daemon, &cl, 0, ob.conn, &reader, .{ .element_end = "features" });
+    feedFeaturesEnd(&daemon, &cl, ob.conn, &reader);
     try std.testing.expect(ob.conn.db_assertion_pending);
     try ob.conn.queueStanza(alloc, 0, "a@us.example", "b@them.example", "<message to='b@them.example'><body>x</body></message>");
 
@@ -1349,7 +1393,7 @@ test "S2sDaemon: a db:verify registered while connecting stays off the wire unti
     // the exchange is not stalled waiting for an edge that never comes.
     var reader = XmlReader.init(alloc);
     defer reader.deinit();
-    processOutboundEvent(&daemon, &cl, 0, conn, &reader, .{ .element_end = "features" });
+    feedFeaturesEnd(&daemon, &cl, conn, &reader);
     total += drainPeer(fds[1], wire[total..]);
     try std.testing.expect(std.mem.indexOf(u8, wire[0..total], "<starttls") != null);
     try std.testing.expect(std.mem.indexOf(u8, wire[0..total], "<db:verify") == null);
@@ -1366,7 +1410,7 @@ test "S2sDaemon: a db:verify registered while connecting stays off the wire unti
     conn.setDaneResult(.no_records);
     conn.handleRemoteStreamOpen("them.example", "remote-sid-1");
     try std.testing.expectEqual(connector_mod.OutboundState.authenticating, conn.state);
-    processOutboundEvent(&daemon, &cl, 0, conn, &reader, .{ .element_end = "features" });
+    feedFeaturesEnd(&daemon, &cl, conn, &reader);
     total += drainTlsPeer(&peer, wire[total..]);
     try std.testing.expect(std.mem.indexOf(u8, wire[0..total], "<db:verify") != null);
     try std.testing.expect(std.mem.indexOf(u8, wire[0..total], key) != null);
