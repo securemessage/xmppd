@@ -163,8 +163,24 @@ const AUTH_RECONNECT_TIMER_IDENT = std.math.maxInt(usize) - 11;
 /// Timer ident for retrying offline drains stalled on a store error (S13).
 const OFFLINE_RETRY_TIMER_IDENT = std.math.maxInt(usize) - 12;
 
+/// Minimum spacing between re-attempts of a timer arm the kernel rejected.
+/// The rejection is a synchronous receipt, so re-staging at the next
+/// iteration tail would spin the loop as fast as kevent can turn; the
+/// resource in question (kernel callouts) never recovers in microseconds.
+const ARM_RETRY_PACE_MS: i64 = 1000;
+
+fn monotonicMs() i64 {
+    const ts = std.posix.clock_gettime(.MONOTONIC) catch unreachable;
+    return @intCast(@divTrunc(ts.nsec, 1_000_000) + ts.sec * 1000);
+}
+
 /// Timer ident for S2S-IPC reconnect retries (S10).
 const S2S_RECONNECT_TIMER_IDENT = std.math.maxInt(usize) - 13;
+
+// Short udata aliases keep the staged arm lines inside the width budget.
+const AUTH_UDATA = AUTH_RECONNECT_TIMER_UDATA;
+const S2S_UDATA = S2S_RECONNECT_TIMER_UDATA;
+const OFFLINE_UDATA = OFFLINE_RETRY_TIMER_UDATA;
 
 /// Auth-IPC reconnect backoff (milliseconds). One-shot timer, re-armed on
 /// failure — constant pacing is deliberate: the auth daemon restarts in
@@ -300,6 +316,8 @@ pub const Server = struct {
     /// Interest stages it inside its reserved tail, so a batch filled by event
     /// handling cannot cost the only thing that would ever retry the link.
     auth_reconnect_pending: bool = false,
+    /// Wallclock-paced re-arm state: zero while no rejection is owed.
+    auth_reconnect_arm_retry_after_ms: i64 = 0,
 
     /// Auth daemon socket path copy (for reconnects, T243). Empty = no
     /// reconnect configured (e.g. configureAuth never ran).
@@ -311,6 +329,7 @@ pub const Server = struct {
     s2s_write_armed: bool = false,
     /// S10: see auth_reconnect_pending.
     s2s_reconnect_pending: bool = false,
+    s2s_reconnect_arm_retry_after_ms: i64 = 0,
 
     /// S2S daemon socket path copy (for reconnects, S10). Empty = no
     /// reconnect configured (e.g. configureS2s never ran).
@@ -476,6 +495,11 @@ pub const Server = struct {
     sm_expiry_armed: bool = false,
     sm_expiry_armed_deadline: i64 = 0,
     sm_expiry_pending: bool = false,
+    sm_expiry_arm_retry_after_ms: i64 = 0,
+    /// The repeating offline fallback shares the arm-failure recovery: its
+    /// rejection must not fire the sweep once and leave nothing periodic.
+    offline_retry_pending: bool = false,
+    offline_retry_arm_retry_after_ms: i64 = 0,
 
     /// T177: SM-ID → worker redirects for sessions handed off to another
     /// worker by a cross-worker resume. The SM-ID prefix permanently names
@@ -1271,59 +1295,7 @@ pub const Server = struct {
             self.sm_drain_turn_credit = session_lifecycle.SM_DRAIN_CHUNK;
 
             self.dispatchEvents(events, &changes);
-
-            // Drain pending fan-outs (bounded continuation — one batch per slot per tick)
-            if (self.fanout_queue.hasPending()) {
-                for (&self.fanout_queue.slots) |*slot| {
-                    if (slot.active) {
-                        _ = muc_handler.drainPendingFanout(self, slot, &changes);
-                    }
-                }
-            }
-
-            // Double-check pattern: mark idle, then re-check for pending deliveries.
-            // Prevents lost wakeup when a producer enqueues between our last drain
-            // and entering kevent() wait.
-            if (self.delivery_system) |ds| {
-                ds.getState(self.worker_id).setIdle();
-                if (ds.getQueue(self.worker_id).hasPending()) {
-                    routing_deliver.drainDeliveryQueue(self, &changes);
-                    _ = muc_actor.drainRoomMailboxes(self, &changes);
-                    muc_actor.drainActorRetries(self);
-                    // Self-wake only for MPSC queue CAS race (producer reserved
-                    // slot but hasn't stored ready=true yet). Room mailboxes
-                    // don't need self-wake — they only grow from MPSC deliveries
-                    // which have their own pipe-based wakeup.
-                    if (ds.getQueue(self.worker_id).hasPending()) {
-                        ds.wakeWorker(self.worker_id);
-                    }
-                } else {
-                    // No MPSC pending, but drain room mailboxes opportunistically
-                    _ = muc_actor.drainRoomMailboxes(self, &changes);
-                    muc_actor.drainActorRetries(self);
-                }
-            }
-
-            // Fail sessions whose outbound delivery overflowed in this batch.
-            session_lifecycle.reapOutboundOverflow(self, &changes);
-
-            // C11/T-265C5A0E: chunked section-5 drain. Parked unacked
-            // queues lose at most SM_DRAIN_CHUNK stanzas per iteration;
-            // leftovers re-drive the loop on the self-wake knote.
-            session_lifecycle.drainSmUnackedTick(self);
-
-            // C11: settle the expiry wheel's one-shot arm once per batch
-            // (detaches, destroys and drains all mark sm_expiry_pending).
-            self.armSmExpiry(&changes);
-
-            // ADR-2 end-of-iteration flush: every conn that accepted
-            // outbound bytes this batch sits on outbox_dirty; flush each
-            // once so EVFILT_WRITE arms only after a real EAGAIN.
-            self.flushDirtyOutboxes(&changes);
-
-            // S10: single point of truth for IPC write interest; heals
-            // any re-arm lost while handling this batch.
-            self.reconcileIpcWriteInterest(&changes);
+            self.drainIterationTail(&changes);
 
             if (iter_timer) |*t| metrics.recordIteration(t.read());
             if (metrics.get()) |c| {
@@ -1331,6 +1303,66 @@ pub const Server = struct {
                 metrics.bump(&c.kevent_changes, staged_changes);
             }
         }
+    }
+
+    /// The post-dispatch half of one loop iteration: fan-out and delivery
+    /// drains, overflow reaping, the SM drain tick, and the end-of-batch
+    /// timer/outbox/IPC reconciliation. Extracted from run: the drain
+    /// blocks carry their own iterator locals and Debug codegen materializes
+    /// every one in the caller frame, pushing run past its quality cap.
+    fn drainIterationTail(self: *Server, changes: *ChangeList) void {
+        // Drain pending fan-outs (bounded continuation — one batch per slot per tick)
+        if (self.fanout_queue.hasPending()) {
+            for (&self.fanout_queue.slots) |*slot| {
+                if (slot.active) {
+                    _ = muc_handler.drainPendingFanout(self, slot, changes);
+                }
+            }
+        }
+
+        // Double-check pattern: mark idle, then re-check for pending deliveries.
+        // Prevents lost wakeup when a producer enqueues between our last drain
+        // and entering kevent() wait.
+        if (self.delivery_system) |ds| {
+            ds.getState(self.worker_id).setIdle();
+            if (ds.getQueue(self.worker_id).hasPending()) {
+                routing_deliver.drainDeliveryQueue(self, changes);
+                _ = muc_actor.drainRoomMailboxes(self, changes);
+                muc_actor.drainActorRetries(self);
+                // Self-wake only for MPSC queue CAS race (producer reserved
+                // slot but hasn't stored ready=true yet). Room mailboxes
+                // don't need self-wake — they only grow from MPSC deliveries
+                // which have their own pipe-based wakeup.
+                if (ds.getQueue(self.worker_id).hasPending()) {
+                    ds.wakeWorker(self.worker_id);
+                }
+            } else {
+                // No MPSC pending, but drain room mailboxes opportunistically
+                _ = muc_actor.drainRoomMailboxes(self, changes);
+                muc_actor.drainActorRetries(self);
+            }
+        }
+
+        // Fail sessions whose outbound delivery overflowed in this batch.
+        session_lifecycle.reapOutboundOverflow(self, changes);
+
+        // C11/T-265C5A0E: chunked section-5 drain. Parked unacked
+        // queues lose at most SM_DRAIN_CHUNK stanzas per iteration;
+        // leftovers re-drive the loop on the self-wake knote.
+        session_lifecycle.drainSmUnackedTick(self);
+
+        // C11: settle the expiry wheel's one-shot arm once per batch
+        // (detaches, destroys and drains all mark sm_expiry_pending).
+        self.armSmExpiry(changes);
+
+        // ADR-2 end-of-iteration flush: every conn that accepted
+        // outbound bytes this batch sits on outbox_dirty; flush each
+        // once so EVFILT_WRITE arms only after a real EAGAIN.
+        self.flushDirtyOutboxes(changes);
+
+        // S10: single point of truth for IPC write interest; heals
+        // any re-arm lost while handling this batch.
+        self.reconcileIpcWriteInterest(changes);
     }
 
     /// M1: SIGUSR1 handler — dump this worker's counters (own thread).
@@ -1545,29 +1577,7 @@ pub const Server = struct {
                         self.dumpMetrics();
                     }
                 },
-                .timer => |t| {
-                    if (t.arm_failed and self.oweTimerArmRetry(t.ident)) continue;
-                    if (t.ident == SM_EXPIRY_TIMER_IDENT) {
-                        session_lifecycle.expireDetachedSessions(self, changes);
-                    } else if (t.ident == OFFLINE_RETRY_TIMER_IDENT) {
-                        session_lifecycle.retryStalledOfflineDrains(self, changes);
-                    } else if (t.ident == AUTH_RECONNECT_TIMER_IDENT) {
-                        self.tryAuthReconnect(changes);
-                    } else if (t.ident == S2S_RECONNECT_TIMER_IDENT) {
-                        self.tryS2sReconnect(changes);
-                    } else {
-                        // Per-session offline retry: the token in udata is
-                        // checked against the slot's live generation so a
-                        // timer queued for a freed slot cannot fire on the
-                        // session that reused it (ADR-4).
-                        const timer_token = Token.fromUdata(t.udata);
-                        if (self.validateSessionToken(timer_token)) {
-                            session_lifecycle.retryOfflineDrain(self, timer_token.index, changes);
-                        } else {
-                            self.stale_token_skips += 1;
-                        }
-                    }
-                },
+                .timer => |t| self.dispatchTimerEvent(t, changes),
                 .fd_error => |e| {
                     if (e.udata == IPC_AUTH_UDATA) {
                         self.dropIpcAuth(changes);
@@ -1582,6 +1592,38 @@ pub const Server = struct {
         }
     }
 
+    /// Dispatch one timer event to its owner. Extracted from
+    /// dispatchEvents: the arm-failure interception and the per-ident
+    /// match carry their own locals, and keeping them in the event
+    /// switch inflates the dispatch frame past its quality cap.
+    fn dispatchTimerEvent(
+        self: *Server,
+        t: @import("loop.zig").TimerEvent,
+        changes: *ChangeList,
+    ) void {
+        if (t.arm_failed and self.oweTimerArmRetry(t.ident)) return;
+        if (t.ident == SM_EXPIRY_TIMER_IDENT) {
+            session_lifecycle.expireDetachedSessions(self, changes);
+        } else if (t.ident == OFFLINE_RETRY_TIMER_IDENT) {
+            session_lifecycle.retryStalledOfflineDrains(self, changes);
+        } else if (t.ident == AUTH_RECONNECT_TIMER_IDENT) {
+            self.tryAuthReconnect(changes);
+        } else if (t.ident == S2S_RECONNECT_TIMER_IDENT) {
+            self.tryS2sReconnect(changes);
+        } else {
+            // Per-session offline retry: the token in udata is
+            // checked against the slot's live generation so a
+            // timer queued for a freed slot cannot fire on the
+            // session that reused it (ADR-4).
+            const timer_token = Token.fromUdata(t.udata);
+            if (self.validateSessionToken(timer_token)) {
+                session_lifecycle.retryOfflineDrain(self, timer_token.index, changes);
+            } else {
+                self.stale_token_skips += 1;
+            }
+        }
+    }
+
     /// A kernel-rejected timer arm is not elapsed time: the timer the
     /// owner believes in does not exist. Running the action now would fire
     /// it far ahead of its interval, and every re-arm failing the same way
@@ -1590,17 +1632,26 @@ pub const Server = struct {
     /// ident has such a deferral path; owners without one keep the
     /// fail-closed-as-fire treatment at the dispatch site.
     fn oweTimerArmRetry(self: *Server, ident: usize) bool {
+        const retry_after = monotonicMs() + ARM_RETRY_PACE_MS;
         if (ident == SM_EXPIRY_TIMER_IDENT) {
             self.sm_expiry_armed = false;
             self.sm_expiry_pending = true;
+            self.sm_expiry_arm_retry_after_ms = retry_after;
             return true;
         }
         if (ident == AUTH_RECONNECT_TIMER_IDENT) {
             self.auth_reconnect_pending = true;
+            self.auth_reconnect_arm_retry_after_ms = retry_after;
             return true;
         }
         if (ident == S2S_RECONNECT_TIMER_IDENT) {
             self.s2s_reconnect_pending = true;
+            self.s2s_reconnect_arm_retry_after_ms = retry_after;
+            return true;
+        }
+        if (ident == OFFLINE_RETRY_TIMER_IDENT) {
+            self.offline_retry_pending = true;
+            self.offline_retry_arm_retry_after_ms = retry_after;
             return true;
         }
         return false;
@@ -1619,6 +1670,11 @@ pub const Server = struct {
                 self.sm_expiry_pending = false;
                 return;
             }
+            // A kernel-rejected arm owes a re-arm, but the failure receipt
+            // is synchronous: re-staging it every iteration would spin.
+            // The stamp is zero unless a rejection is being paced, so the
+            // ordinary wheel re-arm never waits.
+            if (monotonicMs() < self.sm_expiry_arm_retry_after_ms) return;
             const now = sm_state.monotonicSeconds();
             const delay_ms: u32 = if (deadline <= now)
                 1
@@ -1635,6 +1691,7 @@ pub const Server = struct {
             self.sm_expiry_armed = true;
             self.sm_expiry_armed_deadline = deadline;
             self.sm_expiry_pending = false;
+            self.sm_expiry_arm_retry_after_ms = 0;
             return;
         }
         if (self.sm_expiry_armed) {
@@ -1773,23 +1830,49 @@ pub const Server = struct {
     /// every exit of reconcileIpcWriteInterest, including the drop path, since
     /// a link dropped there sets a pending flag that nothing else would stage
     /// and the next submitAndPoll blocks until a timer fires.
+    /// Auth-IPC reconnect arm, paced: the kernel rejection receipt is
+    /// synchronous, so re-staging without spacing spins the loop as fast
+    /// as it can turn. Keep the flag set when the arm cannot stage so the
+    /// next iteration retries instead of losing the only trigger.
+    fn stageAuthReconnectArm(self: *Server, changes: *ChangeList, now: i64) void {
+        if (!self.auth_reconnect_pending or now < self.auth_reconnect_arm_retry_after_ms) return;
+        if (changes.addTimer(AUTH_RECONNECT_TIMER_IDENT, AUTH_RECONNECT_MS, true, AUTH_UDATA)) |_| {
+            self.auth_reconnect_pending = false;
+            self.auth_reconnect_arm_retry_after_ms = 0;
+        } else |err| {
+            log.warn("auth IPC reconnect timer deferred ({})", .{err});
+        }
+    }
+
+    fn stageS2sReconnectArm(self: *Server, changes: *ChangeList, now: i64) void {
+        if (!self.s2s_reconnect_pending or now < self.s2s_reconnect_arm_retry_after_ms) return;
+        if (changes.addTimer(S2S_RECONNECT_TIMER_IDENT, S2S_RECONNECT_MS, true, S2S_UDATA)) |_| {
+            self.s2s_reconnect_pending = false;
+            self.s2s_reconnect_arm_retry_after_ms = 0;
+        } else |err| {
+            log.warn("s2s IPC reconnect timer deferred ({})", .{err});
+        }
+    }
+
+    // The repeating fallback has no natural re-arm of its own: its
+    // rejection must owe a fresh arm here or no periodic sweep ever
+    // exists again.
+    fn stageOfflineRetryArm(self: *Server, changes: *ChangeList, now: i64) void {
+        if (!self.offline_retry_pending or now < self.offline_retry_arm_retry_after_ms) return;
+        const delay = session_lifecycle.OFFLINE_RETRY_DELAY_MS;
+        if (changes.addTimer(OFFLINE_RETRY_TIMER_IDENT, delay, false, OFFLINE_UDATA)) |_| {
+            self.offline_retry_pending = false;
+            self.offline_retry_arm_retry_after_ms = 0;
+        } else |err| {
+            log.warn("offline retry fallback timer deferred ({})", .{err});
+        }
+    }
+
     fn stageReconnectTimers(self: *Server, changes: *ChangeList) void {
-        if (self.auth_reconnect_pending) {
-            // Keep the flag set if the arm could not be staged, so the next
-            // iteration retries it rather than losing the only trigger.
-            if (changes.addTimer(AUTH_RECONNECT_TIMER_IDENT, AUTH_RECONNECT_MS, true, AUTH_RECONNECT_TIMER_UDATA)) |_| {
-                self.auth_reconnect_pending = false;
-            } else |err| {
-                log.warn("auth IPC reconnect timer deferred ({})", .{err});
-            }
-        }
-        if (self.s2s_reconnect_pending) {
-            if (changes.addTimer(S2S_RECONNECT_TIMER_IDENT, S2S_RECONNECT_MS, true, S2S_RECONNECT_TIMER_UDATA)) |_| {
-                self.s2s_reconnect_pending = false;
-            } else |err| {
-                log.warn("s2s IPC reconnect timer deferred ({})", .{err});
-            }
-        }
+        const now = monotonicMs();
+        self.stageAuthReconnectArm(changes, now);
+        self.stageS2sReconnectArm(changes, now);
+        self.stageOfflineRetryArm(changes, now);
     }
 
     /// S10: sole owner of IPC write interest, called once per loop
@@ -5246,8 +5329,8 @@ test "S10: the IPC reconnect timers are armed in exactly one place" {
         total += 1;
         pos = hit + any_timer_needle.len;
     }
-    if (total != 13) {
-        log.err("S10: server.zig has {d} timer arms, expected 13", .{total});
+    if (total != 14) {
+        log.err("S10: server.zig has {d} timer arms, expected 14", .{total});
         return error.ReconnectTimerAliasOutsideReconciler;
     }
 }
@@ -5293,9 +5376,47 @@ test "Server: a kernel-rejected timer arm owes a re-arm, never an early fire" {
     try std.testing.expect(server.oweTimerArmRetry(S2S_RECONNECT_TIMER_IDENT));
     try std.testing.expect(server.s2s_reconnect_pending);
 
+    // The repeating offline fallback owes its re-arm through the same
+    // paced pending path: a rejection that fired the sweep once would
+    // leave no periodic trigger for future stalls.
+    server.offline_retry_pending = false;
+    try std.testing.expect(server.oweTimerArmRetry(OFFLINE_RETRY_TIMER_IDENT));
+    try std.testing.expect(server.offline_retry_pending);
+
+    // Every owed re-arm is paced: an immediate re-stage would spin, since
+    // the rejection receipt is synchronous.
+    try std.testing.expect(server.sm_expiry_arm_retry_after_ms != 0);
+    try std.testing.expect(server.auth_reconnect_arm_retry_after_ms != 0);
+    try std.testing.expect(server.s2s_reconnect_arm_retry_after_ms != 0);
+    try std.testing.expect(server.offline_retry_arm_retry_after_ms != 0);
+
     // Owners without a deferral path are not claimed here: they keep the
     // fail-closed-as-fire treatment at the dispatch site.
-    try std.testing.expect(!server.oweTimerArmRetry(OFFLINE_RETRY_TIMER_IDENT));
+    try std.testing.expect(!server.oweTimerArmRetry(7));
+}
+
+test "Server: an arm-failure receipt never fires the owner early" {
+    var server: Server = undefined;
+    try server.init("localhost", "127.0.0.1", 0, std.testing.allocator);
+    defer server.deinit();
+
+    var change_buf: [4]posix.Kevent = undefined;
+    var changes = ChangeList.init(&change_buf);
+
+    // The kernel receipt for the rejected reconnect arm passes through the
+    // dispatch as a timer event flagged arm_failed: the reconnect logic
+    // must not run (the interval never elapsed), and the owner owes the
+    // paced re-arm instead.
+    server.auth_reconnect_pending = false;
+    server.dispatchEvents(&.{.{ .timer = .{
+        .ident = AUTH_RECONNECT_TIMER_IDENT,
+        .udata = AUTH_RECONNECT_TIMER_UDATA,
+        .arm_failed = true,
+        .overrun = 0,
+    } }}, &changes);
+    try std.testing.expect(server.auth_reconnect_pending);
+    try std.testing.expect(server.auth_reconnect_arm_retry_after_ms != 0);
+    try std.testing.expect(!server.ipc.connected);
 }
 
 test "Server: S10 a reconnect owed by a full batch still gets its timer" {
