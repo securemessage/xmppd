@@ -16,6 +16,12 @@ pub const test_hooks = if (builtin.is_test) struct {
     /// Return true to make the next lane spawn fail. Test-only fault
     /// injection for startup cleanup; never present in production binaries.
     pub var spawn_hook: ?*const fn (lane_index: usize) bool = null;
+    /// Return true to fail a lane wake notification before it is issued.
+    /// Test-only fault injection; notified with the lane mutex unlocked.
+    pub var notify_hook: ?*const fn (lane_mutex: *std.Thread.Mutex) bool = null;
+    /// Called while the lane mutex is held when promotion stops at an
+    /// uncommitted tail. Test-only observation seam.
+    pub var promote_blocked_hook: ?*const fn () void = null;
 } else struct {};
 
 pub const Error = error{
@@ -101,6 +107,13 @@ const Lane = struct {
     qhead: usize = 0,
     qlen: usize = 0,
     mutex: std.Thread.Mutex = .{},
+    /// Serializes submissions so the uncommitted tail is unique.
+    submit_mutex: std.Thread.Mutex = .{},
+    /// The tail job is waiting for its wake result and cannot be popped.
+    tail_uncommitted: bool = false,
+    /// The lane reached the uncommitted tail after consuming the wake;
+    /// the submitter must notify again.
+    tail_rewake: bool = false,
     active: []Active,
     active_count: std.atomic.Value(usize) = std.atomic.Value(usize).init(0),
     loop: net.Loop = undefined,
@@ -137,6 +150,7 @@ pub const Pool = struct {
     lanes: []Lane,
     endpoints: []Endpoint,
     stopping: std.atomic.Value(bool) = std.atomic.Value(bool).init(false),
+    inflight_submits: std.atomic.Value(usize) = std.atomic.Value(usize).init(0),
     started: bool = false,
     loops_initialized: usize = 0,
     next_lane: std.atomic.Value(usize) = std.atomic.Value(usize).init(0),
@@ -251,8 +265,11 @@ pub const Pool = struct {
                     lane.thread = null;
                 }
             }
-            self.deinitLoops();
         }
+        // In-flight submitters may still reference lanes until their wake
+        // path resolves; wait before tearing the loops down.
+        while (self.inflight_submits.load(.acquire) != 0) std.Thread.yield() catch {};
+        if (self.loops_initialized != 0) self.deinitLoops();
         for (0..self.options.workers) |worker_id| {
             while (self.popCompletion(@intCast(worker_id))) |comp| {
                 var owned = comp;
@@ -287,6 +304,8 @@ pub const Pool = struct {
     /// Move one fd/Tls pair into the pool. On success the caller no longer
     /// owns either object. On PoolBusy or any error the caller keeps both.
     pub fn submit(self: *Pool, job: Job) Error!void {
+        _ = self.inflight_submits.fetchAdd(1, .acq_rel);
+        defer _ = self.inflight_submits.fetchSub(1, .release);
         if (!self.started or self.stopping.load(.acquire)) {
             _ = self.counters.refused.fetchAdd(1, .monotonic);
             return error.PoolStopped;
@@ -302,33 +321,26 @@ pub const Pool = struct {
             return error.PoolBusy;
         }
 
-        const cap = self.options.active_per_thread + self.options.queue_per_thread;
         const base = self.next_lane.fetchAdd(1, .monotonic) % self.lanes.len;
         var live_lane_seen = false;
         for (0..self.lanes.len) |off| {
             const lane = &self.lanes[(base + off) % self.lanes.len];
-            lane.mutex.lock();
-            const lane_failed = lane.failed.load(.acquire);
-            if (!lane_failed) live_lane_seen = true;
-            const occupied = lane.active_count.load(.acquire) + lane.qlen;
-            if (!lane_failed and occupied < cap and lane.qlen < lane.queue.len) {
-                const at = (lane.qhead + lane.qlen) % lane.queue.len;
-                lane.queue[at] = accepted;
-                lane.qlen += 1;
-                const notify_result = lane.wakePtr().notify();
-                if (notify_result) |_| {
-                    lane.mutex.unlock();
+            lane.submit_mutex.lock();
+            const admission = submitToLane(lane, accepted) catch |err| {
+                lane.submit_mutex.unlock();
+                self.releaseCompletionCredit(job.worker_id);
+                _ = self.counters.refused.fetchAdd(1, .monotonic);
+                return err;
+            };
+            lane.submit_mutex.unlock();
+            switch (admission) {
+                .accepted => {
                     _ = self.counters.submitted.fetchAdd(1, .monotonic);
                     return;
-                } else |_| {
-                    lane.qlen -= 1;
-                    lane.mutex.unlock();
-                    self.releaseCompletionCredit(job.worker_id);
-                    _ = self.counters.refused.fetchAdd(1, .monotonic);
-                    return error.PoolStopped;
-                }
+                },
+                .busy => live_lane_seen = true,
+                .unavailable => {},
             }
-            lane.mutex.unlock();
         }
         self.releaseCompletionCredit(job.worker_id);
         _ = self.counters.refused.fetchAdd(1, .monotonic);
@@ -520,16 +532,18 @@ fn timeoutToken(lane: *Lane, token: net.Token) void {
     finishActive(lane, idx, .timed_out);
 }
 
+/// Jobs the lane may consume; an uncommitted tail belongs to submit().
 fn queuedLen(lane: *Lane) usize {
     lane.mutex.lock();
     defer lane.mutex.unlock();
-    return lane.qlen;
+    return if (lane.tail_uncommitted) lane.qlen - 1 else lane.qlen;
 }
 
 fn popQueued(lane: *Lane) ?Job {
     lane.mutex.lock();
     defer lane.mutex.unlock();
     if (lane.qlen == 0) return null;
+    if (lane.qlen == 1 and lane.tail_uncommitted) return null;
     const job = lane.queue[lane.qhead];
     lane.qhead = (lane.qhead + 1) % lane.queue.len;
     lane.qlen -= 1;
@@ -542,12 +556,88 @@ fn popQueued(lane: *Lane) ?Job {
 fn popQueuedForActivation(lane: *Lane) ?Job {
     lane.mutex.lock();
     defer lane.mutex.unlock();
-    if (lane.qlen == 0 or lane.active_count.load(.acquire) >= lane.active.len) return null;
+    if (lane.active_count.load(.acquire) >= lane.active.len or lane.qlen == 0) return null;
+    if (lane.qlen == 1 and lane.tail_uncommitted) {
+        lane.tail_rewake = true;
+        if (builtin.is_test) {
+            if (test_hooks.promote_blocked_hook) |hook| hook();
+        }
+        return null;
+    }
     const job = lane.queue[lane.qhead];
     lane.qhead = (lane.qhead + 1) % lane.queue.len;
     lane.qlen -= 1;
     lane.active_count.store(lane.active_count.load(.acquire) + 1, .release);
     return job;
+}
+
+const LaneAdmission = enum { accepted, busy, unavailable };
+
+fn notifyLane(lane: *Lane) net.Wake.NotifyError!void {
+    if (builtin.is_test) {
+        if (test_hooks.notify_hook) |hook| {
+            if (hook(&lane.mutex)) return error.LoopClosed;
+        }
+    }
+    return lane.wakePtr().notify();
+}
+
+/// Remove the uncommitted tail after a failed wake. Caller holds lane.mutex.
+fn discardUncommittedTail(lane: *Lane) void {
+    std.debug.assert(lane.tail_uncommitted);
+    std.debug.assert(lane.qlen > 0);
+    const tail = (lane.qhead + lane.qlen - 1) % lane.queue.len;
+    lane.queue[tail] = undefined;
+    lane.qlen -= 1;
+    lane.tail_uncommitted = false;
+    lane.tail_rewake = false;
+}
+
+/// Queue one job without holding lane.mutex across notify. The tail stays
+/// uncommitted until the wake succeeds, so a failed wake can discard it while
+/// the caller still owns the job. If the lane consumes the wake first, it
+/// marks the tail for another notify instead of dropping the wake.
+fn submitToLane(lane: *Lane, job: Job) Error!LaneAdmission {
+    const pool = lane.pool;
+    lane.mutex.lock();
+    if (lane.failed.load(.acquire)) {
+        lane.mutex.unlock();
+        return .unavailable;
+    }
+    const cap = pool.options.active_per_thread + pool.options.queue_per_thread;
+    const occupied = lane.active_count.load(.acquire) + lane.qlen;
+    if (occupied >= cap or lane.qlen >= lane.queue.len) {
+        lane.mutex.unlock();
+        return .busy;
+    }
+    const at = (lane.qhead + lane.qlen) % lane.queue.len;
+    lane.queue[at] = job;
+    lane.qlen += 1;
+    lane.tail_uncommitted = true;
+    lane.tail_rewake = false;
+    lane.mutex.unlock();
+
+    while (true) {
+        notifyLane(lane) catch {
+            lane.mutex.lock();
+            discardUncommittedTail(lane);
+            lane.mutex.unlock();
+            return error.PoolStopped;
+        };
+        lane.mutex.lock();
+        if (pool.stopping.load(.acquire) or lane.failed.load(.acquire)) {
+            discardUncommittedTail(lane);
+            lane.mutex.unlock();
+            return error.PoolStopped;
+        }
+        if (!lane.tail_rewake) {
+            lane.tail_uncommitted = false;
+            lane.mutex.unlock();
+            return .accepted;
+        }
+        lane.tail_rewake = false;
+        lane.mutex.unlock();
+    }
 }
 
 fn releaseActivationCredit(lane: *Lane) void {

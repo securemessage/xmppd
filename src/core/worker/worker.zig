@@ -6603,6 +6603,96 @@ test "F7 handshake pool admission is bounded" {
     try std.testing.expect(pool.counters.refused.load(.monotonic) >= 1);
 }
 
+var pool_for_wake_hook: ?*handshake_pool_mod.Pool = null;
+var pool_wake_unlocked = false;
+var pool_wake_error = false;
+var pool_promote_blocked = std.atomic.Value(bool).init(false);
+
+fn failPoolWakeHook(lane_mutex: *std.Thread.Mutex) bool {
+    if (!lane_mutex.tryLock()) {
+        pool_wake_unlocked = false;
+        return true;
+    }
+    pool_wake_unlocked = true;
+    lane_mutex.unlock();
+    if (pool_for_wake_hook) |pool| {
+        pool.lanes[0].loop.waker().notify() catch {
+            pool_wake_error = true;
+        };
+    }
+    const deadline = std.time.milliTimestamp() + 5_000;
+    while (!pool_promote_blocked.load(.acquire) and std.time.milliTimestamp() < deadline) {
+        std.Thread.yield() catch {
+            pool_wake_error = true;
+            break;
+        };
+    }
+    return true;
+}
+
+fn markPoolPromoteBlocked() void {
+    pool_promote_blocked.store(true, .release);
+}
+
+test "F7 handshake pool wake runs outside lane mutex and rolls back on notify failure" {
+    const allocator = std.testing.allocator;
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const pem_path = try connection_mod.makeTestPem(allocator, tmp.dir);
+    defer allocator.free(pem_path);
+    var server_ctx = try ssl.SslContext.initServer(pem_path, pem_path);
+    defer server_ctx.deinit();
+
+    var pool: handshake_pool_mod.Pool = undefined;
+    try pool.init(allocator, .{
+        .workers = 1,
+        .threads = 1,
+        .active_per_thread = 1,
+        .queue_per_thread = 1,
+        .timeout_ms = 2_000,
+    });
+    defer pool.deinit();
+    try pool.start();
+
+    const fds = try makeSocketPair();
+    defer posix.close(fds[1]);
+    var conn = try ssl.SslConn.init(server_ctx, fds[0]);
+    defer {
+        conn.deinit();
+        posix.close(fds[0]);
+    }
+
+    pool_for_wake_hook = &pool;
+    defer pool_for_wake_hook = null;
+    pool_wake_unlocked = false;
+    pool_wake_error = false;
+    pool_promote_blocked.store(false, .release);
+    handshake_pool_mod.test_hooks.notify_hook = failPoolWakeHook;
+    defer handshake_pool_mod.test_hooks.notify_hook = null;
+    handshake_pool_mod.test_hooks.promote_blocked_hook = markPoolPromoteBlocked;
+    defer handshake_pool_mod.test_hooks.promote_blocked_hook = null;
+
+    try std.testing.expectError(error.PoolStopped, pool.submit(.{
+        .worker_id = 0,
+        .token_udata = Token.init(1, 1, token_kinds.session).toUdata(),
+        .fd = fds[0],
+        .tls = .{ .conn = conn },
+    }));
+
+    try std.testing.expect(pool_wake_unlocked);
+    try std.testing.expect(!pool_wake_error);
+    try std.testing.expect(pool_promote_blocked.load(.acquire));
+    try std.testing.expect(std.c.fcntl(fds[0], std.c.F.GETFD) >= 0);
+    try std.testing.expectEqual(
+        PoolEndpointState{ .len = 0, .reserved = 0 },
+        poolEndpointState(&pool, 0),
+    );
+    try std.testing.expectEqual(@as(usize, 0), pool.lanes[0].active_count.load(.acquire));
+    try std.testing.expectEqual(@as(usize, 0), pool.lanes[0].qlen);
+    try std.testing.expect(pool.popCompletion(0) == null);
+    try std.testing.expectEqual(@as(u64, 1), pool.counters.refused.load(.monotonic));
+}
+
 test "Server: pooled STARTTLS handoff removes fd and TLS ownership from the worker" {
     const allocator = std.testing.allocator;
     defer connection_mod.dirtyForWorker(0).* = .{};
