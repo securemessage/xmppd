@@ -372,6 +372,19 @@ pub const ChangeList = struct {
         if (one_shot) flags |= std.c.EV.ONESHOT;
         var ev = makeKevent(ident, std.c.EVFILT.TIMER, flags, udata);
         ev.data = @intCast(interval_ms);
+        // A delete staged earlier for this ident must not precede the add
+        // into the kernel: the failure receipt of one entry of a same-key
+        // delete/add pair is unattributable (the kernel reports it with
+        // flags overwritten to EV_ERROR), and the pair is redundant anyway,
+        // since EV_ADD updates a live knote in place. Cancel-then-rearm
+        // within one batch collapses to the rearm.
+        for (self.buf[0..self.len]) |*staged| {
+            const same_key = staged.filter == std.c.EVFILT.TIMER and staged.ident == ident;
+            if (same_key and staged.flags & std.c.EV.DELETE != 0) {
+                staged.* = ev;
+                return;
+            }
+        }
         try self.append(ev);
     }
 
@@ -387,6 +400,17 @@ pub const ChangeList = struct {
         // callout firing into an owner that already cleared the ident, and
         // for a never-armed timer the delete is harmless ENOENT churn the
         // receipt filter drops. Stripping first guarantees the slot.
+        // A lone delete already staged for the ident makes a repeated
+        // cancellation a no-op: re-staging it at the tail would move it
+        // behind arms another cancellation freed no callout for.
+        var entries: usize = 0;
+        var delete_seen = false;
+        for (self.buf[0..self.len]) |staged| {
+            if (staged.filter != std.c.EVFILT.TIMER or staged.ident != ident) continue;
+            entries += 1;
+            if (staged.flags & std.c.EV.DELETE != 0) delete_seen = true;
+        }
+        if (entries == 1 and delete_seen) return;
         var i: usize = 0;
         while (i < self.len) {
             const ev = self.buf[i];
@@ -523,6 +547,19 @@ pub const EventLoop = struct {
     /// - `error.SystemResources` — kernel failed to allocate kqueue
     /// - `error.OutOfMemory` — allocator failed to allocate event buffers
     pub fn init(allocator: std.mem.Allocator, max_events: u16) !EventLoop {
+        return initWithArmBacklog(allocator, max_events, max_events);
+    }
+
+    /// init with an explicit arm-failure deferral capacity. The deferral
+    /// must cover one batch's worst overflow: every change in the batch is
+    /// a rejected mandatory timer arm and the event buffer is full, so the
+    /// production loops pass their changelist capacity. Anything less can
+    /// strand an owner on a deadline that never armed.
+    pub fn initWithArmBacklog(
+        allocator: std.mem.Allocator,
+        max_events: u16,
+        arm_backlog: u16,
+    ) !EventLoop {
         const kq = try posix.kqueue();
         errdefer posix.close(kq);
 
@@ -532,7 +569,7 @@ pub const EventLoop = struct {
         const result_buf = try allocator.alloc(Event, max_events);
         errdefer allocator.free(result_buf);
 
-        const deferred = try allocator.alloc(posix.Kevent, max_events);
+        const deferred = try allocator.alloc(posix.Kevent, arm_backlog);
         errdefer allocator.free(deferred);
 
         // The self-wake knote lives for the loop's lifetime; EV_CLEAR so a
@@ -546,14 +583,12 @@ pub const EventLoop = struct {
             .data = 0,
             .udata = (Token{ .index = 0, .gen = 0, .kind = token_kinds.self_wake }).toUdata(),
         };
+        // The errdefers above own every acquisition made so far: this arm
+        // only translates the error, it must not free anything itself.
         keventctl(kq, &.{add_user}) catch |err| {
-            allocator.free(deferred);
-            allocator.free(result_buf);
-            allocator.free(event_buf);
-            posix.close(kq);
-            return switch (err) {
-                else => error.SystemResources,
-            };
+            switch (err) {
+                else => return error.SystemResources,
+            }
         };
 
         return EventLoop{
@@ -927,16 +962,23 @@ pub const EventLoop = struct {
         // kernel delivers this pass.
         var base: usize = 0;
         if (self.deferred_len > 0) {
+            // The backlog drains ahead of new kernel events and is never
+            // dropped: what does not fit this batch stays deferred for the
+            // next one. A full backlog consumes the whole buffer, so the
+            // drain can never starve behind fresh traffic, and the batch
+            // below polls zero-time because these receipts already exist.
             const n = @min(self.deferred_len, self.event_buf.len);
             @memcpy(self.event_buf[0..n], self.deferred[0..n]);
-            if (n < self.deferred_len) {
-                std.log.scoped(.xmppd).warn(
-                    "kevent: dropped {d} deferred arm-failure receipts (deferral exceeded one batch)",
-                    .{self.deferred_len - n},
+            const rest = self.deferred_len - n;
+            if (rest > 0) {
+                std.mem.copyForwards(
+                    posix.Kevent,
+                    self.deferred[0..rest],
+                    self.deferred[n..self.deferred_len],
                 );
             }
             base = n;
-            self.deferred_len = 0;
+            self.deferred_len = rest;
         }
 
         const count = base + (self.keventHardened(changelist, timeout_ptr, base) catch |err| {
@@ -1188,8 +1230,13 @@ pub const EventLoop = struct {
 
     /// Whether an identical genuine event was already harvested earlier in
     /// this batch submission (an earlier chunk's scan, or the deferral
-    /// drain at the front of the buffer).
+    /// drain at the front of the buffer). Only a level-triggered knote the
+    /// handler has not consumed yet can legitimately redeliver within one
+    /// batch: a one-shot knote is removed and an edge-triggered one's state
+    /// is cleared on delivery, so a second delivery of either belongs to a
+    /// newer registration and must survive.
     fn alreadyHarvested(self: *EventLoop, ev: posix.Kevent, end: usize) bool {
+        if (ev.flags & (std.c.EV.ONESHOT | std.c.EV.CLEAR) != 0) return false;
         for (self.event_buf[0..end]) |prior| {
             if (prior.flags & std.c.EV.ERROR != 0) continue;
             if (prior.ident == ev.ident and prior.filter == ev.filter) return true;
@@ -2300,6 +2347,167 @@ test "EventLoop: a rejected timer arm reaches its owner even with a full event b
         }
     }
     try std.testing.expect(found);
+}
+
+test "EventLoop: deferral overflow drains across batches without losing a receipt" {
+    // Six rejected arms at zero receipt capacity defer into a backlog the
+    // four-slot event buffer cannot drain in one batch. The old drain
+    // copied one buffer worth and discarded the rest; now the remainder
+    // stays deferred and every owner still learns its arm never existed.
+    var loop = try EventLoop.initWithArmBacklog(std.testing.allocator, 4, 8);
+    defer loop.deinit();
+
+    var pipes: [4][2]posix.fd_t = undefined;
+    for (0..4) |i| {
+        pipes[i] = try posix.pipe();
+        _ = try posix.write(pipes[i][1], "x");
+    }
+    defer for (0..4) |i| {
+        posix.close(pipes[i][0]);
+        posix.close(pipes[i][1]);
+    };
+
+    var changes: [10]posix.Kevent = undefined;
+    for (0..4) |i| {
+        changes[i] = posix.Kevent{
+            .ident = @intCast(pipes[i][0]),
+            .filter = std.c.EVFILT.READ,
+            .flags = std.c.EV.ADD,
+            .fflags = 0,
+            .data = 0,
+            .udata = 0,
+        };
+    }
+    for (0..6) |t| {
+        changes[4 + t] = posix.Kevent{
+            .ident = 5100 + t,
+            .filter = std.c.EVFILT.TIMER,
+            .flags = std.c.EV.ADD | std.c.EV.ONESHOT,
+            .fflags = 0,
+            .data = -1,
+            .udata = 0,
+        };
+    }
+
+    _ = try loop.submitAndPoll(&changes, 0);
+
+    var seen = [_]bool{false} ** 6;
+    var attempts: usize = 0;
+    while (attempts < 8) : (attempts += 1) {
+        var all = true;
+        for (seen) |s| {
+            if (!s) all = false;
+        }
+        if (all) break;
+        for (try loop.poll(0)) |ev| {
+            if (ev != .timer or !ev.timer.arm_failed) continue;
+            for (0..6) |t| {
+                if (ev.timer.ident == 5100 + t) seen[t] = true;
+            }
+        }
+    }
+    for (seen) |s| try std.testing.expect(s);
+}
+
+test "EventLoop: a consumed one-shot redelivery is not deduplicated" {
+    // A one-shot knote is removed on delivery, so when a later chunk in
+    // the same batch re-arms the same ident and the scan returns it, that
+    // event belongs to the newer registration: collapsing it as a
+    // duplicate consumes a readiness the owner never sees. The batch is
+    // arranged so chunk one delivers the first registration and chunk
+    // two still has scan capacity for the second: the filler registers
+    // without being readable, so it produces no event of its own.
+    var loop = try EventLoop.init(std.testing.allocator, 2);
+    defer loop.deinit();
+
+    const p = try posix.pipe();
+    defer posix.close(p[0]);
+    defer posix.close(p[1]);
+    _ = try posix.write(p[1], "x");
+
+    const filler_pipe = try posix.pipe();
+    defer posix.close(filler_pipe[0]);
+    defer posix.close(filler_pipe[1]);
+
+    const filler = posix.Kevent{
+        .ident = @intCast(filler_pipe[0]),
+        .filter = std.c.EVFILT.READ,
+        .flags = std.c.EV.ADD,
+        .fflags = 0,
+        .data = 0,
+        .udata = 222,
+    };
+    const oneshot_ev = posix.Kevent{
+        .ident = @intCast(p[0]),
+        .filter = std.c.EVFILT.READ,
+        .flags = std.c.EV.ADD | std.c.EV.ONESHOT,
+        .fflags = 0,
+        .data = 0,
+        .udata = 111,
+    };
+    const rearm = posix.Kevent{
+        .ident = @intCast(p[0]),
+        .filter = std.c.EVFILT.READ,
+        .flags = std.c.EV.ADD | std.c.EV.ONESHOT,
+        .fflags = 0,
+        .data = 0,
+        .udata = 333,
+    };
+    const batch = [_]posix.Kevent{ filler, oneshot_ev, rearm };
+    const events = try loop.submitAndPoll(&batch, 0);
+
+    var first_seen = false;
+    var rearm_seen = false;
+    for (events) |ev| {
+        if (ev != .fd_readable) continue;
+        if (ev.fd_readable.udata == 111) first_seen = true;
+        if (ev.fd_readable.udata == 333) rearm_seen = true;
+    }
+    try std.testing.expect(first_seen);
+    try std.testing.expect(rearm_seen);
+}
+
+test "EventLoop: cancel-then-rearm in one batch produces no false arm failure" {
+    // Stage an add for a never-armed ident, cancel it, then re-add: the
+    // batch must collapse to the final add alone, because the delete's
+    // ENOENT receipt is unattributable and would surface as a rejection
+    // of an arm the kernel actually accepted.
+    var loop = try EventLoop.init(std.testing.allocator, 4);
+    defer loop.deinit();
+
+    var scratch: [8]posix.Kevent = undefined;
+    var cl = ChangeList.init(&scratch);
+    try cl.addTimer(6200, 50, true, 0);
+    try cl.removeTimer(6200);
+    try cl.addTimer(6200, 50, true, 0);
+
+    var adds: usize = 0;
+    var deletes: usize = 0;
+    for (cl.slice()) |ev| {
+        if (ev.filter != std.c.EVFILT.TIMER or ev.ident != 6200) continue;
+        if (ev.flags & std.c.EV.DELETE != 0) deletes += 1;
+        if (ev.flags & std.c.EV.ADD != 0) adds += 1;
+    }
+    try std.testing.expectEqual(@as(usize, 1), adds);
+    try std.testing.expectEqual(@as(usize, 0), deletes);
+
+    // Submitted for real: the arm succeeds and the owner never sees a
+    // spurious rejection for it.
+    const events = try loop.submitAndPoll(cl.slice(), 0);
+    for (events) |ev| {
+        if (ev == .timer and ev.timer.ident == 6200 and ev.timer.arm_failed) {
+            return error.TestUnexpectedResult;
+        }
+    }
+    // The live timer really exists: it fires inside its interval.
+    var fired = false;
+    var attempts: usize = 0;
+    while (attempts < 10 and !fired) : (attempts += 1) {
+        for (try loop.poll(100)) |ev| {
+            if (ev == .timer and ev.timer.ident == 6200 and !ev.timer.arm_failed) fired = true;
+        }
+    }
+    try std.testing.expect(fired);
 }
 
 test "EventLoop: a timer receipt with EV_ERROR translates as the timer, fail-closed" {
