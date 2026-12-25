@@ -245,10 +245,18 @@ pub fn handleOutboundReadable(daemon: *S2sDaemon, batch: *ChangeList, slot: usiz
         // never refresh, so a silent or padding peer expires on schedule.
         const state_before = conn.state;
         const stream_before = conn.stream.state;
+        const gen_before = daemon.outbound_gens[slot];
         processOutboundEvent(daemon, batch, slot, conn, reader, event.?);
 
         // Connection may have been closed
         if (daemon.outbound[slot] == null) return;
+        // The attempt may have been torn down instead: a success guard
+        // firing past the cap aborts the fd, resets this reader and the
+        // cursors, and backs the queue off or advances the target. The
+        // bytes past this event belong to the dead attempt: parsing them
+        // with the reset reader can only corrupt the state the teardown
+        // just established, so the pump stops at the generation change.
+        if (daemon.outbound_gens[slot] != gen_before) return;
         if (conn.state != state_before or conn.stream.state != stream_before) {
             if (!daemon.touchNegotiationDeadline(batch, conn)) return;
         }
@@ -360,18 +368,29 @@ fn processOutboundElementStart(
         }
         return;
     }
-    // A self-closing <stream:features/> carries the whole feature answer:
-    // the reader reports only its start for that spelling, so the end-of-
-    // features decision must run here or it never runs at all. This is the
-    // normal post-SASL restart response of a peer with nothing left to
-    // negotiate, and the gate that completes establishment lives in the
-    // features-end path.
-    if (std.mem.eql(u8, elem.local_name, "features") and
-        std.mem.eql(u8, elem.namespace_uri, xml.ns.streams) and
-        elem.self_closing)
-    {
+    // A features element inside the open block is a child of it, never a
+    // new answer: a self-closing one completes nothing, and a paired one
+    // nests the depth so its close cannot complete the block early.
+    const is_features = std.mem.eql(u8, elem.local_name, "features") and
+        std.mem.eql(u8, elem.namespace_uri, xml.ns.streams);
+    if (is_features and conn.featuresCloseName() != null) {
+        if (!elem.self_closing) {
+            if (std.mem.eql(u8, elem.name, conn.featuresCloseName().?)) conn.features_depth +|= 1;
+        }
+    } else if (is_features and elem.self_closing) {
+        // A self-closing <stream:features/> carries the whole feature
+        // answer: the reader reports only its start for that spelling, so
+        // the end-of-features decision must run here or it never runs at
+        // all. This is the normal post-SASL restart response of a peer
+        // with nothing left to negotiate, and the gate that completes
+        // establishment lives in the features-end path.
         handleOutboundFeaturesEnd(daemon, batch, slot, conn);
         return;
+    } else if (is_features) {
+        // A paired features block opens here: the close is matched by the
+        // captured qname rather than a fixed prefix, because the peer may
+        // bind the streams namespace to anything.
+        conn.openFeaturesBlock(elem.name);
     }
     // <starttls> features
     if (std.mem.eql(u8, elem.namespace_uri, xml.ns.tls)) {
@@ -470,7 +489,10 @@ fn handleOutboundSaslSuccess(
     // opened as a dialback callback ages before its first stanza.
     if (S2sDaemon.outboundLifecycleExpired(conn, daemon.now_ms())) {
         log.warn("outbound {s}: SASL success arrived past the lifecycle cap", .{conn.remote_domain});
-        daemon.failOutboundAttempt(batch, conn, "remote-server-timeout");
+        // The same failover the deadline path would have run had the
+        // expiry been dispatched first: a young queue tries the remaining
+        // targets rather than backing off behind a slow peer's answer.
+        daemon.advanceOrFailOutbound(batch, conn, "remote-server-timeout", .temporary);
         return;
     }
     log.info("outbound SASL success from {s}", .{conn.remote_domain});
@@ -598,7 +620,10 @@ fn answerDbAssertionVerdict(
         // that arrives past either lifecycle cap must not drain it.
         if (S2sDaemon.outboundLifecycleExpired(conn, daemon.now_ms())) {
             log.warn("outbound {s}: dialback verdict arrived past the lifecycle cap", .{conn.remote_domain});
-            daemon.failOutboundAttempt(batch, conn, "remote-server-timeout");
+            // Success and expiry must not depend on which readiness the
+            // loop dispatched first: the queue-guarded target advance is
+            // the expiry path's own failover.
+            daemon.advanceOrFailOutbound(batch, conn, "remote-server-timeout", .temporary);
             return;
         }
         log.info("outbound dialback verified by {s}", .{conn.remote_domain});
@@ -693,9 +718,18 @@ fn processOutboundElementEnd(
         }
         return;
     }
-    // End of <stream:features> — decide what to do
-    if (std.mem.eql(u8, name, "features") or std.mem.eql(u8, name, "stream:features")) {
-        handleOutboundFeaturesEnd(daemon, batch, slot, conn);
+    // End of the open features block, whatever prefix the peer bound the
+    // streams namespace to: the close matches the qname captured at its
+    // start, never a fixed spelling.
+    if (conn.featuresCloseName()) |close_name| {
+        if (std.mem.eql(u8, name, close_name)) {
+            if (conn.features_depth > 0) {
+                conn.features_depth -= 1;
+            } else {
+                conn.features_qname_len = 0;
+                handleOutboundFeaturesEnd(daemon, batch, slot, conn);
+            }
+        }
     }
 }
 
@@ -715,7 +749,10 @@ fn handleOutboundFeaturesEnd(
         // the attempt fails instead of draining late.
         if (S2sDaemon.outboundLifecycleExpired(conn, daemon.now_ms())) {
             log.warn("outbound {s}: post-auth features arrived past the lifecycle cap", .{conn.remote_domain});
-            daemon.failOutboundAttempt(batch, conn, "remote-server-timeout");
+            // The expiry-first ordering advances through the remaining
+            // targets for a young queue; readiness-first must not strand
+            // them behind a backoff instead.
+            daemon.advanceOrFailOutbound(batch, conn, "remote-server-timeout", .temporary);
             return;
         }
         log.info("outbound S2S to {s} fully established", .{conn.remote_domain});
@@ -4074,6 +4111,20 @@ pub fn makeTestCleartextConn(daemon: *S2sDaemon, origin: []const u8) !struct { c
     return .{ .conn = conn, .peer_fd = fds[1] };
 }
 
+/// Feed a paired features close the way the wire really delivers it: the
+/// block opens first so its close matches the captured qname. Tests use
+/// this wherever a bare element_end would bypass the capture the reader
+/// now requires.
+pub fn feedFeaturesEnd(
+    daemon: *S2sDaemon,
+    cl: *ChangeList,
+    conn: *OutboundConnection,
+    reader: *XmlReader,
+) void {
+    conn.openFeaturesBlock("stream:features");
+    processOutboundEvent(daemon, cl, 0, conn, reader, .{ .element_end = "stream:features" });
+}
+
 fn feedSaslOutcome(daemon: *S2sDaemon, conn: *OutboundConnection, cl: *ChangeList, reader: *XmlReader, name: []const u8) void {
     var attrs = [_]xml.Attribute{};
     const elem = xml.Element{
@@ -4155,7 +4206,7 @@ test "S2sDaemon: a SASL success after our auth request establishes the stream" {
     // <auth/> goes out and the outcome becomes acceptable.
     conn.stream.dane_verified = true;
     conn.stream.state = .features_auth;
-    processOutboundEvent(&daemon, &cl, 0, conn, &reader, .{ .element_end = "features" });
+    feedFeaturesEnd(&daemon, &cl, conn, &reader);
     try std.testing.expect(conn.sasl_auth_sent);
     try std.testing.expectEqual(connector_mod.OutboundState.authenticating, conn.state);
 
@@ -4190,7 +4241,7 @@ test "S2sDaemon: establishment disarms the outbound negotiation deadline" {
 
     conn.stream.dane_verified = true;
     conn.stream.state = .features_auth;
-    processOutboundEvent(&daemon, &cl, 0, conn, &reader, .{ .element_end = "features" });
+    feedFeaturesEnd(&daemon, &cl, conn, &reader);
     try std.testing.expect(conn.sasl_auth_sent);
     // Negotiating: the deadline is still armed through the auth exchange.
     try std.testing.expect(conn.negotiation_ident != 0);
@@ -4204,7 +4255,7 @@ test "S2sDaemon: establishment disarms the outbound negotiation deadline" {
 
     // The post-auth features complete the negotiation: only then is the
     // deadline disarmed.
-    processOutboundEvent(&daemon, &cl, 0, conn, &reader, .{ .element_end = "features" });
+    feedFeaturesEnd(&daemon, &cl, conn, &reader);
     try std.testing.expectEqual(@as(usize, 0), conn.negotiation_ident);
 }
 
@@ -4255,7 +4306,7 @@ test "S2sDaemon: the receiver's empty post-auth features complete establishment"
     try std.testing.expect(daemon.armNegotiationDeadline(&cl, conn));
     conn.stream.dane_verified = true;
     conn.stream.state = .features_auth;
-    processOutboundEvent(&daemon, &cl, 0, conn, &reader, .{ .element_end = "features" });
+    feedFeaturesEnd(&daemon, &cl, conn, &reader);
     feedSaslOutcome(&daemon, conn, &cl, &reader, "success");
     try std.testing.expect(conn.isEstablished());
     try std.testing.expect(!conn.post_auth_complete);
@@ -4306,17 +4357,24 @@ test "S2sDaemon: post-auth features past the target negotiation cap fail with a 
         "b@them.example",
         "<message to='b@them.example'><body>x</body></message>",
     );
-    // Queue stamped young; negotiation stamped past its own cap.
+    // Both clocks young at the SASL success: it passes its own guard and
+    // the restart round trip begins.
     conn.queue_started_ms = daemon.now_ms();
-    conn.negotiation_started_ms = daemon.now_ms() - daemon_mod.NEGOTIATION_CAP_MS - 1;
+    conn.negotiation_started_ms = daemon.now_ms();
     conn.stream.dane_verified = true;
     conn.stream.state = .features_auth;
-    processOutboundEvent(&daemon, &cl, 0, conn, &reader, .{ .element_end = "features" });
+    feedFeaturesEnd(&daemon, &cl, conn, &reader);
     feedSaslOutcome(&daemon, conn, &cl, &reader, "success");
-    // SASL success itself must not start the post-auth restart here.
     try std.testing.expect(!conn.post_auth_complete);
 
-    processOutboundEvent(&daemon, &cl, 0, conn, &reader, .{ .element_end = "features" });
+    // The negotiation outlives its cap while the restart answer is in
+    // flight: the features completion is the guard that must catch it,
+    // not the SASL one, or this test proves nothing about its own name.
+    // Only the negotiation stamp moves: the two lifecycle clocks are
+    // independent and the queue must stay young, or the bounce destroys
+    // the conn instead of proving the guard's own failure path.
+    conn.negotiation_started_ms = daemon.now_ms() - daemon_mod.NEGOTIATION_CAP_MS - 1;
+    feedFeaturesEnd(&daemon, &cl, conn, &reader);
     try std.testing.expect(!conn.post_auth_complete);
     // The stanza never drained: the attempt fails instead of flushing.
     var wire: [4096]u8 = undefined;
@@ -4355,14 +4413,230 @@ test "S2sDaemon: SASL success past the target negotiation cap starts no restart"
     conn.negotiation_started_ms = daemon.now_ms() - daemon_mod.NEGOTIATION_CAP_MS - 1;
     conn.stream.dane_verified = true;
     conn.stream.state = .features_auth;
-    processOutboundEvent(&daemon, &cl, 0, conn, &reader, .{ .element_end = "features" });
+    feedFeaturesEnd(&daemon, &cl, conn, &reader);
+
+    // Baseline drain: everything the conn wrote before the verdict leaves
+    // the wire, so what remains after it is only what the verdict caused.
+    var pre: [4096]u8 = undefined;
+    _ = drainTlsPeer(&link.peer, &pre);
     feedSaslOutcome(&daemon, conn, &cl, &reader, "success");
 
-    // No restart stream was written and the attempt failed instead.
+    // No restart stream was written: the verdict's own proof is the
+    // absence of a stream open after it, not of stanza bytes the restart
+    // never carries anyway.
     var wire: [4096]u8 = undefined;
     const got = wire[0..drainTlsPeer(&link.peer, &wire)];
-    try std.testing.expect(std.mem.indexOf(u8, got, "<body>x</body>") == null);
+    try std.testing.expect(std.mem.indexOf(u8, got, "<stream:stream") == null);
     try std.testing.expect(!conn.post_auth_complete);
+}
+
+test "S2sDaemon: post-auth features complete under any streams prefix" {
+    // The close of a paired features block matches the qname captured at
+    // its start: a peer binding the streams namespace to x rather than
+    // stream is legal XML, and its close must complete the negotiation.
+    const alloc = std.testing.allocator;
+    var daemon = try S2sDaemon.init(alloc, "us.example");
+    defer daemon.deinit();
+    daemon.now_ms = daemon_mod.testNowMs;
+    daemon_mod.test_now_ms.store(1_000_000, .monotonic);
+
+    var link = try makeTestTlsLink(&daemon, "them.example");
+    defer link.deinit();
+    const conn = link.conn;
+
+    var scratch: [8]posix.Kevent = undefined;
+    var cl = ChangeList.init(&scratch);
+    var reader = XmlReader.init(alloc);
+    defer reader.deinit();
+
+    try conn.queueStanza(
+        alloc,
+        0,
+        "a@us.example",
+        "b@them.example",
+        "<message to='b@them.example'><body>x</body></message>",
+    );
+    conn.queue_started_ms = daemon.now_ms();
+    conn.negotiation_started_ms = daemon.now_ms();
+    conn.stream.dane_verified = true;
+    conn.stream.state = .features_auth;
+    feedFeaturesEnd(&daemon, &cl, conn, &reader);
+    feedSaslOutcome(&daemon, conn, &cl, &reader, "success");
+    try std.testing.expect(!conn.post_auth_complete);
+
+    // The restart answer binds the streams namespace to x and pairs its
+    // features with that prefix, byte for byte legal XML.
+    feedWireBytes(&daemon, &cl, conn, &reader, "<stream:stream xmlns='jabber:server'" ++
+        " xmlns:stream='http://etherx.jabber.org/streams'" ++
+        " xmlns:x='http://etherx.jabber.org/streams'" ++
+        " xmlns:db='jabber:server:dialback'" ++
+        " from='them.example' to='us.example' version='1.0' id='sid-9'>" ++
+        "<x:features></x:features>");
+
+    try std.testing.expect(conn.post_auth_complete);
+    try std.testing.expectEqual(@as(usize, 0), conn.pendingCount());
+}
+
+test "S2sDaemon: a nested features element completes nothing early" {
+    // Non-conformant but parseable input: a features element inside the
+    // open block is a child. Its own close, self-closing spelling or
+    // paired, must not run the completion before the outer block ends.
+    const alloc = std.testing.allocator;
+    var daemon = try S2sDaemon.init(alloc, "us.example");
+    defer daemon.deinit();
+    daemon.now_ms = daemon_mod.testNowMs;
+    daemon_mod.test_now_ms.store(1_000_000, .monotonic);
+
+    var link = try makeTestTlsLink(&daemon, "them.example");
+    defer link.deinit();
+    const conn = link.conn;
+
+    var scratch: [8]posix.Kevent = undefined;
+    var cl = ChangeList.init(&scratch);
+    var reader = XmlReader.init(alloc);
+    defer reader.deinit();
+
+    conn.queue_started_ms = daemon.now_ms();
+    conn.negotiation_started_ms = daemon.now_ms();
+    conn.stream.dane_verified = true;
+    conn.stream.state = .features_auth;
+    feedFeaturesEnd(&daemon, &cl, conn, &reader);
+    feedSaslOutcome(&daemon, conn, &cl, &reader, "success");
+    try std.testing.expect(!conn.post_auth_complete);
+
+    // Self-closing nested inside the outer paired block: no completion.
+    feedWireBytes(&daemon, &cl, conn, &reader, "<stream:stream xmlns='jabber:server'" ++
+        " xmlns:stream='http://etherx.jabber.org/streams'" ++
+        " xmlns:db='jabber:server:dialback'" ++
+        " from='them.example' to='us.example' version='1.0' id='sid-9'>" ++
+        "<stream:features><stream:features/>");
+    try std.testing.expect(!conn.post_auth_complete);
+
+    // The nested paired close decrements the depth: still no completion.
+    feedWireBytes(&daemon, &cl, conn, &reader, "<stream:features></stream:features>");
+    try std.testing.expect(!conn.post_auth_complete);
+
+    // The outer close completes exactly once.
+    feedWireBytes(&daemon, &cl, conn, &reader, "</stream:features>");
+    try std.testing.expect(conn.post_auth_complete);
+}
+
+test "S2sDaemon: the read pump discards trailing bytes of a torn-down attempt" {
+    // Driven through the pump itself: the features completion and the
+    // trailing junk share one recv. The completion fires the expired-cap
+    // guard, which aborts the fd and resets the reader; the junk after it
+    // belongs to the dead attempt and must never parse, or a reset-reader
+    // parse error would close the queue the guard just backed off.
+    const alloc = std.testing.allocator;
+    var daemon = try S2sDaemon.init(alloc, "us.example");
+    defer daemon.deinit();
+    daemon.now_ms = daemon_mod.testNowMs;
+    daemon_mod.test_now_ms.store(1_000_000, .monotonic);
+
+    var link = try makeTestTlsLink(&daemon, "them.example");
+    defer link.deinit();
+    const conn = link.conn;
+    daemon.outbound[0] = conn;
+    const reader = try alloc.create(XmlReader);
+    reader.* = XmlReader.init(alloc);
+    daemon.outbound_readers[0] = reader;
+    defer {
+        if (daemon.outbound_readers[0]) |r| {
+            r.deinit();
+            alloc.destroy(r);
+            daemon.outbound_readers[0] = null;
+        }
+    }
+
+    try conn.queueStanza(
+        alloc,
+        0,
+        "a@us.example",
+        "b@them.example",
+        "<message to='b@them.example'><body>x</body></message>",
+    );
+    conn.queue_started_ms = daemon.now_ms();
+    conn.negotiation_started_ms = daemon.now_ms() - daemon_mod.NEGOTIATION_CAP_MS - 1;
+    conn.stream.dane_verified = true;
+    conn.handleAuthSuccess();
+
+    // One flight: the post-auth stream, the empty features answer that
+    // completes it, and junk no fresh reader accepts as a stream open.
+    const flight = "<stream:stream xmlns='jabber:server'" ++
+        " xmlns:stream='http://etherx.jabber.org/streams'" ++
+        " xmlns:db='jabber:server:dialback'" ++
+        " from='them.example' to='us.example' version='1.0' id='sid-9'>" ++
+        "<stream:features/>" ++
+        "<x></y>";
+    _ = try link.peer.write(flight);
+
+    var scratch: [16]posix.Kevent = undefined;
+    var cl = ChangeList.init(&scratch);
+    handleOutboundReadable(&daemon, &cl, 0);
+
+    // The guard tore the attempt down and the pump stopped there: the
+    // conn lives on in backoff with its queue, never destroyed by the
+    // trailing junk, and never advanced to flushing it either.
+    try std.testing.expect(daemon.outbound[0] == conn);
+    try std.testing.expectEqual(@as(usize, 1), conn.pendingCount());
+    try std.testing.expect(conn.retry_ident != 0 or conn.next_idx >= conn.targets.len);
+    try std.testing.expect(!conn.post_auth_complete);
+}
+
+test "S2sDaemon: a success guard past the negotiation cap advances to the next target" {
+    // The negotiation cap bounds one attempt, not the queue: a young queue
+    // with targets left owes the next target its attempt, not a bounce.
+    // The guard routes through advanceOrFailOutbound, so the success that
+    // arrives expired starts target two rather than ending the initiation.
+    const alloc = std.testing.allocator;
+    var daemon = try S2sDaemon.init(alloc, "us.example");
+    defer daemon.deinit();
+    daemon.bindResolver();
+    daemon.now_ms = daemon_mod.testNowMs;
+    daemon_mod.test_now_ms.store(1_000_000, .monotonic);
+
+    var link = try makeTestTlsLink(&daemon, "them.example");
+    defer link.deinit();
+    const conn = link.conn;
+
+    var scratch: [16]posix.Kevent = undefined;
+    var cl = ChangeList.init(&scratch);
+    var reader = XmlReader.init(alloc);
+    defer reader.deinit();
+
+    try conn.queueStanza(
+        alloc,
+        0,
+        "a@us.example",
+        "b@them.example",
+        "<message to='b@them.example'><body>x</body></message>",
+    );
+    conn.queue_started_ms = daemon.now_ms();
+    conn.negotiation_started_ms = daemon.now_ms() - daemon_mod.NEGOTIATION_CAP_MS - 1;
+
+    // Two targets, the first in flight: the expired success abandons it
+    // and the second owes the queue its attempt.
+    conn.adoptTargets((try fabricateResolution(alloc, &.{
+        .{ .addr = "127.0.0.1", .port = 9 },
+        .{ .addr = "127.0.0.1", .port = 9 },
+    })).targets);
+    for (conn.targets) |*t| {
+        alloc.free(t.host);
+        t.host = try alloc.dupe(u8, "them.example");
+    }
+    conn.next_idx = 1;
+
+    conn.stream.dane_verified = true;
+    conn.stream.state = .features_auth;
+    feedFeaturesEnd(&daemon, &cl, conn, &reader);
+    feedSaslOutcome(&daemon, conn, &cl, &reader, "success");
+
+    // The queue survived with its stanza, the initiation did not bounce,
+    // and the second target is the one now being attempted.
+    try std.testing.expectEqual(@as(usize, 1), conn.pendingCount());
+    try std.testing.expect(!conn.queue_expired_inflight);
+    try std.testing.expectEqual(@as(usize, 2), conn.next_idx);
+    try std.testing.expect(conn.state == .connecting);
 }
 
 test "S2sDaemon: post-auth features past the queue cap fail instead of flushing" {
@@ -4393,7 +4667,7 @@ test "S2sDaemon: post-auth features past the queue cap fail instead of flushing"
     conn.queue_started_ms = daemon.now_ms();
     conn.stream.dane_verified = true;
     conn.stream.state = .features_auth;
-    processOutboundEvent(&daemon, &cl, 0, conn, &reader, .{ .element_end = "features" });
+    feedFeaturesEnd(&daemon, &cl, conn, &reader);
     feedSaslOutcome(&daemon, conn, &cl, &reader, "success");
     try std.testing.expect(conn.isEstablished());
 
@@ -4401,7 +4675,7 @@ test "S2sDaemon: post-auth features past the queue cap fail instead of flushing"
     // landing now must not drain a dead queue.
     daemon_mod.test_now_ms.store(1_000_000 + 121_000, .monotonic);
     cl.reset();
-    processOutboundEvent(&daemon, &cl, 0, conn, &reader, .{ .element_end = "features" });
+    feedFeaturesEnd(&daemon, &cl, conn, &reader);
     // The dead queue bounces the whole initiation: the conn leaves the
     // pool instead of completing or advancing.
     try std.testing.expect(daemon.pool.connections.get("them.example") == null);
@@ -4433,7 +4707,7 @@ test "S2sDaemon: SASL success past the queue cap never starts the restart" {
     conn.queue_started_ms = daemon.now_ms();
     conn.stream.dane_verified = true;
     conn.stream.state = .features_auth;
-    processOutboundEvent(&daemon, &cl, 0, conn, &reader, .{ .element_end = "features" });
+    feedFeaturesEnd(&daemon, &cl, conn, &reader);
     try std.testing.expect(conn.sasl_auth_sent);
 
     daemon_mod.test_now_ms.store(1_000_000 + 121_000, .monotonic);

@@ -185,6 +185,16 @@ pub const OutboundConnection = struct {
     /// Parse depth while reading a peer's type='error' verdict: 0 outside
     /// one, 1 inside the db:result/db:verify element, 2 inside its <error/>
     /// child, deeper content swallowed until the verdict closes.
+    /// Qualified name of the stream features block currently open on this
+    /// attempt, captured at its start element. The close is matched by
+    /// this exact qname so a peer binding the streams namespace to any
+    /// prefix still completes the block; empty means no block is open.
+    features_qname_buf: [80]u8 = undefined,
+    features_qname_len: u8 = 0,
+    /// Nesting depth of further same-qname features elements inside the
+    /// open block: their closes decrement here rather than completing the
+    /// block early.
+    features_depth: u8 = 0,
     db_error_depth: u8 = 0,
     /// Stanza error condition captured from the verdict's <error/> child
     /// (informational; logged when the verdict closes).
@@ -387,6 +397,24 @@ pub const OutboundConnection = struct {
     /// SASL request was sent does not. The caller must first give any
     /// unfinished stanza represented in write_stanzas its terminal answer;
     /// this reset drops the wire bytes those entries describe.
+    /// Record the qualified name of the features block that just opened.
+    /// Names longer than the capture buffer are not tracked: the close of
+    /// one falls back to no completion, exactly an unanswerable peer.
+    pub fn openFeaturesBlock(self: *OutboundConnection, qname: []const u8) void {
+        if (qname.len > self.features_qname_buf.len) {
+            self.features_qname_len = 0;
+            return;
+        }
+        @memcpy(self.features_qname_buf[0..qname.len], qname);
+        self.features_qname_len = @intCast(qname.len);
+    }
+
+    /// The close qname of the open features block, or null when none is.
+    pub fn featuresCloseName(self: *OutboundConnection) ?[]const u8 {
+        if (self.features_qname_len == 0) return null;
+        return self.features_qname_buf[0..self.features_qname_len];
+    }
+
     pub fn resetAttemptState(self: *OutboundConnection) void {
         std.debug.assert(!self.tls_pool_inflight);
         if (self.tls_conn) |*tls| {
@@ -406,6 +434,8 @@ pub const OutboundConnection = struct {
         self.error_msg = "";
         self.db_assertion_pending = false;
         self.db_assertion_errored = false;
+        self.features_qname_len = 0;
+        self.features_depth = 0;
         self.db_error_depth = 0;
         self.db_error_cond_len = 0;
         self.sasl_auth_sent = false;
