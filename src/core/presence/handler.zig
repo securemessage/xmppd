@@ -217,7 +217,11 @@ fn beginMucPresence(
 
 pub fn dispatchMucPresence(server: *Server, session: *Session, changes: *ChangeList) bool {
     const host = server.muc_host orelse return false;
-    const jid = xmpp.Jid.parse(session.stanza_to) catch return false;
+    const jid = xmpp.Jid.parse(session.stanza_to) catch |err| {
+        // Other directed presence still goes through normal routing validation.
+        log.debug("connection {d}: cannot classify MUC target: {}", .{ session.conn.id, err });
+        return false;
+    };
     if (!std.ascii.eqlIgnoreCase(jid.domain, host)) return false;
     const kind = session.stanza_type;
     muc_handler.handleMucPresence(server, session, jid.local, jid.resource, kind, changes);

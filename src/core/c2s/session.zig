@@ -1026,7 +1026,10 @@ noinline fn answerRefusal(server: *Server, session: *Session) !void {
         const buf = try server.allocator.alloc(u8, max);
         defer server.allocator.free(buf);
         var large: std.Io.Writer = .fixed(buf);
-        header.writeRefusal(&large, from, to) catch return error.ItemTooLong;
+        header.writeRefusal(&large, from, to) catch |err| {
+            log.warn("connection {d}: cannot serialize size refusal: {}", .{ session.conn.id, err });
+            return error.ItemTooLong;
+        };
         queueStanzaOrDrop(session, large.buffered(), "size refusal");
     }
 }
@@ -3252,10 +3255,16 @@ test "large stanza refusal: oversized MUC leave cannot part and normal joins def
     try feedRefusalWire(&server, af[1], "</status></presence>");
     try std.testing.expect(server.sessions[9] != null);
     try std.testing.expect(std.mem.indexOf(u8, f6Read(af[1], &rx), "policy-violation") != null);
+    try feedRefusalWire(&server, af[1], "<message to='room@conference.localhost' type='groupchat'><body>not delivered:");
+    try feedRefusalWire(&server, af[1], &body);
+    try feedRefusalWire(&server, af[1], "</body></message>");
+    const refused = f6Read(af[1], &rx);
+    try std.testing.expect(std.mem.indexOf(u8, refused, "policy-violation") != null);
+    try std.testing.expect(std.mem.indexOf(u8, refused, "not delivered:") == null);
     try feedRefusalWire(&server, af[1], "<message to='room@conference.localhost' type='groupchat'><body>still here</body></message>");
     try std.testing.expect(std.mem.indexOf(u8, f6Read(af[1], &rx), "still here") != null);
     try feedRefusalWire(&server, af[1], "<presence to='room@conference.localhost/Nick' type='unavailable'/>");
-    try std.testing.expect(registry.findByJid("room@conference.localhost") == null);
+    try std.testing.expectEqual(@as(usize, 0), room.occupant_count);
 
     _ = f6Read(af[1], &rx);
     var config = room_store_mod.RoomConfig{ .persistent = false };
