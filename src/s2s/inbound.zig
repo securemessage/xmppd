@@ -456,7 +456,9 @@ fn processInboundElementStart(
     else if (std.mem.eql(u8, elem.local_name, "verify") and
         std.mem.eql(u8, elem.namespace_uri, xml.ns.dialback))
     {
-        if (!daemon.touchInboundDeadline(batch, session)) return;
+        // No progress touch at the bare element: an empty verify never
+        // carries key text, never reaches the answer, and must not renew
+        // the pre-auth deadline. The touch lives at the answer instead.
         session.startDbVerify(
             inboundAttr(elem, "from"),
             inboundAttr(elem, "to"),
@@ -555,6 +557,9 @@ fn answerInboundDbVerify(
     text_content: []const u8,
     batch: *ChangeList,
 ) void {
+    // Key text is the acceptance point: the exchange actually advanced,
+    // so the deadline renews here rather than at the bare element.
+    if (!daemon.touchInboundDeadline(batch, session)) return;
     const from = session.getDbVerifyFrom();
     const to = session.getDbVerifyTo();
     const verify_id = session.getDbVerifyId();
@@ -3096,7 +3101,7 @@ test "S2sDaemon: a cached DANE completion across the lifecycle cap closes before
     var scratch: [16]posix.Kevent = undefined;
     var cl = ChangeList.init(&scratch);
     try std.testing.expect(daemon.armInboundDeadline(&cl, in1.session));
-    in1.session.deadline_started_ms = std.time.milliTimestamp() - 121_000;
+    in1.session.deadline_started_ms = daemon.now_ms() - 121_000;
 
     try std.testing.expect(performInboundDane(&daemon, &cl, in1.session, "them.example"));
     try std.testing.expect(daemon.getInbound(1) == null);
@@ -4517,6 +4522,68 @@ test "S2sDaemon: an accepted SASL EXTERNAL attempt refreshes the lifecycle deadl
         }
     }
     try std.testing.expect(saw_timer_op);
+}
+
+fn dispatchDbVerify(daemon: *S2sDaemon, session: *S2sSession, cl: *ChangeList) void {
+    var attrs: [3]xml.Attribute = undefined;
+    attrs[0] = .{ .name = "from", .value = "them.example", .prefix = "", .local_name = "from" };
+    attrs[1] = .{ .name = "to", .value = "us.example", .prefix = "", .local_name = "to" };
+    attrs[2] = .{ .name = "id", .value = "v1", .prefix = "", .local_name = "id" };
+    const elem: xml.Element = .{
+        .name = "verify",
+        .prefix = "db",
+        .local_name = "verify",
+        .namespace_uri = xml.ns.dialback,
+        .attributes = &attrs,
+        .self_closing = false,
+    };
+    processInboundElementStart(daemon, session, daemon.readers[1].?, elem, cl);
+}
+
+test "S2sDaemon: an empty db:verify element does not refresh the lifecycle deadline" {
+    // The bare element carries no key text and is never answered, so it
+    // is not progress: a peer streaming empty verifies must not hold the
+    // pre-authentication window open. Driven through element dispatch,
+    // not the answer helper, because the defect lived at dispatch.
+    const alloc = std.testing.allocator;
+    var daemon = try S2sDaemon.init(alloc, "us.example");
+    defer daemon.deinit();
+
+    const in1 = try makeTestInbound(alloc, &daemon, 1);
+    defer posix.close(in1.peer_fd);
+    in1.session.stream.state = .features_auth;
+    in1.session.deadline_ident = 4246;
+
+    var scratch: [16]posix.Kevent = undefined;
+    var cl = ChangeList.init(&scratch);
+    dispatchDbVerify(&daemon, in1.session, &cl);
+
+    try std.testing.expect(in1.session.db_verify_pending);
+    for (cl.slice()) |ev| {
+        try std.testing.expect(!(ev.filter == std.c.EVFILT.TIMER and ev.ident == 4246));
+    }
+}
+
+test "S2sDaemon: db:verify key text refreshes the lifecycle deadline at the answer" {
+    const alloc = std.testing.allocator;
+    var daemon = try S2sDaemon.init(alloc, "us.example");
+    defer daemon.deinit();
+
+    const in1 = try makeTestInbound(alloc, &daemon, 1);
+    defer posix.close(in1.peer_fd);
+    in1.session.stream.state = .features_auth;
+    in1.session.deadline_ident = 4247;
+
+    var scratch: [16]posix.Kevent = undefined;
+    var cl = ChangeList.init(&scratch);
+    dispatchDbVerify(&daemon, in1.session, &cl);
+    processInboundEvent(&daemon, in1.session, daemon.readers[1].?, .{ .text = "keybytes" }, &cl);
+
+    var touched = false;
+    for (cl.slice()) |ev| {
+        if (ev.filter == std.c.EVFILT.TIMER and ev.ident == 4247) touched = true;
+    }
+    try std.testing.expect(touched);
 }
 
 test "S2sDaemon: an empty dialback key submission does not refresh the lifecycle deadline" {
