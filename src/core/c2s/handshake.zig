@@ -1,0 +1,469 @@
+//! Worker-side STARTTLS admission, socket ownership transfer and completion.
+
+const std = @import("std");
+const posix = std.posix;
+const net = @import("net");
+const Token = @import("net_token").Token;
+const pool_mod = @import("handshake_pool");
+const worker = @import("../worker/worker.zig");
+const Server = worker.Server;
+const loop_mod = @import("../worker/loop.zig");
+const ChangeList = loop_mod.ChangeList;
+const lifecycle = @import("lifecycle.zig");
+const c2s = @import("session.zig");
+const Session = c2s.Session;
+const ssl = @import("ssl");
+
+const log = std.log.scoped(.xmppd);
+const batch_size = 64;
+const none: u32 = 0; // Slot zero is reserved by the worker.
+
+pub const Deferred = struct {
+    head: u32 = none,
+    tail: u32 = none,
+    retry_ready: bool = false,
+    count: u64 = 0,
+    timed_out: u64 = 0,
+};
+
+pub fn admit(server: *Server, session: *Session, changes: *ChangeList) bool {
+    const fd = session.conn.fd;
+    changes.removeRead(fd) catch |err| return refuse(server, session, changes, err);
+    changes.removeWrite(fd) catch |err| return refuse(server, session, changes, err);
+    const deadline_ms = net.monotonicMs() +| server.handshake_pool.?.options.timeout_ms;
+    // An already parked head owns the next admission attempt.
+    if (server.handshake_deferred.head == none) {
+        submit(server, session) catch |err| switch (err) {
+            error.PoolBusy => {
+                enqueue(server, session, deadline_ms);
+                return true;
+            },
+            else => return refuse(server, session, changes, err),
+        };
+    } else {
+        enqueue(server, session, deadline_ms);
+    }
+    return true;
+}
+
+fn submit(server: *Server, session: *Session) pool_mod.Error!void {
+    const released = session.conn.releaseTlsForPool() orelse return error.Unexpected;
+    errdefer session.conn.restoreTlsFromPool(released.fd, released.tls);
+    try server.handshake_pool.?.submit(.{
+        .worker_id = server.worker_id,
+        .token_udata = server.sessionToken(session.conn.id).toUdata(),
+        .fd = released.fd,
+        .tls = released.tls,
+    });
+    log.info("connection {d} starting pooled TLS handshake", .{session.conn.id});
+}
+
+fn refuse(server: *Server, session: *Session, changes: *ChangeList, err: anyerror) bool {
+    log.warn("connection {d} TLS handshake admission refused: {s}", .{
+        session.conn.id, @errorName(err),
+    });
+    lifecycle.closeSession(server, session.conn.id, changes);
+    return false;
+}
+
+fn enqueue(server: *Server, session: *Session, deadline_ms: u64) void {
+    const fifo = &server.handshake_deferred;
+    const id: u32 = @intCast(session.conn.id);
+    std.debug.assert(id != none);
+    std.debug.assert(session.tls_deferred_until_ms == 0);
+    session.tls_deferred_until_ms = deadline_ms;
+    session.tls_deferred_prev = fifo.tail;
+    if (fifo.tail != none) {
+        server.sessions[fifo.tail].?.tls_deferred_next = id;
+    } else {
+        fifo.head = id;
+        // Recheck after arming at the batch tail: capacity may have
+        // opened since submit returned Busy, even with no local jobs.
+        fifo.retry_ready = true;
+    }
+    fifo.tail = id;
+    fifo.count += 1;
+}
+
+pub fn unlink(server: *Server, session: *Session) void {
+    if (session.tls_deferred_until_ms == 0) return;
+    const fifo = &server.handshake_deferred;
+    const prev = session.tls_deferred_prev;
+    const next = session.tls_deferred_next;
+    if (prev != none) {
+        server.sessions[prev].?.tls_deferred_next = next;
+    } else {
+        fifo.head = next;
+    }
+    if (next != none) {
+        server.sessions[next].?.tls_deferred_prev = prev;
+    } else {
+        fifo.tail = prev;
+    }
+    session.tls_deferred_until_ms = 0;
+    session.tls_deferred_prev = none;
+    session.tls_deferred_next = none;
+    if (fifo.head == none) server.handshake_pool.?.cancelCapacityWake(server.worker_id);
+}
+
+pub fn retryDeferred(server: *Server, changes: *ChangeList) !void {
+    const fifo = &server.handshake_deferred;
+    if (!fifo.retry_ready) return;
+    fifo.retry_ready = false;
+    if (fifo.head == none) return;
+    server.handshake_pool.?.armCapacityWake(server.worker_id);
+    for (0..batch_size) |_| {
+        const id = fifo.head;
+        if (id == none) return;
+        const session = server.sessions[id].?;
+        if (session.conn.isClosed() or session.sm_detached) {
+            unlink(server, session);
+            continue;
+        }
+        if (net.monotonicMs() >= session.tls_deferred_until_ms) {
+            fifo.timed_out += 1;
+            log.info("connection {d} TLS handshake timed out", .{id});
+            lifecycle.closeSession(server, id, changes);
+            continue;
+        }
+        submit(server, session) catch |err| switch (err) {
+            error.PoolBusy => return,
+            else => {
+                _ = refuse(server, session, changes, err);
+                continue;
+            },
+        };
+        unlink(server, session);
+    }
+    if (fifo.head == none) return;
+    fifo.retry_ready = true;
+    server.loop.selfWake() catch |err| {
+        log.warn("TLS admission self-wake failed: {s}", .{@errorName(err)});
+        return err;
+    };
+}
+
+pub fn readable(server: *Server, token: Token, changes: *ChangeList) void {
+    const session = server.sessionForEventToken(token) orelse return;
+    if (session.tls_deferred_until_ms != 0) return;
+    // A flush that stalled on TLS want_read gets its read event now.
+    if (session.conn.flush_want_read) {
+        session.conn.flush_want_read = false;
+        session.conn.linkDirty();
+    }
+    if (session.conn.isTlsHandshaking()) {
+        if (!session.conn.tls_pool_inflight) {
+            c2s.continueTlsHandshake(server, token.index, session, changes);
+        }
+        return;
+    }
+    c2s.handleReadable(server, token.index, changes);
+}
+
+pub fn writable(server: *Server, token: Token, changes: *ChangeList) void {
+    const session = server.sessionForEventToken(token) orelse return;
+    if (session.tls_deferred_until_ms != 0) return;
+    if (session.conn.isTlsHandshaking()) {
+        if (!session.conn.tls_pool_inflight) {
+            c2s.continueTlsHandshake(server, token.index, session, changes);
+        }
+        return;
+    }
+    c2s.handleWritable(server, token.index, changes);
+}
+
+fn drainWakePipe(fd: posix.fd_t) !void {
+    var buf: [128]u8 = undefined;
+    while (true) {
+        const size = posix.read(fd, &buf) catch |err| switch (err) {
+            error.WouldBlock => return,
+            else => return err,
+        };
+        if (size == 0) return error.HandshakeWakePipeClosed;
+    }
+}
+
+/// Drain wake bytes before results so a later producer can leave a fresh
+/// edge. Retry at the dispatch tail, after all same-batch credits are freed.
+pub fn drainCompletions(server: *Server, changes: *ChangeList) !void {
+    const pool = server.handshake_pool orelse return;
+    drainWakePipe(pool.completionFd(server.worker_id)) catch |err| {
+        log.warn("TLS handshake wake read failed: {s}", .{@errorName(err)});
+        return err;
+    };
+    while (pool.popCompletion(server.worker_id)) |comp| {
+        handleCompletion(server, comp, changes);
+    }
+    server.handshake_deferred.retry_ready = true;
+}
+
+fn destroyCompletion(comp: *pool_mod.Completion) void {
+    comp.tls.conn.deinit();
+    if (comp.fd >= 0) posix.close(comp.fd);
+    comp.fd = -1;
+}
+
+fn handleCompletion(server: *Server, result: pool_mod.Completion, changes: *ChangeList) void {
+    var comp = result;
+    const token = Token.fromUdata(comp.token_udata);
+    const live = server.validateSessionToken(token) and
+        server.sessions[token.index] != null and
+        server.sessions[token.index].?.conn.tls_pool_inflight;
+    if (!live) {
+        server.stale_token_skips += 1;
+        destroyCompletion(&comp);
+        return;
+    }
+    const id: usize = token.index;
+    const session = server.sessions[id].?;
+    if (comp.status != .success or comp.fd < 0) {
+        switch (comp.status) {
+            .timed_out => log.info("connection {d} TLS handshake timed out", .{id}),
+            .local_failed => log.info("connection {d} TLS handshake pool failed locally", .{id}),
+            .handshake_failed => log.info("connection {d} TLS handshake failed", .{id}),
+            .verification_failed => log.info("connection {d} TLS certificate verification failed", .{id}),
+            .verification_inconclusive => log.info("connection {d} TLS certificate verification inconclusive", .{id}),
+            .success => log.info("connection {d} TLS handshake detach failed", .{id}),
+        }
+        destroyCompletion(&comp);
+        session.conn.failTlsPoolHandoff();
+        lifecycle.closeSession(server, id, changes);
+        return;
+    }
+
+    session.conn.adoptTlsFromPool(comp.fd, comp.tls);
+    c2s.completeTlsHandshake(server, id, session, changes);
+    if (server.sessions[id] != null and !session.conn.isClosed()) {
+        changes.addWriteDisabled(session.conn.fd, token.toUdata()) catch |err| {
+            log.warn("connection {d} write arm after TLS failed: {s}", .{ id, @errorName(err) });
+            lifecycle.closeSession(server, id, changes);
+        };
+    }
+}
+
+fn initTestServer(server: *Server, pool: *pool_mod.Pool, worker_id: u16) !void {
+    const allocator = std.testing.allocator;
+    try server.initWithMaxSessions("localhost", "127.0.0.1", 0, allocator, 128);
+    errdefer server.deinit();
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const pem = try worker.connection_mod.makeTestPem(allocator, tmp.dir);
+    defer allocator.free(pem);
+    server.ssl_ctx = try ssl.SslContext.initServer(pem, pem);
+    server.worker_id = worker_id;
+    try server.configureHandshakePool(pool);
+}
+
+fn acceptTestPeer(server: *Server) !struct { session: *Session, peer: posix.fd_t } {
+    const session = try server.allocator.create(Session);
+    errdefer server.allocator.destroy(session);
+    const fds = try c2s.makeSocketPair();
+    server.free_count -= 1;
+    const id = server.free_ids[server.free_count];
+    session.init(fds[0], id, "localhost", false, server.allocator);
+    session.stream.state = .starttls_pending;
+    server.sessions[id] = session;
+    return .{ .session = session, .peer = fds[1] };
+}
+
+fn watchTestPeer(server: *Server, session: *Session) !void {
+    const udata = server.sessionToken(session.conn.id).toUdata();
+    try server.loop.addFd(session.conn.fd, .read, udata);
+    try server.loop.addFd(session.conn.fd, .write, udata);
+}
+
+fn finishTestClient(client: *ssl.SslConn, peer: posix.fd_t) !void {
+    var loop = try loop_mod.EventLoop.init(std.testing.allocator, 4);
+    defer loop.deinit();
+    const deadline_ms = net.monotonicMs() + 5_000;
+    while (net.monotonicMs() < deadline_ms) {
+        const filter: loop_mod.Filter = switch (try client.doHandshake()) {
+            .complete => return,
+            .want_read => .read,
+            .want_write => .write,
+        };
+        try loop.addFd(peer, filter, 0);
+        const events = try loop.submitAndPoll(&.{}, 5_000);
+        try loop.removeFd(peer, filter);
+        if (events.len == 0) break;
+    }
+    return error.TestUnexpectedResult;
+}
+
+fn pumpTestWorker(
+    server: *Server,
+    changes: *ChangeList,
+    id: usize,
+    until: enum { admitted, established, closed },
+) !void {
+    const bound = net.monotonicMs() + 5_000;
+    while (net.monotonicMs() < bound) {
+        if (server.sessions[id]) |session| {
+            if (until == .admitted and session.conn.tls_pool_inflight) return;
+            if (until == .established and session.conn.isTlsEstablished()) return;
+        } else {
+            if (until == .closed) return;
+            return error.TestUnexpectedResult;
+        }
+        const events = try server.loop.submitAndPoll(changes.slice(), 5_000);
+        changes.reset();
+        try server.dispatchEvents(events, changes);
+    }
+    return error.TestUnexpectedResult;
+}
+
+test "A2 saturated STARTTLS defers, then completes after a same-batch credit wake" {
+    var pool: pool_mod.Pool = undefined;
+    try pool.init(std.testing.allocator, .{
+        .workers = 1,
+        .threads = 1,
+        .active_per_thread = 1,
+        .queue_per_thread = 1,
+    });
+    defer pool.deinit();
+    try pool.start();
+    var server: Server = undefined;
+    try initTestServer(&server, &pool, 0);
+    defer server.deinit();
+    const first = try worker.submitPoolServerHandshake(&pool, server.ssl_ctx.?, 1000, false);
+    defer posix.close(first);
+    try worker.waitLaneOccupancy(&pool, 0, 1, 0);
+    _ = try worker.submitPoolServerHandshake(&pool, server.ssl_ctx.?, 1001, true);
+    // Hold both credits until the worker handles their already-pending wake.
+    try posix.shutdown(first, .both);
+    try worker.waitPoolEndpointLen(&pool, 0, 2);
+
+    const peer = try acceptTestPeer(&server);
+    defer posix.close(peer.peer);
+    const fd = peer.session.conn.fd;
+    const token = server.sessionToken(peer.session.conn.id);
+    try watchTestPeer(&server, peer.session);
+    var change_buf: [16]posix.Kevent = undefined;
+    var changes = ChangeList.init(&change_buf);
+    const before_ms = net.monotonicMs();
+    try std.testing.expect(c2s.startTlsUpgrade(&server, peer.session, &changes));
+    try std.testing.expectEqual(fd, peer.session.conn.fd);
+    try std.testing.expect(peer.session.conn.tls != null);
+    try std.testing.expect(!peer.session.conn.tls_pool_inflight);
+    try std.testing.expect(peer.session.tls_deferred_until_ms >= before_ms + pool.options.timeout_ms);
+    try std.testing.expectEqual(@as(u64, 1), server.handshake_deferred.count);
+
+    var client_ctx = try ssl.SslContext.initClient();
+    defer client_ctx.deinit();
+    client_ctx.disableKtls();
+    var client = try ssl.SslConn.initClient(client_ctx, peer.peer, null);
+    defer client.deinit();
+    try std.testing.expectEqual(.want_read, try client.doHandshake());
+    const staged_deletes = changes.count();
+    try std.testing.expectEqual(@as(usize, 2), staged_deletes);
+    readable(&server, token, &changes);
+    writable(&server, token, &changes);
+    try std.testing.expectEqual(staged_deletes, changes.count());
+    try std.testing.expectEqual(.starttls_pending, peer.session.stream.state);
+
+    const events = try server.loop.submitAndPoll(changes.slice(), 5_000);
+    changes.reset();
+    try server.dispatchEvents(events, &changes);
+    try std.testing.expect(peer.session.conn.tls_pool_inflight);
+    try std.testing.expectEqual(@as(u64, 0), peer.session.tls_deferred_until_ms);
+    try finishTestClient(&client, peer.peer);
+    try pumpTestWorker(&server, &changes, token.index, .established);
+    try std.testing.expectEqual(fd, peer.session.conn.fd);
+    try std.testing.expect(peer.session.stream.state != .starttls_pending);
+}
+
+test "A2 shared capacity wakes a worker with no jobs, preserving FIFO through a close" {
+    var pool: pool_mod.Pool = undefined;
+    try pool.init(std.testing.allocator, .{
+        .workers = 2,
+        .threads = 1,
+        .active_per_thread = 1,
+        .queue_per_thread = 1,
+    });
+    defer pool.deinit();
+    try pool.start();
+    var server: Server = undefined;
+    try initTestServer(&server, &pool, 1);
+    defer server.deinit();
+
+    const active = try worker.submitPoolServerHandshake(&pool, server.ssl_ctx.?, 1000, false);
+    defer posix.close(active);
+    try worker.waitLaneOccupancy(&pool, 0, 1, 0);
+    const queued = try worker.submitPoolServerHandshake(&pool, server.ssl_ctx.?, 1001, false);
+    defer posix.close(queued);
+
+    var change_buf: [16]posix.Kevent = undefined;
+    var changes = ChangeList.init(&change_buf);
+    const head = try acceptTestPeer(&server);
+    defer posix.close(head.peer);
+    const middle = try acceptTestPeer(&server);
+    defer posix.close(middle.peer);
+    const tail = try acceptTestPeer(&server);
+    defer posix.close(tail.peer);
+    for ([_]*Session{ head.session, middle.session, tail.session }) |session| {
+        try watchTestPeer(&server, session);
+        try std.testing.expect(c2s.startTlsUpgrade(&server, session, &changes));
+    }
+    lifecycle.forceCloseSession(&server, middle.session.conn.id, &changes);
+    try std.testing.expectEqual(tail.session.conn.id, head.session.tls_deferred_next);
+    try std.testing.expectEqual(head.session.conn.id, tail.session.tls_deferred_prev);
+
+    try server.dispatchEvents(&.{}, &changes);
+    try std.testing.expect(!server.handshake_deferred.retry_ready);
+    try std.testing.expectEqual(@as(usize, 0), worker.poolEndpointState(&pool, 1).reserved);
+    try posix.shutdown(active, .both);
+    try pumpTestWorker(&server, &changes, head.session.conn.id, .admitted);
+    try std.testing.expect(!tail.session.conn.tls_pool_inflight);
+    try std.testing.expectEqual(tail.session.conn.id, server.handshake_deferred.head);
+
+    // Failure of the last lane must wake and close the still-deferred tail.
+    pool.lanes[0].test_wait_error.store(true, .release);
+    try pool.lanes[0].loop.waker().notify();
+    try pumpTestWorker(&server, &changes, tail.session.conn.id, .closed);
+    try std.testing.expect(pool.lanes[0].failed.load(.acquire));
+    try std.testing.expectEqual(none, server.handshake_deferred.head);
+    try std.testing.expectEqual(@as(u64, 0), server.handshake_deferred.timed_out);
+}
+
+test "A2 retry self-wakes after a bounded batch and expires the deferred head" {
+    var pool: pool_mod.Pool = undefined;
+    try pool.init(std.testing.allocator, .{
+        .workers = 1,
+        .threads = 1,
+        .active_per_thread = batch_size + 2,
+        .queue_per_thread = batch_size + 2,
+    });
+    defer pool.deinit();
+    try pool.start();
+    var server: Server = undefined;
+    try initTestServer(&server, &pool, 0);
+    defer server.deinit();
+    // Isolate the continuation from capacity notifications.
+    try server.loop.removeFd(pool.completionFd(0), .read);
+
+    var peers: [batch_size + 2]posix.fd_t = undefined;
+    var len: usize = 0;
+    defer for (peers[0..len]) |fd| posix.close(fd);
+    for (&peers) |*fd| {
+        const peer = try acceptTestPeer(&server);
+        fd.* = peer.peer;
+        len += 1;
+        try peer.session.conn.upgradeToTls(server.ssl_ctx.?);
+        enqueue(&server, peer.session, net.monotonicMs() + 10_000);
+    }
+    var change_buf: [16]posix.Kevent = undefined;
+    var changes = ChangeList.init(&change_buf);
+    try server.dispatchEvents(&.{}, &changes);
+    try std.testing.expectEqual(batch_size, pool.counters.submitted.load(.monotonic));
+    try std.testing.expectEqual(batch_size + 1, server.handshake_deferred.head);
+    server.sessions[batch_size + 1].?.tls_deferred_until_ms = net.monotonicMs();
+
+    const events = try server.loop.submitAndPoll(&.{}, 5_000);
+    try std.testing.expectEqual(@as(usize, 1), events.len);
+    try std.testing.expectEqual(loop_mod.SELF_WAKE_IDENT, events[0].user.ident);
+    try server.dispatchEvents(events, &changes);
+    try std.testing.expect(server.sessions[batch_size + 1] == null);
+    try std.testing.expectEqual(@as(u64, 1), server.handshake_deferred.timed_out);
+    try std.testing.expectEqual(batch_size + 1, pool.counters.submitted.load(.monotonic));
+    try std.testing.expectEqual(none, server.handshake_deferred.head);
+}

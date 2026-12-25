@@ -138,6 +138,8 @@ const Endpoint = struct {
 };
 
 pub const Pool = struct {
+    pub const max_workers = 64;
+
     gpa: std.mem.Allocator,
     options: Options,
     lanes: []Lane,
@@ -147,10 +149,13 @@ pub const Pool = struct {
     started: bool = false,
     loops_initialized: usize = 0,
     next_lane: std.atomic.Value(usize) = std.atomic.Value(usize).init(0),
+    // One-shot subscriptions to shared lane capacity, one bit per endpoint.
+    capacity_waiters: std.atomic.Value(u64) = .init(0),
     counters: Counters = .{},
 
     pub fn init(self: *Pool, gpa: std.mem.Allocator, options: Options) Error!void {
         if (options.workers == 0 or options.threads == 0 or options.active_per_thread == 0) return error.Unexpected;
+        if (options.workers > max_workers) return error.Unexpected;
         const lanes = try gpa.alloc(Lane, options.threads);
         errdefer gpa.free(lanes);
         const endpoints = try gpa.alloc(Endpoint, options.workers);
@@ -294,6 +299,29 @@ pub const Pool = struct {
         return self.endpoints[worker_id].read_fd;
     }
 
+    /// Arm before rechecking admission. A capacity change either precedes this
+    /// arm (and is visible to the recheck), or consumes it and wakes the worker.
+    pub fn armCapacityWake(self: *Pool, worker_id: u16) void {
+        std.debug.assert(worker_id < self.endpoints.len);
+        _ = self.capacity_waiters.fetchOr(@as(u64, 1) << @intCast(worker_id), .acq_rel);
+    }
+
+    pub fn cancelCapacityWake(self: *Pool, worker_id: u16) void {
+        std.debug.assert(worker_id < self.endpoints.len);
+        _ = self.capacity_waiters.fetchAnd(~(@as(u64, 1) << @intCast(worker_id)), .acq_rel);
+    }
+
+    fn wakeCapacityWaiters(self: *Pool, completing_worker: ?u16) void {
+        // Publish the capacity change before consuming the arms. The owner
+        // of a completion is signaled separately after its result is published.
+        var waiters = self.capacity_waiters.swap(0, .acq_rel);
+        if (completing_worker) |id| waiters &= ~(@as(u64, 1) << @intCast(id));
+        while (waiters != 0) {
+            self.wakeEndpoint(@ctz(waiters));
+            waiters &= waiters - 1;
+        }
+    }
+
     /// Move one fd/Tls pair into the pool. On success the caller no longer
     /// owns either object. On PoolBusy or any error the caller keeps both.
     pub fn submit(self: *Pool, job: Job) Error!void {
@@ -381,8 +409,13 @@ pub const Pool = struct {
         ep.ring[at] = completion;
         ep.len += 1;
         ep.mutex.unlock();
+        self.wakeCapacityWaiters(completion.worker_id);
+        self.wakeEndpoint(completion.worker_id);
+    }
+
+    fn wakeEndpoint(self: *Pool, worker_id: u16) void {
         const byte = [_]u8{1};
-        _ = posix.write(ep.write_fd, &byte) catch |err| blk: {
+        _ = posix.write(self.endpoints[worker_id].write_fd, &byte) catch |err| blk: {
             switch (err) {
                 error.WouldBlock => {},
                 else => _ = self.counters.completion_wake_failed.fetchAdd(1, .monotonic),
@@ -496,6 +529,7 @@ fn laneMain(lane: *Lane) void {
             destroyAcceptedJob(lane, job);
         }
     }
+    if (runtime_wait_failure) lane.pool.wakeCapacityWaiters(null);
 }
 
 fn laneToken(idx: usize, gen: u24) net.Token {
@@ -610,9 +644,13 @@ fn submitToLane(lane: *Lane, job: Job) Error!LaneAdmission {
     };
 
     notifyLane(lane) catch {
-        lane.mutex.lock();
-        defer lane.mutex.unlock();
-        if (!removeQueued(lane, sequence)) return .accepted;
+        const removed = removed: {
+            lane.mutex.lock();
+            defer lane.mutex.unlock();
+            break :removed removeQueued(lane, sequence);
+        };
+        if (!removed) return .accepted;
+        pool.wakeCapacityWaiters(null);
         if (!pool.stopping.load(.acquire) and lane.failed.load(.acquire)) return .unavailable;
         return error.PoolStopped;
     };
@@ -624,8 +662,11 @@ fn releaseActivationCredit(lane: *Lane) void {
 }
 
 fn promoteQueued(lane: *Lane) void {
+    var promoted = false;
+    defer if (promoted) lane.pool.wakeCapacityWaiters(null);
     while (lane.active_count.load(.acquire) < lane.active.len) {
         const job = popQueuedForActivation(lane) orelse break;
+        promoted = true;
         if (net.monotonicMs() >= job.deadline_ms) {
             releaseActivationCredit(lane);
             completeQueuedJob(lane, job, .timed_out);

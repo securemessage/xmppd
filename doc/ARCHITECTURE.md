@@ -400,7 +400,12 @@ are recorded as they are and need an owner decision, not a description.
    deployment rather than a scale-out.
 8. **Expensive operations.** TLS handshakes, PBKDF2 and IdP HTTP are
    priced and bounded (`[tls] handshake_*`, `[auth] crypto_threads`,
-   `[oidc] idp_*`), each refusing admission instead of growing a queue.
+   `[oidc] idp_*`). When c2s handshake admission is full, each worker
+   parks STARTTLS sessions in a FIFO bounded by its session quota,
+   without read or write interest. Shared lane capacity and completion
+   wakes drive bounded retries. The configured handshake timeout bounds
+   eligibility for admission, and the pool starts a separate handshake
+   budget when it accepts the job.
 9. **Overload.** Every queue is bounded: the outbox (1 MiB, fail-closed),
    the cross-worker ring (4080-byte slots), the SM unacked queue (count
    and bytes), the s2s pending queue (count and bytes), the archive ring
