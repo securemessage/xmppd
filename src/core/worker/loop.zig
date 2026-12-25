@@ -367,23 +367,45 @@ pub const ChangeList = struct {
 
     /// Add a one-shot or repeating timer. `udata` is returned with every
     /// firing event; core registrations carry a Token there (ADR-4).
+    /// Cancel-then-rearm within one batch collapses to the rearm: the
+    /// failure receipt of one entry of a same-key delete/add pair is
+    /// unattributable (the kernel reports it with flags overwritten to
+    /// EV_ERROR), and EV_ADD updates a live knote in place. The in-place
+    /// update does not copy the ONESHOT bit off or on by itself, so the
+    /// collapse of a one-shot rearm carries EV_FORCEONESHOT, which the
+    /// kernel applies even on the update path: repeating-then-one-shot
+    /// keeps no repeat. The reverse change cannot collapse, because no
+    /// force flag clears ONESHOT; the delete then rides ahead of the add
+    /// so the mode takes, at the documented cost of the unattributable
+    /// pair no current caller emits.
     pub fn addTimer(self: *ChangeList, ident: usize, interval_ms: u32, one_shot: bool, udata: usize) !void {
         var flags: u16 = std.c.EV.ADD | std.c.EV.ENABLE;
         if (one_shot) flags |= std.c.EV.ONESHOT;
         var ev = makeKevent(ident, std.c.EVFILT.TIMER, flags, udata);
         ev.data = @intCast(interval_ms);
-        // A delete staged earlier for this ident must not precede the add
-        // into the kernel: the failure receipt of one entry of a same-key
-        // delete/add pair is unattributable (the kernel reports it with
-        // flags overwritten to EV_ERROR), and the pair is redundant anyway,
-        // since EV_ADD updates a live knote in place. Cancel-then-rearm
-        // within one batch collapses to the rearm.
-        for (self.buf[0..self.len]) |*staged| {
+        var delete_at: ?usize = null;
+        for (self.buf[0..self.len], 0..) |staged, idx| {
             const same_key = staged.filter == std.c.EVFILT.TIMER and staged.ident == ident;
             if (same_key and staged.flags & std.c.EV.DELETE != 0) {
-                staged.* = ev;
+                delete_at = idx;
+                break;
+            }
+        }
+        if (delete_at) |idx| {
+            if (one_shot) {
+                // The in-place update alone would keep the live knote's
+                // original mode: FORCEONESHOT applies even there, so a
+                // repeating-then-one-shot rearm keeps no repeat.
+                ev.flags |= EV_FORCEONESHOT;
+                self.buf[idx] = ev;
                 return;
             }
+            // No force flag clears ONESHOT on the update path, so a
+            // repeating rearm of a one-shot knote cannot collapse: the
+            // delete rides ahead of this add into the kernel and the mode
+            // takes, at the pair-attribution cost the type documents.
+            try self.append(ev);
+            return;
         }
         try self.append(ev);
     }
@@ -520,6 +542,12 @@ pub const ChangeList = struct {
 ///
 /// Create one `EventLoop` per thread. All methods are NOT thread-safe —
 /// an `EventLoop` must only be used from the thread that created it.
+/// FreeBSD EV_FORCEONESHOT (sys/event.h 0x0100): applied even on the
+/// in-place update path of EV_ADD, so a collapsed cancel-then-rearm can
+/// force a formerly repeating knote one-shot. Zig's std.c.EV does not
+/// expose it.
+const EV_FORCEONESHOT: u16 = 0x0100;
+
 pub const EventLoop = struct {
     /// The kqueue file descriptor.
     kq: posix.fd_t,
@@ -1043,11 +1071,15 @@ pub const EventLoop = struct {
         while (offset < changes.len) {
             // Receipt space is what remains after the events the earlier
             // chunks delivered: a chunk sized by the raw buffer length
-            // could again fail wholesale once survivors accumulate. One
-            // entry always goes down even at zero spare capacity; its
-            // failure then degrades into the isolate path rather than
-            // starving the rest of the batch of its arms.
-            const stride = @max(1, @min(spare - out, changes.len - offset));
+            // could again fail wholesale once survivors accumulate. The
+            // stride never falls below half the buffer even past that
+            // point: a smaller one buys nothing, because a chunk at zero
+            // spare capacity already relies on the reissue and isolate
+            // recovery for its receipts either way, and one syscall per
+            // entry is what healthy registrations would otherwise pay for
+            // a buffer full of genuine events.
+            const floor = @max(1, self.event_buf.len / 2);
+            const stride = @min(@max(spare - out, floor), changes.len - offset);
             const end = offset + stride;
             // The caller's timeout bounds the wait for the first event
             // only: once any earlier scan (or the deferred drain) has
@@ -1132,7 +1164,7 @@ pub const EventLoop = struct {
                 receipts += 1;
                 continue;
             }
-            if (ev.flags & std.c.EV.ERROR == 0 and self.alreadyHarvested(ev, base + out)) {
+            if (ev.flags & std.c.EV.ERROR == 0 and self.alreadyHarvested(ev, base)) {
                 continue;
             }
             self.event_buf[base + out] = ev;
@@ -1215,28 +1247,48 @@ pub const EventLoop = struct {
     /// A rejected arm whose receipt fits nowhere in this batch defers into
     /// the next one: genuine events redeliver when unreported, but this
     /// receipt exists only in userspace, so dropping it would strand the
-    /// owner on a deadline that never armed.
+    /// owner on a deadline that never armed. The backlog grows rather than
+    /// drops: an overlapping backlog can exceed any one-changelist sizing
+    /// when fresh failures arrive before the drain completes, and the
+    /// growth stays bounded in practice because one ident can owe only one
+    /// outstanding receipt at a time (its owner re-arms only after the
+    /// first one drains). A growth failure is the only drop left, and it
+    /// is logged loud.
     fn deferArmFailure(self: *EventLoop, ch: posix.Kevent) void {
+        // One receipt per ident is all the backlog ever needs: the owner's
+        // answer to the first is the paced re-arm a second would only
+        // repeat, and a refresh re-arm rejected again before the first
+        // drains carries no new information. Coalescing here is what makes
+        // the growth below bounded by distinct timer idents rather than by
+        // how long the rejection storm lasts.
+        for (self.deferred[0..self.deferred_len]) |prior| {
+            if (prior.ident == ch.ident and prior.filter == ch.filter) return;
+        }
         if (self.deferred_len >= self.deferred.len) {
-            std.log.scoped(.xmppd).warn(
-                "kevent: dropped arm-failure receipt for timer {d} (deferral full)",
-                .{ch.ident},
-            );
-            return;
+            const grown = self.allocator.realloc(self.deferred, self.deferred.len * 2) catch {
+                std.log.scoped(.xmppd).warn(
+                    "kevent: dropped arm-failure receipt for timer {d} (deferral growth failed)",
+                    .{ch.ident},
+                );
+                return;
+            };
+            self.deferred = grown;
         }
         self.deferred[self.deferred_len] = armFailureReceipt(ch);
         self.deferred_len += 1;
     }
 
-    /// Whether an identical genuine event was already harvested earlier in
-    /// this batch submission (an earlier chunk's scan, or the deferral
-    /// drain at the front of the buffer). Only a level-triggered knote the
-    /// handler has not consumed yet can legitimately redeliver within one
-    /// batch: a one-shot knote is removed and an edge-triggered one's state
-    /// is cleared on delivery, so a second delivery of either belongs to a
-    /// newer registration and must survive.
+    /// Whether an identical genuine event was already harvested in an
+    /// earlier scan of this batch submission. Only a level-triggered knote
+    /// the handler has not consumed yet can legitimately redeliver within
+    /// one batch: a one-shot knote is removed on delivery, an edge one's
+    /// state is cleared, and a dispatch one is disabled, so a second
+    /// delivery of any of them belongs to a newer registration and must
+    /// survive. The search covers only earlier scans: one syscall never
+    /// reports the same knote twice, so scanning the results being
+    /// compacted would only buy comparisons.
     fn alreadyHarvested(self: *EventLoop, ev: posix.Kevent, end: usize) bool {
-        if (ev.flags & (std.c.EV.ONESHOT | std.c.EV.CLEAR) != 0) return false;
+        if (ev.flags & (std.c.EV.ONESHOT | std.c.EV.CLEAR | std.c.EV.DISPATCH) != 0) return false;
         for (self.event_buf[0..end]) |prior| {
             if (prior.flags & std.c.EV.ERROR != 0) continue;
             if (prior.ident == ev.ident and prior.filter == ev.filter) return true;
@@ -2409,6 +2461,89 @@ test "EventLoop: deferral overflow drains across batches without losing a receip
     for (seen) |s| try std.testing.expect(s);
 }
 
+test "EventLoop: overlapping rejection storms grow the deferral without a loss" {
+    // Fresh failures arrive before the earlier ones finish draining: the
+    // backlog demand exceeds its one-changelist sizing, and the growth is
+    // what keeps every owner informed. Eight rejected arms in two waves
+    // against a four-slot backlog and a two-slot event buffer.
+    var loop = try EventLoop.initWithArmBacklog(std.testing.allocator, 2, 4);
+    defer loop.deinit();
+
+    var pipes: [2][2]posix.fd_t = undefined;
+    for (0..2) |i| {
+        pipes[i] = try posix.pipe();
+        _ = try posix.write(pipes[i][1], "x");
+    }
+    defer for (0..2) |i| {
+        posix.close(pipes[i][0]);
+        posix.close(pipes[i][1]);
+    };
+
+    var wave1: [6]posix.Kevent = undefined;
+    for (0..2) |i| {
+        wave1[i] = posix.Kevent{
+            .ident = @intCast(pipes[i][0]),
+            .filter = std.c.EVFILT.READ,
+            .flags = std.c.EV.ADD,
+            .fflags = 0,
+            .data = 0,
+            .udata = 0,
+        };
+    }
+    for (0..4) |t| {
+        wave1[2 + t] = posix.Kevent{
+            .ident = 5200 + t,
+            .filter = std.c.EVFILT.TIMER,
+            .flags = std.c.EV.ADD | std.c.EV.ONESHOT,
+            .fflags = 0,
+            .data = -1,
+            .udata = 0,
+        };
+    }
+    _ = try loop.submitAndPoll(&wave1, 0);
+
+    // The second wave lands while the first deferrals are still pending:
+    // four minus what drained plus four more overflows the sizing.
+    var wave2: [4]posix.Kevent = undefined;
+    for (0..4) |t| {
+        wave2[t] = posix.Kevent{
+            .ident = 5300 + t,
+            .filter = std.c.EVFILT.TIMER,
+            .flags = std.c.EV.ADD | std.c.EV.ONESHOT,
+            .fflags = 0,
+            .data = -1,
+            .udata = 0,
+        };
+    }
+    // The submission itself returns what the drain already fit in the
+    // buffer: those receipts count exactly like the ones the polls collect.
+    var seen = [_]bool{false} ** 8;
+    for (try loop.submitAndPoll(&wave2, 0)) |ev| {
+        if (ev != .timer or !ev.timer.arm_failed) continue;
+        for (0..4) |t| {
+            if (ev.timer.ident == 5200 + t) seen[t] = true;
+            if (ev.timer.ident == 5300 + t) seen[4 + t] = true;
+        }
+    }
+
+    var attempts: usize = 0;
+    while (attempts < 16) : (attempts += 1) {
+        var all = true;
+        for (seen) |s| {
+            if (!s) all = false;
+        }
+        if (all) break;
+        for (try loop.poll(0)) |ev| {
+            if (ev != .timer or !ev.timer.arm_failed) continue;
+            for (0..4) |t| {
+                if (ev.timer.ident == 5200 + t) seen[t] = true;
+                if (ev.timer.ident == 5300 + t) seen[4 + t] = true;
+            }
+        }
+    }
+    for (seen) |s| try std.testing.expect(s);
+}
+
 test "EventLoop: a consumed one-shot redelivery is not deduplicated" {
     // A one-shot knote is removed on delivery, so when a later chunk in
     // the same batch re-arms the same ident and the scan returns it, that
@@ -2467,6 +2602,65 @@ test "EventLoop: a consumed one-shot redelivery is not deduplicated" {
     try std.testing.expect(rearm_seen);
 }
 
+test "EventLoop: a consumed dispatch redelivery is not deduplicated" {
+    // EV_DISPATCH disables on delivery exactly like a one-shot consumes:
+    // a re-enable in a later chunk of the same batch makes the second
+    // delivery a distinct event, and collapsing it as a duplicate leaves
+    // the knote disabled with the owner never knowing. Same batch shape
+    // as the one-shot case: filler first, registration, re-enable.
+    var loop = try EventLoop.init(std.testing.allocator, 2);
+    defer loop.deinit();
+
+    const p = try posix.pipe();
+    defer posix.close(p[0]);
+    defer posix.close(p[1]);
+    _ = try posix.write(p[1], "x");
+
+    const filler_pipe = try posix.pipe();
+    defer posix.close(filler_pipe[0]);
+    defer posix.close(filler_pipe[1]);
+
+    const filler = posix.Kevent{
+        .ident = @intCast(filler_pipe[0]),
+        .filter = std.c.EVFILT.READ,
+        .flags = std.c.EV.ADD,
+        .fflags = 0,
+        .data = 0,
+        .udata = 222,
+    };
+    const dispatch_ev = posix.Kevent{
+        .ident = @intCast(p[0]),
+        .filter = std.c.EVFILT.READ,
+        .flags = std.c.EV.ADD | std.c.EV.DISPATCH,
+        .fflags = 0,
+        .data = 0,
+        .udata = 111,
+    };
+    // EV_ENABLE is what re-arms a dispatch-disabled knote: the kernel's
+    // update path clears KN_DISABLED only for it, so a bare EV_ADD would
+    // leave the registration dark and prove nothing about dedupe.
+    const reenable = posix.Kevent{
+        .ident = @intCast(p[0]),
+        .filter = std.c.EVFILT.READ,
+        .flags = std.c.EV.ADD | std.c.EV.ENABLE | std.c.EV.DISPATCH,
+        .fflags = 0,
+        .data = 0,
+        .udata = 333,
+    };
+    const batch = [_]posix.Kevent{ filler, dispatch_ev, reenable };
+    const events = try loop.submitAndPoll(&batch, 0);
+
+    var first = false;
+    var second = false;
+    for (events) |ev| {
+        if (ev != .fd_readable) continue;
+        if (ev.fd_readable.udata == 111) first = true;
+        if (ev.fd_readable.udata == 333) second = true;
+    }
+    try std.testing.expect(first);
+    try std.testing.expect(second);
+}
+
 test "EventLoop: cancel-then-rearm in one batch produces no false arm failure" {
     // Stage an add for a never-armed ident, cancel it, then re-add: the
     // batch must collapse to the final add alone, because the delete's
@@ -2508,6 +2702,92 @@ test "EventLoop: cancel-then-rearm in one batch produces no false arm failure" {
         }
     }
     try std.testing.expect(fired);
+}
+
+test "EventLoop: cancel-then-rearm of a live timer applies the mode change" {
+    // The collapse of a delete plus add against a live timer re-arms in
+    // place: a repeating timer re-armed one-shot must fire exactly once,
+    // because a plain in-place update keeps the kernel mode the owner
+    // believes it replaced.
+    var loop = try EventLoop.init(std.testing.allocator, 4);
+    defer loop.deinit();
+
+    // Arm a live repeating timer outside the batch, then cancel and
+    // re-arm it one-shot inside one batch.
+    var arm0: [1]posix.Kevent = undefined;
+    arm0[0] = posix.Kevent{
+        .ident = 6300,
+        .filter = std.c.EVFILT.TIMER,
+        .flags = std.c.EV.ADD,
+        .fflags = 0,
+        .data = 5000,
+        .udata = 0,
+    };
+    _ = try loop.submitAndPoll(arm0[0..], 0);
+
+    var scratch: [8]posix.Kevent = undefined;
+    var cl = ChangeList.init(&scratch);
+    try cl.removeTimer(6300);
+    try cl.addTimer(6300, 30, true, 0);
+
+    const events = try loop.submitAndPoll(cl.slice(), 0);
+    for (events) |ev| {
+        if (ev == .timer and ev.timer.ident == 6300 and ev.timer.arm_failed) {
+            return error.TestUnexpectedResult;
+        }
+    }
+
+    // One-shot semantics: the timer fires once and never again. Poll
+    // across several intervals and count firings.
+    var fires: usize = 0;
+    var attempts: usize = 0;
+    while (attempts < 8) : (attempts += 1) {
+        for (try loop.poll(60)) |ev| {
+            if (ev == .timer and ev.timer.ident == 6300 and !ev.timer.arm_failed) fires += 1;
+        }
+    }
+    try std.testing.expectEqual(@as(usize, 1), fires);
+}
+
+test "EventLoop: cancel-then-rearm one-shot as repeating keeps firing" {
+    // The reverse mode change: a live one-shot re-armed repeating must
+    // not inherit the one-shot disable, or the owner loses every tick
+    // after the first.
+    var loop = try EventLoop.init(std.testing.allocator, 4);
+    defer loop.deinit();
+
+    var arm0: [1]posix.Kevent = undefined;
+    arm0[0] = posix.Kevent{
+        .ident = 6301,
+        .filter = std.c.EVFILT.TIMER,
+        .flags = std.c.EV.ADD | std.c.EV.ONESHOT,
+        .fflags = 0,
+        .data = 5000,
+        .udata = 0,
+    };
+    _ = try loop.submitAndPoll(arm0[0..], 0);
+
+    var scratch: [8]posix.Kevent = undefined;
+    var cl = ChangeList.init(&scratch);
+    try cl.removeTimer(6301);
+    try cl.addTimer(6301, 30, false, 0);
+
+    const events = try loop.submitAndPoll(cl.slice(), 0);
+    for (events) |ev| {
+        if (ev == .timer and ev.timer.ident == 6301 and ev.timer.arm_failed) {
+            return error.TestUnexpectedResult;
+        }
+    }
+
+    // Repeating semantics: more than one firing across the polls.
+    var fires: usize = 0;
+    var attempts: usize = 0;
+    while (attempts < 8) : (attempts += 1) {
+        for (try loop.poll(60)) |ev| {
+            if (ev == .timer and ev.timer.ident == 6301 and !ev.timer.arm_failed) fires += 1;
+        }
+    }
+    try std.testing.expect(fires > 1);
 }
 
 test "EventLoop: a timer receipt with EV_ERROR translates as the timer, fail-closed" {
