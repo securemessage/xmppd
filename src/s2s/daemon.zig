@@ -171,7 +171,7 @@ const NEGOTIATION_DEADLINE_MS: u32 = 30_000;
 /// past this cap, so a peer trickling progress cannot hold the slot and
 /// queue forever. The queue lifetime bounds the initiation as a whole on
 /// top of it, and is enforced at refresh time as well.
-const NEGOTIATION_CAP_MS: i64 = 120_000;
+pub const NEGOTIATION_CAP_MS: i64 = 120_000;
 
 /// How long an inbound session may go without peer progress before it has
 /// authenticated. Covers the stream open, STARTTLS, the TLS handshake and
@@ -338,9 +338,16 @@ pub const S2sDaemon = struct {
     /// staged and is coalesced. A never-driven test rig stays at pass 0
     /// and never coalesces, so unit tests see every staged re-arm.
     pass_seq: u64 = 0,
+    /// Nearest outstanding paced re-arm debt (monotonic ms), published by
+    /// the sweep so an otherwise idle loop still wakes when it comes due;
+    /// zero when nothing is owed. Kernel timers wake the loop themselves,
+    /// but a paced debt exists precisely because no kernel timer does.
+    next_rearm_due_ms: i64 = 0,
     /// Clock seam: tests substitute a controlled clock for the queue
-    /// lifetime. Production reads the wall clock.
-    now_ms: *const fn () i64 = std.time.milliTimestamp,
+    /// lifetime. Production reads the monotonic clock: every consumer is
+    /// an interval (queue lifetime, negotiation windows, paced re-arms),
+    /// and a wall clock step must never stretch or mass-expire them.
+    now_ms: *const fn () i64 = monotonicMs,
     /// The ChangeList currently being accumulated: resolver callbacks have
     /// no batch parameter (they can fire inside resolver.step or inside a
     /// synchronous resolve/query completion), so entry points stash it here.
@@ -616,6 +623,15 @@ pub const S2sDaemon = struct {
             return;
         }
 
+        // A conn past the lifecycle cap in the pool's hands is already
+        // answered and torn down at completion: anything accepted now
+        // would queue behind a delivery that can never happen, so bounce
+        // it immediately rather than hold it past the cap.
+        if (conn.queue_expired_inflight) {
+            self.sendDeliveryFailed(batch, origin_worker, from, to, "remote-server-timeout");
+            return;
+        }
+
         // Queue the stanza first (delivery happens when connection is established)
         conn.queueStanza(self.allocator, origin_worker, from, to, stanza_xml) catch |err| {
             switch (err) {
@@ -785,7 +801,9 @@ pub const S2sDaemon = struct {
         if (conn.fd >= 0) self.abortConnectAttempt(batch, conn);
         self.clearConnectDeadline(batch, conn);
         // A queue past its lifetime is undeliverable no matter how many
-        // targets remain: bounce it instead of opening a replacement.
+        // targets remain: bounce it instead of opening a replacement. The
+        // negotiation cap is no part of this guard: it bounds one attempt,
+        // and advancing or retrying starts a fresh one.
         if (outboundQueueExpired(conn, self.now_ms())) {
             self.failOutboundInitiation(batch, conn, "remote-server-timeout");
             return;
@@ -911,8 +929,11 @@ pub const S2sDaemon = struct {
             if (conn.deadline_ident == ident and conn.fd >= 0) {
                 conn.deadline_ident = 0;
                 log.warn("outbound connect deadline for {s}", .{conn.remote_domain});
-                self.abortConnectAttempt(batch, conn);
-                self.connectNextTarget(batch, conn);
+                // Through the shared advance: the expired-queue guard
+                // applies to a timed-out target exactly as to a refused
+                // one, or the slowest attempt is the one that connects a
+                // dead queue.
+                self.advanceOrFailOutbound(batch, conn, "remote-server-timeout", .temporary);
                 return;
             }
         }
@@ -952,6 +973,38 @@ pub const S2sDaemon = struct {
     /// per ADR-13: remaining targets are tried, then the backoff schedule,
     /// and the queue still bounces when its lifetime ends. An ident that
     /// matches no conn's armed negotiation deadline is stale and ignored.
+    /// Mark a pool-inflight conn past the lifecycle cap and bounce its
+    /// queue once: answered and freed in one step, so the completion-time
+    /// teardown never answers the same stanzas twice. No kernel timer is
+    /// owed for the conn itself because the pool completion is guaranteed
+    /// and bounded.
+    fn markInflightQueueExpired(
+        self: *S2sDaemon,
+        batch: *ChangeList,
+        conn: *OutboundConnection,
+    ) void {
+        if (conn.queue_expired_inflight) return;
+        conn.queue_expired_inflight = true;
+        _ = outbound_negotiation_expiries.fetchAdd(1, .monotonic);
+        log.warn("outbound {s}: lifecycle cap passed during pool handoff; bouncing the queue", .{conn.remote_domain});
+        for (conn.pending_stanzas.items) |*stanza| {
+            self.sendDeliveryFailed(
+                batch,
+                stanza.origin_worker,
+                stanza.from_jid,
+                stanza.to_jid,
+                "remote-server-timeout",
+            );
+            stanza.deinit(self.allocator);
+        }
+        conn.pending_stanzas.clearRetainingCapacity();
+        conn.queue_started_ms = 0;
+        for (0..conn.db_pending.len) |idx| {
+            if (!conn.db_pending[idx].in_use) continue;
+            handleDbVerifyResponse(self, batch, conn, idx, .error_timeout);
+        }
+    }
+
     fn handleNegotiationDeadline(
         self: *S2sDaemon,
         batch: *ChangeList,
@@ -968,6 +1021,17 @@ pub const S2sDaemon = struct {
                 // the conn loses no bound because the pool completion is
                 // guaranteed and its mandatory re-arm restores the timer.
                 if (arm_failed) {
+                    // The rejection owes a paced re-arm only while the conn
+                    // still has a lifecycle window: past the cap there is
+                    // nothing to re-arm for, the queue is undeliverable
+                    // either way, and the mark plus bounce must happen now
+                    // rather than after the pace interval.
+                    const now_failed = self.now_ms();
+                    if (negotiationWindowMs(conn, now_failed) == null) {
+                        conn.negotiation_ident = 0;
+                        markInflightQueueExpired(self, batch, conn);
+                        return;
+                    }
                     conn.negotiation_rearm_after_ms = self.now_ms() + ARM_REARM_PACE_MS;
                     return;
                 }
@@ -986,7 +1050,14 @@ pub const S2sDaemon = struct {
                 const now = self.now_ms();
                 if (negotiationWindowMs(conn, now)) |window| {
                     batch.addTimer(conn.negotiation_ident, window, true, 0) catch {
-                        log.warn("outbound {s}: negotiation deadline re-arm failed during pool handoff", .{conn.remote_domain});
+                        // The stage failure owes the paced sweep exactly as
+                        // a kernel rejection does: returning without the
+                        // debt would leave the conn with no live timer and
+                        // no recheck until the pool completion, which can
+                        // outlast the queue. The sweep's cap-first ordering
+                        // keeps the pace from stretching the bounce.
+                        conn.negotiation_rearm_after_ms = now + ARM_REARM_PACE_MS;
+                        log.warn("outbound {s}: negotiation deadline re-arm failed during pool handoff; recheck owed", .{conn.remote_domain});
                         return;
                     };
                     conn.negotiation_refresh_pass = self.pass_seq;
@@ -1000,29 +1071,7 @@ pub const S2sDaemon = struct {
                 // with the teardown, and no kernel timer is owed because
                 // the completion is guaranteed and bounded.
                 conn.negotiation_ident = 0;
-                if (!conn.queue_expired_inflight) {
-                    conn.queue_expired_inflight = true;
-                    _ = outbound_negotiation_expiries.fetchAdd(1, .monotonic);
-                    log.warn("outbound {s}: lifecycle cap passed during pool handoff; bouncing the queue", .{conn.remote_domain});
-                    // Answered and freed in one step: the completion-time
-                    // teardown must not answer the same stanzas twice.
-                    for (conn.pending_stanzas.items) |*stanza| {
-                        self.sendDeliveryFailed(
-                            batch,
-                            stanza.origin_worker,
-                            stanza.from_jid,
-                            stanza.to_jid,
-                            "remote-server-timeout",
-                        );
-                        stanza.deinit(self.allocator);
-                    }
-                    conn.pending_stanzas.clearRetainingCapacity();
-                    conn.queue_started_ms = 0;
-                    for (0..conn.db_pending.len) |idx| {
-                        if (!conn.db_pending[idx].in_use) continue;
-                        handleDbVerifyResponse(self, batch, conn, idx, .error_timeout);
-                    }
-                }
+                markInflightQueueExpired(self, batch, conn);
                 return;
             }
             // A progress refresh staged earlier in this very batch must not
@@ -1095,6 +1144,18 @@ pub const S2sDaemon = struct {
     /// undeliverable, so it bounces rather than draining late.
     pub fn outboundQueueExpired(conn: *const OutboundConnection, now: i64) bool {
         return conn.queue_started_ms != 0 and now - conn.queue_started_ms >= QUEUE_LIFETIME_MS;
+    }
+
+    /// Whether either lifecycle cap has passed: the queue lifetime or the
+    /// attempt's own negotiation cap. The two clocks are independent: a
+    /// conn opened as a dialback callback can carry a negotiation stamp
+    /// far older than its first queued stanza, so the success paths must
+    /// test both, or a young queue flushes on a negotiation that already
+    /// outlived its own cap.
+    pub fn outboundLifecycleExpired(conn: *const OutboundConnection, now: i64) bool {
+        if (outboundQueueExpired(conn, now)) return true;
+        if (conn.negotiation_started_ms == 0) return false;
+        return now - conn.negotiation_started_ms >= NEGOTIATION_CAP_MS;
     }
 
     /// The window a negotiation refresh may arm, bounded on both ends:
@@ -1333,14 +1394,17 @@ pub const S2sDaemon = struct {
     /// clipped to the queue budget that remains, the same bound the
     /// initial backoff carries, because the rejection must not stretch the
     /// fire past the queue lifetime. A full changelist keeps the debt for
-    /// the next pass.
+    /// the next pass. The cap is evaluated before the pace: a queue whose
+    /// lifetime ends while its re-arm is still pacing bounces at the cap,
+    /// not a pace interval late. The nearest outstanding debt is published
+    /// for the poll timeout, because an idle loop must still wake for it.
     pub fn sweepRetryRearms(self: *S2sDaemon, batch: *ChangeList) void {
         const now = self.now_ms();
+        var next_due: i64 = 0;
         var it = self.pool.connections.valueIterator();
         while (it.next()) |conn_ptr| {
             const conn = conn_ptr.*;
             if (conn.retry_rearm_after_ms == 0 or conn.retry_ident == 0) continue;
-            if (now < conn.retry_rearm_after_ms) continue;
             const remaining = QUEUE_LIFETIME_MS - (now - conn.queue_started_ms);
             if (remaining <= 0) {
                 conn.retry_rearm_after_ms = 0;
@@ -1348,8 +1412,17 @@ pub const S2sDaemon = struct {
                 self.failOutboundInitiation(batch, conn, "remote-server-timeout");
                 continue;
             }
+            if (now < conn.retry_rearm_after_ms) {
+                if (next_due == 0 or conn.retry_rearm_after_ms < next_due) {
+                    next_due = conn.retry_rearm_after_ms;
+                }
+                continue;
+            }
             const delay: u32 = @intCast(@min(@as(i64, conn.retry_delay_ms), remaining));
             batch.addTimer(conn.retry_ident, delay, true, 0) catch {
+                if (next_due == 0 or conn.retry_rearm_after_ms < next_due) {
+                    next_due = conn.retry_rearm_after_ms;
+                }
                 continue;
             };
             conn.retry_rearm_after_ms = 0;
@@ -1363,16 +1436,32 @@ pub const S2sDaemon = struct {
                 conn.negotiation_rearm_after_ms = 0;
                 continue;
             }
-            if (now < conn.negotiation_rearm_after_ms) continue;
+            // The window decides before the pace does: a conn already past
+            // the cap has nothing to re-arm for, and owing the debt until
+            // the pace elapsed would bounce its queue a full interval late.
             if (negotiationWindowMs(conn, now)) |window| {
+                if (now < conn.negotiation_rearm_after_ms) {
+                    if (next_due == 0 or conn.negotiation_rearm_after_ms < next_due) {
+                        next_due = conn.negotiation_rearm_after_ms;
+                    }
+                    continue;
+                }
                 batch.addTimer(conn.negotiation_ident, window, true, 0) catch {
+                    if (next_due == 0 or conn.negotiation_rearm_after_ms < next_due) {
+                        next_due = conn.negotiation_rearm_after_ms;
+                    }
                     continue;
                 };
                 conn.negotiation_refresh_pass = self.pass_seq;
+                conn.negotiation_rearm_after_ms = 0;
+                log.warn("outbound {s}: negotiation watchdog re-armed after kernel rejected its arm", .{conn.remote_domain});
+                continue;
             }
             conn.negotiation_rearm_after_ms = 0;
-            log.warn("outbound {s}: negotiation watchdog re-armed after kernel rejected its arm", .{conn.remote_domain});
+            conn.negotiation_ident = 0;
+            markInflightQueueExpired(self, batch, conn);
         }
+        self.next_rearm_due_ms = next_due;
     }
 
     /// Flush queued stanzas on an established outbound connection.
@@ -1933,7 +2022,7 @@ pub fn runLoopPass(daemon: *S2sDaemon, loop: *EventLoop, batch: *ChangeList) voi
     // The flag is set during event processing, so the timeout is derived
     // from it at submit time: a blocking wait here would park the re-arm
     // until an unrelated event arrives.
-    const events = loop.submitAndPoll(batch.slice(), pollTimeoutMs(daemon.ipc_write_arm_retry)) catch |err| {
+    const events = loop.submitAndPoll(batch.slice(), pollWaitMs(daemon)) catch |err| {
         log.err("event loop poll failed: {}", .{err});
         daemon.stop();
         return;
@@ -2141,8 +2230,28 @@ fn parseIPv4(address: []const u8) ?u32 {
 /// Poll timeout for one loop pass. While a write-arm retry is owed the loop
 /// must come back immediately: the re-arm runs after `batch.reset()` and a
 /// blocking wait would park it until an unrelated event arrives.
+/// Monotonic milliseconds for the daemon's interval clocks, matching the
+/// core worker's pacing clock: a wall clock step backward must not strand
+/// a paced re-arm, nor a step forward mass-expire the queues.
+pub fn monotonicMs() i64 {
+    const ts = std.posix.clock_gettime(.MONOTONIC) catch unreachable;
+    return @intCast(@divTrunc(ts.nsec, 1_000_000) + ts.sec * 1000);
+}
+
 fn pollTimeoutMs(retry_owed: bool) ?u32 {
     return if (retry_owed) 0 else null;
+}
+
+/// The wait ceiling the next poll must carry: zero while the IPC write
+/// re-arm is owed, otherwise the delta to the nearest paced re-arm debt,
+/// because a debt unpaid for lack of a wake never settles at all. Null
+/// only when neither exists, the true idle case.
+fn pollWaitMs(daemon: *const S2sDaemon) ?u32 {
+    if (daemon.ipc_write_arm_retry) return 0;
+    if (daemon.next_rearm_due_ms == 0) return null;
+    const delta = daemon.next_rearm_due_ms - daemon.now_ms();
+    if (delta <= 0) return 0;
+    return @intCast(@min(delta, std.math.maxInt(u32)));
 }
 
 /// Verdict on a pending dialback callback. The peer's valid/invalid, or a
@@ -3345,7 +3454,7 @@ test "S2sDaemon: negotiation refresh dies at the attempt lifecycle cap" {
     // A conn that keeps producing progress cannot extend the negotiation
     // past the attempt cap: at the cap the refresh fails the attempt
     // exactly as the expiry would, queue and backoff semantics included.
-    conn.negotiation_started_ms = std.time.milliTimestamp() - NEGOTIATION_CAP_MS - 1;
+    conn.negotiation_started_ms = daemon.now_ms() - NEGOTIATION_CAP_MS - 1;
     cl.reset();
     try std.testing.expect(!daemon.touchNegotiationDeadline(&cl, conn));
     try std.testing.expect(conn.retry_ident != 0);
@@ -3369,7 +3478,7 @@ test "S2sDaemon: negotiation refresh dies at the queue lifetime" {
     // backoff after the target list exhausts: a conn whose queue outlived
     // it fails instead of re-arming, and the undeliverable stanza bounces
     // per ADR-13 instead of waiting out another backoff.
-    conn.queue_started_ms = std.time.milliTimestamp() - QUEUE_LIFETIME_MS - 1;
+    conn.queue_started_ms = daemon.now_ms() - QUEUE_LIFETIME_MS - 1;
     cl.reset();
     try std.testing.expect(!daemon.touchNegotiationDeadline(&cl, conn));
     try std.testing.expect(daemon.pool.connections.get("them.example") == null);
@@ -3388,7 +3497,7 @@ test "S2sDaemon: inbound refresh dies at the lifecycle cap" {
 
     // However much progress a peer shows, the session may not extend past
     // the cap: the refresh closes it exactly as the expiry would.
-    in1.session.deadline_started_ms = std.time.milliTimestamp() - INBOUND_CAP_MS - 1;
+    in1.session.deadline_started_ms = daemon.now_ms() - INBOUND_CAP_MS - 1;
     const gen0 = daemon.inbound_gens[1];
     cl.reset();
     try std.testing.expect(!daemon.touchInboundDeadline(&cl, in1.session));
@@ -4384,6 +4493,178 @@ test "S2sDaemon: a pool-inflight conn past the lifecycle cap bounces its queue" 
     for (cl.slice()) |ev| {
         try std.testing.expect(!(ev.filter == std.c.EVFILT.TIMER and ev.ident == ident));
     }
+}
+
+test "S2sDaemon: a rejected negotiation arm past the cap marks and bounces at once" {
+    // The arm_failed dispatch used to return before evaluating the cap:
+    // the conn kept its queue, unmarked, until the pool completion, an
+    // interval the operator controls and can stretch past the queue
+    // lifetime. The rejection receipt must evaluate the cap first.
+    const alloc = std.testing.allocator;
+    var daemon = try S2sDaemon.init(alloc, "us.example");
+    defer daemon.deinit();
+    daemon.bindResolver();
+    daemon.now_ms = testNowMs;
+    test_now_ms.store(1_000_000, .monotonic);
+
+    const conn = try daemon.pool.getOrCreate(daemon.local_domain, "them.example");
+    daemon.outbound[0] = conn;
+    try conn.queueStanza(alloc, 0, "a@us.example", "b@them.example", test_stanza);
+    conn.queue_started_ms = daemon.now_ms();
+    var scratch: [16]posix.Kevent = undefined;
+    var cl = ChangeList.init(&scratch);
+    try std.testing.expect(daemon.armNegotiationDeadline(&cl, conn));
+    const ident = conn.negotiation_ident;
+
+    conn.tls_pool_inflight = true;
+    defer conn.tls_pool_inflight = false;
+
+    test_now_ms.store(1_000_000 + 121_000, .monotonic);
+    cl.reset();
+    daemon.handleTimerEvent(&cl, ident, true);
+
+    try std.testing.expect(conn.queue_expired_inflight);
+    try std.testing.expectEqual(@as(usize, 0), conn.pendingCount());
+    try std.testing.expectEqual(@as(usize, 0), conn.negotiation_ident);
+    try std.testing.expectEqual(@as(i64, 0), conn.negotiation_rearm_after_ms);
+}
+
+test "S2sDaemon: a rejected negotiation arm inside the window owes the paced sweep" {
+    const alloc = std.testing.allocator;
+    var daemon = try S2sDaemon.init(alloc, "us.example");
+    defer daemon.deinit();
+    daemon.bindResolver();
+    daemon.now_ms = testNowMs;
+    test_now_ms.store(1_000_000, .monotonic);
+
+    const conn = try daemon.pool.getOrCreate(daemon.local_domain, "them.example");
+    daemon.outbound[0] = conn;
+    try conn.queueStanza(alloc, 0, "a@us.example", "b@them.example", test_stanza);
+    conn.queue_started_ms = daemon.now_ms();
+    var scratch: [16]posix.Kevent = undefined;
+    var cl = ChangeList.init(&scratch);
+    try std.testing.expect(daemon.armNegotiationDeadline(&cl, conn));
+    const ident = conn.negotiation_ident;
+
+    conn.tls_pool_inflight = true;
+    defer conn.tls_pool_inflight = false;
+
+    cl.reset();
+    daemon.handleTimerEvent(&cl, ident, true);
+    // No bounce, no inline re-arm: the paced debt stands instead.
+    try std.testing.expect(!conn.queue_expired_inflight);
+    try std.testing.expectEqual(@as(usize, 1), conn.pendingCount());
+    try std.testing.expect(conn.negotiation_rearm_after_ms != 0);
+    for (cl.slice()) |ev| {
+        try std.testing.expect(!(ev.filter == std.c.EVFILT.TIMER and ev.ident == ident));
+    }
+
+    // Before the pace elapses the sweep declines, but the debt feeds the
+    // idle wait timeout through next_rearm_due_ms either way.
+    cl.reset();
+    daemon.sweepRetryRearms(&cl);
+    try std.testing.expect(conn.negotiation_rearm_after_ms != 0);
+    try std.testing.expectEqual(conn.negotiation_rearm_after_ms, daemon.next_rearm_due_ms);
+    for (cl.slice()) |ev| {
+        try std.testing.expect(!(ev.filter == std.c.EVFILT.TIMER and ev.ident == ident));
+    }
+
+    // Past the pace the sweep re-stages the watchdog, clipped by the caps.
+    test_now_ms.store(1_000_000 + 1_500, .monotonic);
+    cl.reset();
+    daemon.sweepRetryRearms(&cl);
+    try std.testing.expectEqual(@as(i64, 0), conn.negotiation_rearm_after_ms);
+    var restaged = false;
+    for (cl.slice()) |ev| {
+        const is_rearm = ev.filter == std.c.EVFILT.TIMER and ev.ident == ident and
+            ev.flags & std.c.EV.ADD != 0;
+        if (is_rearm) restaged = true;
+    }
+    try std.testing.expect(restaged);
+}
+
+test "S2sDaemon: delivery to a marked pool-inflight conn bounces at once" {
+    // Once the cap marks the conn, the completion teardown will never
+    // deliver anything: a stanza accepted now would sit past the cap for
+    // a delivery that cannot happen, so the bounce is immediate.
+    const alloc = std.testing.allocator;
+    var daemon = try S2sDaemon.init(alloc, "us.example");
+    defer daemon.deinit();
+    daemon.now_ms = testNowMs;
+    test_now_ms.store(1_000_000, .monotonic);
+
+    const conn = try daemon.pool.getOrCreate(daemon.local_domain, "them.example");
+    conn.queue_expired_inflight = true;
+
+    var scratch: [16]posix.Kevent = undefined;
+    var cl = ChangeList.init(&scratch);
+    daemon.handleDelivery(
+        &cl,
+        0,
+        "a@us.example",
+        "b@them.example",
+        "<message to='b@them.example'><body>x</body></message>",
+    );
+    try std.testing.expectEqual(@as(usize, 0), conn.pendingCount());
+}
+
+test "S2sDaemon: the sweep bounces a past-cap queue even inside the pace" {
+    // Pace ordering: a rejection close to the cap must not stretch the
+    // bounce past the queue lifetime. The cap is evaluated before the
+    // pace, so the debt being unripe never defers the expiry itself.
+    const alloc = std.testing.allocator;
+    var daemon = try S2sDaemon.init(alloc, "us.example");
+    defer daemon.deinit();
+    daemon.bindResolver();
+    daemon.now_ms = testNowMs;
+    test_now_ms.store(1_000_000, .monotonic);
+
+    const conn = try daemon.pool.getOrCreate(daemon.local_domain, "them.example");
+    try conn.queueStanza(alloc, 0, "a@us.example", "b@them.example", test_stanza);
+    conn.queue_started_ms = daemon.now_ms();
+    conn.retry_ident = 77;
+    // The debt is a full pace interval in the future...
+    conn.retry_rearm_after_ms = daemon.now_ms() + 60_000;
+    // ...but the queue is already at its lifetime.
+    test_now_ms.store(1_000_000 + 121_000, .monotonic);
+
+    var scratch: [16]posix.Kevent = undefined;
+    var cl = ChangeList.init(&scratch);
+    daemon.sweepRetryRearms(&cl);
+
+    // The initiation failed outright: the conn left the pool with its
+    // queue, and no re-arm was staged for the dead timer. Nothing conn-
+    // shaped may be dereferenced past this point.
+    try std.testing.expect(daemon.pool.connections.get("them.example") == null);
+    for (cl.slice()) |ev| {
+        const dead_arm = ev.filter == std.c.EVFILT.TIMER and ev.ident == 77 and
+            ev.flags & std.c.EV.ADD != 0;
+        try std.testing.expect(!dead_arm);
+    }
+}
+
+test "S2sDaemon: a paced debt bounds the idle poll wait" {
+    // The debt exists because no kernel timer does: a null wait would
+    // never wake to settle it. The ceiling is the delta to the published
+    // due stamp, zero once due, null only when nothing is owed.
+    const alloc = std.testing.allocator;
+    var daemon = try S2sDaemon.init(alloc, "us.example");
+    defer daemon.deinit();
+    daemon.now_ms = testNowMs;
+    test_now_ms.store(1_000_000, .monotonic);
+
+    try std.testing.expectEqual(@as(?u32, null), pollWaitMs(&daemon));
+
+    daemon.ipc_write_arm_retry = true;
+    try std.testing.expectEqual(@as(?u32, 0), pollWaitMs(&daemon));
+    daemon.ipc_write_arm_retry = false;
+
+    daemon.next_rearm_due_ms = daemon.now_ms() + 700;
+    const wait1 = pollWaitMs(&daemon).?;
+    try std.testing.expect(wait1 > 0 and wait1 <= 700);
+
+    daemon.next_rearm_due_ms = daemon.now_ms() - 1;
+    try std.testing.expectEqual(@as(?u32, 0), pollWaitMs(&daemon));
 }
 
 test "S2sDaemon: a replacement target never opens for a queue past its lifetime" {

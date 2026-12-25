@@ -205,7 +205,9 @@ pub fn main() !void {
     try openDaemonSockets(&daemon, listen_fd, port, address, core_socket);
 
     // Initialize event loop
-    var loop = try EventLoop.init(allocator, 64);
+    // The arm-failure deferral covers one batch's worst overflow: every
+    // staged change is a rejected mandatory timer arm with the buffer full.
+    var loop = try EventLoop.initWithArmBacklog(allocator, 64, S2S_CHANGE_BUF);
     defer loop.deinit();
     daemon.event_loop = &loop;
     defer daemon.event_loop = null;

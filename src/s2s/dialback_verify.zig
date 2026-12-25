@@ -855,7 +855,7 @@ test "S2sDaemon: a verdict past the lifecycle cap closes instead of authenticati
     // The verdict is returned in the batch ahead of the session's timer
     // event, but the lifecycle cap has already passed: authenticating
     // here would clear the timer the expiry never gets to deliver.
-    in1.session.deadline_started_ms = std.time.milliTimestamp() - 121_000;
+    in1.session.deadline_started_ms = daemon.now_ms() - 121_000;
 
     var reader = XmlReader.init(alloc);
     defer reader.deinit();
