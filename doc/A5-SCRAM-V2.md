@@ -227,10 +227,12 @@ Parked exchange state (per worker, bounded):
   (gs2 flag, raw n= name, bare client-first, client nonce, pending
   server-first, channel binding) parks in a per-worker `ScramExchangePool`
   (`scram_exchange.zig`): sessions hold a generation-checked token
-  (gen<<16|slot) into `core.scram_exchange_slots` (default 256) slots,
-  acquire reuses a live slot on retry, and lifecycle teardown returns it.
-  A full pool answers temporary-auth-failure and counts
-  `scram_exchange_full`.
+  (gen<<16|slot). Each worker starts with up to 256 slots and grows in
+  chunks of up to 64. `core.scram_exchange_slots = 0` caps the pool at
+  the worker's session quota (at most 65536); a positive setting specifies
+  an explicit cap. Acquire reuses a live slot on retry, and lifecycle
+  teardown returns it. Refusal at the cap or on allocation failure
+  answers temporary-auth-failure and counts `scram_exchange_full`.
 - The params-cache TTL handles most staleness; a password change inside it
   is caught at verify time by the salt/iteration check and answered
   `scram_stale`, which evicts the entry so the retry re-fetches.
@@ -256,9 +258,9 @@ Parked exchange state (per worker, bounded):
    on the crypto pool for PLAIN/register/passwd; LMDB reads are page-cache
    reads on the same footing as today.
 5. Connection economics: no per-session exchange fields at all (a u32
-   token); the worker pre-allocates the slot pool once
-   (~2.1 KiB x scram_exchange_slots) and the daemon drops
-   ~8192 x sizeof(ScramSession) of table.
+   token); the worker allocates up to 256 slots (~2.1 KiB each) at startup.
+   After a peak it retains the start chunk and at most one empty growth
+   chunk. The daemon needs no SCRAM exchange table.
 6. Many requests per connection: IPC frames are independent and correlated;
    scram_verify interleaves freely on a lane.
 7. Beyond one host: unchanged; the daemon stays unix-socket-local per the

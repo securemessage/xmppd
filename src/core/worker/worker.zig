@@ -216,12 +216,6 @@ const DIRTY_FLUSH_POPS_MAX: u32 = 256;
 pub const SCRAM_PARAM_CACHE_SIZE = 1024;
 pub const SCRAM_PARAM_TTL_SECONDS: i64 = 300;
 pub const SCRAM_PARAM_USER_MAX = 256;
-/// Default parked-SCRAM-exchange capacity per worker (ADR-6): sized for
-/// far more concurrent in-flight exchanges than the measured auth loop
-/// rate (~700 verifies/s at ~ms each) could ever occupy; config can pull
-/// it down. Each slot costs ~2.1 KiB.
-pub const DEFAULT_SCRAM_EXCHANGE_SLOTS: usize = 256;
-
 pub const ScramParamEntry = struct {
     user_hash: u64 = 0,
     user_len: usize = 0,
@@ -502,13 +496,10 @@ pub const Server = struct {
     /// stack; an empty slice means "no cache" (tests) and always misses.
     scram_param_cache: []ScramParamEntry = &.{},
     /// Bounded pool of parked SCRAM exchanges (ADR-6); sessions carry a
-    /// token into it instead of ~2 KiB of inline buffers. Empty pool means
-    /// "not provisioned" (tests without ensureScramPool) and refuses every
-    /// acquire.
+    /// token into it instead of ~2 KiB of inline buffers.
     scram_pool: scram_exchange.ScramExchangePool = .{},
-    /// Pool capacity from core.scram_exchange_slots; applied at the next
-    /// ensureScramPool (run() start or first acquire).
-    scram_exchange_slots: usize = DEFAULT_SCRAM_EXCHANGE_SLOTS,
+    /// Explicit cap from core.scram_exchange_slots; zero uses the worker quota.
+    scram_exchange_slots: usize = 0,
     /// ensureScramPool runs once: an alloc failure must not retry per
     /// login attempt.
     scram_pool_ready: bool = false,
@@ -1870,22 +1861,25 @@ pub const Server = struct {
         entry.occupied = false;
     }
 
-    /// One-time exchange-pool allocation, sized by scram_exchange_slots.
-    /// Lazy like growScramParamCache: run() warms it, tests and the first
-    /// acquire can trigger it; an alloc failure degrades to a pool that
-    /// refuses every acquire (temporary-auth-failure per login attempt).
+    /// Provision pool metadata and the initial chunk once. run() warms this
+    /// at startup; the first acquire also handles tests without run().
     pub fn ensureScramPool(self: *Server) void {
         if (self.scram_pool_ready) return;
         self.scram_pool_ready = true;
-        self.scram_pool.init(self.allocator, self.scram_exchange_slots) catch {
-            log.err("scram exchange pool alloc of {d} slots failed; every acquire refuses", .{self.scram_exchange_slots});
+        const configured = self.scram_exchange_slots;
+        const quota = if (configured == 0) self.max_sessions else configured;
+        const hard_cap = @min(quota, scram_exchange.MAX_SLOTS);
+        self.scram_pool.init(self.allocator, hard_cap) catch |err| {
+            log.err("SCRAM exchange pool startup failed at hard cap {d}; every acquire refuses: {}", .{
+                hard_cap, err,
+            });
             return;
         };
     }
 
     /// Lease the exchange slot for a session: an already-held token is
     /// reused (a retry overwrites the parked pieces), a missing one comes
-    /// out of the pool. Null when the pool is exhausted, counted.
+    /// out of the pool. Exhaustion or allocation failure is counted.
     pub fn scramExchangeAcquire(self: *Server, session: *Session) ?*scram_exchange.ScramExchange {
         if (self.scram_pool.get(session.scram_ex)) |ex| return ex;
         std.debug.assert(session.scram_ex == scram_exchange.TOKEN_NONE);
@@ -6472,6 +6466,59 @@ test "F7 handshake pool partial spawn joins lanes before loop teardown" {
     try std.testing.expectEqual(@as(usize, 0), pool.loops_initialized);
     for (pool.lanes) |lane| try std.testing.expect(lane.thread == null);
     pool.deinit();
+}
+
+test "Server: SCRAM cap follows the worker quota unless explicitly configured" {
+    const cases = [_]struct { quota: usize, configured: usize, cap: usize }{
+        .{ .quota = 600, .configured = 0, .cap = 600 },
+        .{ .quota = 70_000, .configured = 0, .cap = 65_536 },
+        .{ .quota = 600, .configured = 100, .cap = 100 },
+        .{ .quota = 600, .configured = 256, .cap = 256 },
+        .{ .quota = 600, .configured = 900, .cap = 900 },
+        .{ .quota = 600, .configured = 70_000, .cap = 65_536 },
+    };
+    for (cases) |case| {
+        var server: Server = undefined;
+        try server.initWithMaxSessions(
+            "localhost",
+            "127.0.0.1",
+            0,
+            std.testing.allocator,
+            case.quota,
+        );
+        defer server.deinit();
+        server.scram_exchange_slots = case.configured;
+        server.ensureScramPool();
+        try std.testing.expectEqual(case.cap, server.scram_pool.hardCap());
+        try std.testing.expectEqual(@min(case.cap, 256), server.scram_pool.freeCount());
+    }
+}
+
+test "Server: SCRAM growth allocation failure counts a refusal and permits retry" {
+    var failing = std.testing.FailingAllocator.init(std.testing.allocator, .{});
+    const allocator = failing.allocator();
+    var server: Server = undefined;
+    try server.init("localhost", "127.0.0.1", 0, allocator);
+    defer server.deinit();
+    server.ensureScramPool();
+    for (0..256) |_| try std.testing.expect(server.scram_pool.acquire() != null);
+
+    var counters: metrics.Counters = .{};
+    metrics.current = &counters;
+    defer metrics.current = null;
+    var session: Session = undefined;
+    session.init(-1, 1, "localhost", false, allocator);
+    defer session.deinit();
+
+    failing.fail_index = failing.alloc_index;
+    try std.testing.expect(server.scramExchangeAcquire(&session) == null);
+    try std.testing.expectEqual(scram_exchange.TOKEN_NONE, session.scram_ex);
+    try std.testing.expectEqual(@as(u64, 1), counters.scram_exchange_full.load(.monotonic));
+
+    failing.fail_index = std.math.maxInt(usize);
+    try std.testing.expect(server.scramExchangeAcquire(&session) != null);
+    server.scramExchangeRelease(&session);
+    try std.testing.expectEqual(@as(u64, 1), counters.scram_exchange_full.load(.monotonic));
 }
 
 test "Server: shared shutdown latch exits before the first event-loop wait" {
