@@ -448,7 +448,8 @@ fn processInboundElementStart(
     else if (std.mem.eql(u8, elem.namespace_uri, xml.ns.sasl) and
         std.mem.eql(u8, elem.local_name, "auth"))
     {
-        if (!daemon.touchInboundDeadline(batch, session)) return;
+        // No progress touch here: only an accepted auth attempt renews the
+        // deadline, and the acceptance point is inside the handler.
         handleInboundSaslAuth(daemon, session, reader, elem, batch);
     }
     // Handle dialback verify callback: <db:verify from='...' to='...' id='...'>KEY</db:verify>
@@ -471,10 +472,10 @@ fn processInboundElementStart(
         const db_from = inboundAttr(elem, "from");
         const db_to = inboundAttr(elem, "to");
         if (result_type.len == 0) {
-            // Key submission: start capturing the key text. Only this
-            // acceptance is progress: a typed result the inbound side
-            // does not consume must not renew the deadline either.
-            if (!daemon.touchInboundDeadline(batch, session)) return;
+            // Key submission: start capturing the key text. The refresh
+            // waits for the validated callback initiation at element end:
+            // an empty or malformed key is never progress, and a peer
+            // repeating one must not hold the window open.
             session.startDbResult(db_from, db_to);
             log.info("inbound dialback key submission from {s}", .{db_from});
         }
@@ -498,6 +499,12 @@ fn handleInboundSaslAuth(
     }
     if (std.mem.eql(u8, mechanism, "EXTERNAL")) {
         const action = session.stream.handleSaslExternal();
+        // Only acceptance is progress: a rejected EXTERNAL (no DANE, wrong
+        // state) renews nothing, or a peer repeating one would hold the
+        // lifecycle window open without ever advancing the session.
+        if (action == .send_sasl_success) {
+            if (!daemon.touchInboundDeadline(batch, session)) return;
+        }
         executeAction(daemon, session, action, batch);
         const live_session = daemon.getInbound(session_id) orelse return;
         // After successful SASL, the remote will restart the stream.
@@ -4436,4 +4443,103 @@ test "S2sDaemon: a stream error ends the stream (RFC 6120 4.9.1)" {
     const resp = rbuf[0..(posix.read(peer_fd, &rbuf) catch 0)];
     try std.testing.expect(std.mem.indexOf(u8, resp, "not-well-formed") != null);
     try std.testing.expect(std.mem.indexOf(u8, resp, "</stream:stream>") != null);
+}
+
+test "S2sDaemon: a rejected SASL EXTERNAL attempt does not refresh the lifecycle deadline" {
+    // dane_verified=false means the EXTERNAL attempt is refused with
+    // not-authorized. The refusal is not progress: a peer repeating it
+    // must not hold the pre-authentication window open.
+    const alloc = std.testing.allocator;
+    var daemon = try S2sDaemon.init(alloc, "us.example");
+    defer daemon.deinit();
+
+    const in1 = try makeTestInbound(alloc, &daemon, 1);
+    defer posix.close(in1.peer_fd);
+    in1.session.stream.state = .features_auth;
+    in1.session.stream.dane_verified = false;
+    in1.session.deadline_ident = 4242;
+
+    var scratch: [16]posix.Kevent = undefined;
+    var cl = ChangeList.init(&scratch);
+    var attrs: [1]xml.Attribute = undefined;
+    attrs[0] = .{ .name = "mechanism", .value = "EXTERNAL", .prefix = "", .local_name = "mechanism" };
+    const elem: xml.Element = .{
+        .name = "auth",
+        .prefix = "",
+        .local_name = "auth",
+        .namespace_uri = xml.ns.sasl,
+        .attributes = &attrs,
+        .self_closing = true,
+    };
+    const reader = daemon.readers[1].?;
+    processInboundElementStart(&daemon, in1.session, reader, elem, &cl);
+
+    try std.testing.expect(daemon.getInbound(1) == in1.session);
+    for (cl.slice()) |ev| {
+        try std.testing.expect(!(ev.filter == std.c.EVFILT.TIMER and ev.ident == 4242));
+    }
+}
+
+test "S2sDaemon: an accepted SASL EXTERNAL attempt refreshes the lifecycle deadline" {
+    const alloc = std.testing.allocator;
+    var daemon = try S2sDaemon.init(alloc, "us.example");
+    defer daemon.deinit();
+
+    const in1 = try makeTestInbound(alloc, &daemon, 1);
+    defer posix.close(in1.peer_fd);
+    in1.session.stream.state = .features_auth;
+    in1.session.stream.dane_verified = true;
+    in1.session.deadline_ident = 4243;
+
+    var scratch: [16]posix.Kevent = undefined;
+    var cl = ChangeList.init(&scratch);
+    var attrs: [1]xml.Attribute = undefined;
+    attrs[0] = .{ .name = "mechanism", .value = "EXTERNAL", .prefix = "", .local_name = "mechanism" };
+    const elem: xml.Element = .{
+        .name = "auth",
+        .prefix = "",
+        .local_name = "auth",
+        .namespace_uri = xml.ns.sasl,
+        .attributes = &attrs,
+        .self_closing = true,
+    };
+    const reader = daemon.readers[1].?;
+    processInboundElementStart(&daemon, in1.session, reader, elem, &cl);
+
+    // Acceptance touches the deadline on the way in; the success answer
+    // then disarms it because the lifecycle bound no longer applies, so
+    // the batch carries its management either way. The rejected-attempt
+    // control above produces no entry for the ident at all.
+    var saw_timer_op = false;
+    for (cl.slice()) |ev| {
+        if (ev.filter == std.c.EVFILT.TIMER and ev.ident == 4243) {
+            saw_timer_op = true;
+        }
+    }
+    try std.testing.expect(saw_timer_op);
+}
+
+test "S2sDaemon: an empty dialback key submission does not refresh the lifecycle deadline" {
+    // The element start only arms key capture; validation happens when the
+    // key completes. An empty key fails validation inside the callback
+    // initiation, so nothing about the submission may count as progress.
+    const alloc = std.testing.allocator;
+    var daemon = try S2sDaemon.init(alloc, "us.example");
+    defer daemon.deinit();
+
+    const in1 = try makeTestInbound(alloc, &daemon, 1);
+    defer posix.close(in1.peer_fd);
+    in1.session.stream.state = .features_auth;
+    in1.session.deadline_ident = 4244;
+
+    var scratch: [16]posix.Kevent = undefined;
+    var cl = ChangeList.init(&scratch);
+    in1.session.startDbResult("them.example", "us.example");
+    in1.session.db_result_pending = false;
+    initiateDialbackCallback(&daemon, &cl, in1.session);
+
+    try std.testing.expect(daemon.getInbound(1) == in1.session);
+    for (cl.slice()) |ev| {
+        try std.testing.expect(!(ev.filter == std.c.EVFILT.TIMER and ev.ident == 4244));
+    }
 }

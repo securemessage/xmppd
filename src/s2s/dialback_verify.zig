@@ -79,6 +79,10 @@ pub fn initiateDialbackCallback(daemon: *S2sDaemon, batch: *ChangeList, session:
 
     log.info("initiating dialback callback to {s} for stream {s}", .{ origin, stream_id });
 
+    // The submission is validated and the callback real: only now is it
+    // progress worth renewing the inbound lifecycle deadline for.
+    if (!daemon.touchInboundDeadline(batch, session)) return;
+
     // Store the dialback state on the inbound session
     session.inbound_dialback.receiveResult(origin, stream_id, key);
 
