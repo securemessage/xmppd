@@ -3002,7 +3002,7 @@ test "S2sDaemon: the post-proceed refresh never tears down a pool-owned attempt"
         if (!peer_done) peer_done = (try peer.doHandshake()) == .complete;
         if (!completion_ready) completion_ready = handshakePoolCompletionLen(&pool) != 0;
         if (completion_ready and peer_done) break;
-        std.Thread.yield() catch {};
+        try std.Thread.yield();
     }
     try std.testing.expect(peer_done);
     try std.testing.expect(completion_ready);
@@ -3285,6 +3285,19 @@ fn makePooledDaneAttempt(daemon: *S2sDaemon, records: []const ssl.DaneRecord, st
     return .{ .conn = conn, .fds = fds };
 }
 
+/// Close the peer end of a test pair and wait for the conn end to report
+/// readable. Loopback close processing is not synchronous: without the
+/// wait the next handshake step can still hit EAGAIN instead of the EOF
+/// the close must deliver, and the outcome becomes a kernel-scheduling
+/// race. Production never has this problem because the event loop only
+/// calls the handler once the fd reports readable, and EOF is exactly
+/// that condition; the wait reproduces it here.
+fn closePeerForEof(fds: [2]posix.fd_t) !void {
+    posix.close(fds[1]);
+    var pfd = [1]posix.pollfd{.{ .fd = fds[0], .events = std.c.POLL.IN, .revents = 0 }};
+    if (try posix.poll(&pfd, 2000) == 0) return error.PeerCloseNotVisible;
+}
+
 fn expectPooledDaneTransportBackoff(daemon: *S2sDaemon, conn: *OutboundConnection, slot: usize, stanza_xml: []const u8) !void {
     try std.testing.expect(!conn.tls_pool_inflight);
     try std.testing.expect(conn.state == .connecting);
@@ -3526,7 +3539,7 @@ test "S2sDaemon: direct DANE-armed local verifier errors retry without bouncing"
         daemon.outbound[slot] = conn;
         var scratch: [32]posix.Kevent = undefined;
         var cl = ChangeList.init(&scratch);
-        posix.close(attempt.fds[1]);
+        try closePeerForEof(attempt.fds);
         continueOutboundTls(&daemon, &cl, slot, conn);
 
         try expectPooledDaneTransportBackoff(&daemon, conn, slot, stanza_xml);
@@ -3569,7 +3582,7 @@ test "S2sDaemon: direct DANE-armed peer verifier rejections bounce permanently" 
         daemon.outbound[slot] = conn;
         var scratch: [32]posix.Kevent = undefined;
         var cl = ChangeList.init(&scratch);
-        posix.close(attempt.fds[1]);
+        try closePeerForEof(attempt.fds);
         continueOutboundTls(&daemon, &cl, slot, conn);
 
         try expectDaneVerifierBounce(&daemon, slot);

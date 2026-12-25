@@ -3003,7 +3003,7 @@ fn nsServeNxdomainWithSoa(fd: posix.fd_t) !bool {
     if (try posix.poll(&pfd, 500) == 0) return false;
     var peer: posix.sockaddr = undefined;
     var plen: posix.socklen_t = @sizeOf(posix.sockaddr);
-    const n = posix.recvfrom(fd, &pkt, 0, &peer, &plen) catch return false;
+    const n = try posix.recvfrom(fd, &pkt, 0, &peer, &plen);
     const q = pkt[0..n];
     if (q.len < 16) return false;
 
@@ -3039,7 +3039,7 @@ fn nsServeNxdomainWithSoa(fd: posix.fd_t) !bool {
     }
     std.mem.writeInt(u32, out[pos..][0..4], 30, .big); // minimum
     pos += 4;
-    _ = posix.sendto(fd, out[0..pos], 0, &peer, plen) catch return false;
+    _ = try posix.sendto(fd, out[0..pos], 0, &peer, plen);
     return true;
 }
 
@@ -3070,7 +3070,7 @@ test "S2sDaemon: a cached DANE completion across the lifecycle cap closes before
         var cl = ChangeList.init(&scratch);
         try std.testing.expect(performInboundDane(&daemon, &cl, warm.session, "them.example"));
         for (0..32) |_| {
-            _ = nsServeNxdomainWithSoa(ns.fd) catch false;
+            _ = try nsServeNxdomainWithSoa(ns.fd);
             daemon.resolver.step(25);
             if (!warm.session.dane_lookup_pending) break;
         }
