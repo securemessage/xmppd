@@ -28,8 +28,15 @@ listed at the end of this section.
   `handshake_concurrency`, `handshake_queue` and
   `handshake_timeout_ms`. `xmppd-s2s` drives inbound handshakes inline on
   its own loop. The defaults require no configuration. Raising the queue
-  or concurrency increases worst-case handshake memory and CPU; lowering
-  them increases admission refusals during reconnect storms.
+  or concurrency increases worst-case handshake memory and CPU. When
+  the C2S handshake pool is full, new STARTTLS sessions wait in order in
+  a per-worker FIFO (bounded by the worker's session quota, without read
+  or write interest while waiting) until there is room or
+  `handshake_timeout_ms` passes, and are admitted as capacity frees.
+  Lowering concurrency or queue capacity therefore makes bursts wait
+  longer rather than being refused immediately. Outbound s2s submissions
+  that find the pool full keep their domain queue and retry on the normal
+  reconnect backoff.
 
 - **Federation now requires a TLS context.** `xmppd-s2s` refuses to start
   when `[tls] enabled` is false or `[tls] cert`/`[tls] key` are empty, and
@@ -185,3 +192,54 @@ stays `/var/db/xmppd`, and `auth.crypto_threads` defaults to `4` (`0`
 derives passwords inline and rejects account mutations). An unset
 `[oidc] socket` inherits `[auth] socket`;
 an explicit OIDC socket or child `--socket` overrides it.
+
+## 0.9.0 -> 0.9.1: SCRAM exchange slots and alias lockout
+
+- `[core] scram_exchange_slots` is a new setting in 0.9.1 for parked
+  SCRAM exchanges per worker (PR #142). Its default is `0` (automatic):
+  each worker's exchange pool starts at up to 256 slots and grows by up
+  to 64 slots at a time up to the worker's session quota (at most 65536).
+  A positive value sets a fixed cap instead (also at most 65536). SCRAM
+  slots cause `temporary-auth-failure` only at the hard cap or on
+  allocation failure. There is no auth or idle timeout on a parked SCRAM
+  exchange: a client that starts SCRAM and stays silent holds its slot
+  until it disconnects, bounded by the hard cap or session quota.
+- IdP PLAIN authentication now checks the typed account's rate window
+  before password validation and in the OIDC daemon dispatcher, so a
+  full window gives right and wrong passwords the same answer without
+  spending an IdP exchange (PR #139). When the resolved identity's
+  window is full and the login used an alias, a right password gets
+  the same `not-authorized` answer as a wrong one and counts as a
+  failure against the typed name and client address. In plain words:
+  when an account has used up its login window, right passwords given
+  through an alias count as failures; with the defaults, 10 lock the
+  alias and 20 lock the client address for 300 seconds, including
+  others behind the same address. Sites behind shared NAT or proxies
+  that use aliases heavily should review `[auth] ip_lockout_threshold`
+  and `[auth] max_per_ip` before upgrading.
+
+## 0.9.0 -> 0.9.1: oversized stanza refusal
+
+No configuration change is required (PR #141). v0.9.0 silently dropped
+the part of a stanza that did not fit in 16384 bytes, so a message could
+arrive without its text; its XML reader had no size limit.
+
+- 0.9.1 refuses an authenticated stanza that does not fit in 16384
+  bytes, and any stanza above the new 20 KiB XML reader item limit, with
+  an RFC 6120 8.3.3.12 `type='modify'` `policy-violation` stanza error
+  (where a stanza error is applicable). The sender's session stays open,
+  presence, MUC occupancy and stream-management (SM) state stay intact
+  (the refused stanza still counts once in `h`), and no cut or empty
+  body is delivered. Before authentication, 0.9.1 closes a stream whose
+  XML item exceeds 16 KiB; this limit is also new.
+- Skipping the remainder of a refused stanza stores no payload and is
+  bounded to 1 MiB of additional raw XML plus 30 seconds. Exceeding
+  either bound or hitting malformed XML closes the stream. Refused PEP
+  avatar updates leave the previously stored avatar item intact and
+  release the refused payload.
+- Inbound s2s keeps the federation link open and routes the refusal
+  error through normal outbound federation to the validated sender
+  domain, bounded by a per-domain refusal-error quota. Migrating
+  same-stream s2s `service-unavailable` bounces to this behavior
+  remains 0.9.2 work, and full large-stanza support (configurable
+  `max_stanza_bytes`) is planned for 0.9.2 rather than 0.9.1.

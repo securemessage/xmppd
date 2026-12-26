@@ -229,6 +229,7 @@ Per `xmppd-marketing-webclient-ae17e5.md`, the one plan with open items:
       SessionMap.transfer using requester coordinates, parked-session
       migration stash riding the replay, earlier MUC occupant moves; the
       T32 load harness will quantify the before/after window-loss rate
+- [ ] **T-791E3D54** - optional offload of IP lockout to FreeBSD `blacklistd` (`blocklistd` since FreeBSD 15). Off by default; account lockout stays in xmppd.
 
 ### Non-code
 

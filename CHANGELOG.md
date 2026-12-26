@@ -60,13 +60,34 @@
 - Code review sweep: an available presence larger than the 4096-byte
   replay buffer is no longer replayed to contacts as a truncated,
   malformed fragment; it replays as a bare available presence.
+- IdP PLAIN rate-window password oracle closed (PR #139): the typed
+  account window is checked before password validation, so a full
+  window gives right and wrong passwords the same answer without
+  calling the IdP. When the resolved identity's window is full and the
+  login used an alias, a right password now gets the same
+  `not-authorized` answer as a wrong one (see Upgrade notes for the
+  lockout effect). The OIDC daemon dispatcher applies the same
+  pre-check so refused attempts no longer spend an IdP pool exchange;
+  alias and OIDC regression tests cover both paths.
 
 ### Upgrade notes
 
-- **SCRAM exchange slots now grow with demand.** If `core.scram_exchange_slots`
-  is unset or `0`, each worker starts with up to 256 slots and can grow to its
-  session quota (at most 65536 slots). An explicit `256` still caps each worker
-  at 256; remove it or set it to `0` to use the automatic cap.
+- **`[core] scram_exchange_slots` is a new setting for parked SCRAM
+  exchanges** (PR #142). It defaults to `0` (automatic): each worker starts
+  with up to 256 slots and grows by up to 64 slots at a time up to its session
+  quota (at most 65536), while a positive value sets a fixed cap. SCRAM slots
+  cause `temporary-auth-failure` only at the hard cap or on allocation failure.
+  See `doc/UPGRADING.md` for idle-slot behavior and details.
+- **Alias logins during a full account window.** When an account has used up
+  its login window, right passwords given through an alias count as failures;
+  with the defaults, 10 lock the alias and 20 lock the client address for 300
+  seconds, including others behind the same address (PR #139).
+- **Oversized authenticated stanzas are refused without closing the
+  session** (PR #141). v0.9.0 silently dropped the part of a stanza that did
+  not fit in 16384 bytes, so a message could arrive without its text. 0.9.1
+  refuses such a stanza, and any stanza above the new 20 KiB reader limit,
+  with a `policy-violation` error, and the session stays open. See
+  `doc/UPGRADING.md` for skip bounds, s2s behavior and 0.9.2 plans.
 
 - **Passwords with conjoining jamo or a composable vowel-sign pair prepare
   differently than in v0.9.0.** The shared Unicode NFC engine gained
@@ -216,7 +237,10 @@
   handshakes no longer run on `xmppd-core` worker loops. One process-wide
   SSL_CTX feeds bounded handshake lanes governed by `[tls]
   handshake_threads`, `handshake_concurrency`, `handshake_queue` and
-  `handshake_timeout_ms`. `xmppd-s2s` pools its outbound handshakes
+  `handshake_timeout_ms`. When the pool is full (`PoolBusy`), new C2S
+  STARTTLS sessions wait in order in a per-worker FIFO until there is
+  room or `handshake_timeout_ms` passes, and are admitted as capacity
+  frees (PR #143). `xmppd-s2s` pools its outbound handshakes
   through the same keys (PR #110) and still drives inbound handshakes
   inline.
   Completions return generation-checked fds and TLS objects to the
@@ -522,6 +546,22 @@
 - Supervisor lane (T-62A50554): the drop-probe wait is EINTR-safe and
   status-checked, the capture drain is proven to reach EOF past cap plus
   pipe buffer, and the capture read end closes before waitpid.
+- LMDB (PR #137): `openCanonicalNamespacesReadOnly` no longer aborts a
+  read-only transaction a second time after `txn.commit()` fails (LMDB
+  already aborts on failed commit); loop error exits abort explicitly.
+- Large-stanza refusal (PR #141): v0.9.0 silently dropped the part of a
+  stanza that did not fit in 16384 bytes, so a message could arrive without
+  its text. 0.9.1 refuses such a stanza, and any stanza above the new 20 KiB
+  XML reader item limit, with an RFC 6120 `type='modify'` `policy-violation`
+  stanza error instead of delivering a cut or empty body, and the session
+  stays open. Discard of the refused remainder stores no payload and stops
+  at 1 MiB of additional raw XML, 30 seconds, or a parser error, closing the
+  stream past those bounds. Refused PEP avatar updates keep the previous
+  avatar item and release the payload. Inbound s2s keeps the federation link
+  open and sends the refusal error through normal outbound federation to the
+  validated sender domain, bounded by a per-domain refusal-error quota.
+  Same-stream s2s `service-unavailable` bounce migration and configurable
+  `max_stanza_bytes` full support are 0.9.2 scope.
 
 ### Internal
 
@@ -562,6 +602,14 @@
   stack-frame audit and catch ratchet wired into the quality job.
 - CI: the multiworker-e2e and quality jobs are green on master again
   (PRs #79, #80).
+- Load-sensitive test stabilization (PR #144): direct DANE-armed
+  local-verifier s2s tests wait for socket EOF readability before
+  stepping the handshake (5 s budget), the silent-nameserver test steps
+  the resolver in a bounded 5 s loop instead of assuming one kevent batch
+  carries the chain-deadline timer, and the core worker run-failure spin
+  guard uses a 10 s monotonic budget instead of a fixed yield count.
+  PR #140 also makes the full-changelist s2s resolve test wait for its
+  pending resolve instead of stepping the resolver once.
 
 ### Documentation
 
