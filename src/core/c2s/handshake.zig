@@ -345,7 +345,9 @@ test "A2 saturated STARTTLS defers, then completes after a same-batch credit wak
     try std.testing.expectEqual(fd, peer.session.conn.fd);
     try std.testing.expect(peer.session.conn.tls != null);
     try std.testing.expect(!peer.session.conn.tls_pool_inflight);
-    try std.testing.expect(peer.session.tls_deferred_until_ms >= before_ms + pool.options.timeout_ms);
+    try std.testing.expect(
+        peer.session.tls_deferred_until_ms >= before_ms + pool.options.timeout_ms,
+    );
     try std.testing.expectEqual(@as(u64, 1), server.handshake_deferred.count);
 
     var client_ctx = try ssl.SslContext.initClient();
