@@ -5204,7 +5204,7 @@ test "large stanza refusal: c2s early kernel timers re-arm and expire stalled di
     const early = try server.loop.submitAndPoll(changes.slice(), 1000);
     changes.reset();
     try std.testing.expect(early.len > 0);
-    server.dispatchEvents(early, &changes);
+    try server.dispatchEvents(early, &changes);
     try std.testing.expect(changes.count() > 0);
 
     for (0..iterations * 3) |_| {
@@ -5213,7 +5213,7 @@ test "large stanza refusal: c2s early kernel timers re-arm and expire stalled di
             return error.DiscardTimerDidNotExpire;
         const events = try server.loop.submitAndPoll(changes.slice(), 500);
         changes.reset();
-        server.dispatchEvents(events, &changes);
+        try server.dispatchEvents(events, &changes);
     }
     for (server.sessions[1 .. iterations + 1], peers.items) |session, fd| {
         try std.testing.expect(session == null);
