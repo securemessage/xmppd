@@ -1272,58 +1272,7 @@ pub const Server = struct {
 
             self.dispatchEvents(events, &changes);
 
-            // Drain pending fan-outs (bounded continuation — one batch per slot per tick)
-            if (self.fanout_queue.hasPending()) {
-                for (&self.fanout_queue.slots) |*slot| {
-                    if (slot.active) {
-                        _ = muc_handler.drainPendingFanout(self, slot, &changes);
-                    }
-                }
-            }
-
-            // Double-check pattern: mark idle, then re-check for pending deliveries.
-            // Prevents lost wakeup when a producer enqueues between our last drain
-            // and entering kevent() wait.
-            if (self.delivery_system) |ds| {
-                ds.getState(self.worker_id).setIdle();
-                if (ds.getQueue(self.worker_id).hasPending()) {
-                    routing_deliver.drainDeliveryQueue(self, &changes);
-                    _ = muc_actor.drainRoomMailboxes(self, &changes);
-                    muc_actor.drainActorRetries(self);
-                    // Self-wake only for MPSC queue CAS race (producer reserved
-                    // slot but hasn't stored ready=true yet). Room mailboxes
-                    // don't need self-wake — they only grow from MPSC deliveries
-                    // which have their own pipe-based wakeup.
-                    if (ds.getQueue(self.worker_id).hasPending()) {
-                        ds.wakeWorker(self.worker_id);
-                    }
-                } else {
-                    // No MPSC pending, but drain room mailboxes opportunistically
-                    _ = muc_actor.drainRoomMailboxes(self, &changes);
-                    muc_actor.drainActorRetries(self);
-                }
-            }
-
-            // Fail sessions whose outbound delivery overflowed in this batch.
-            session_lifecycle.reapOutboundOverflow(self, &changes);
-
-            // C11/T-265C5A0E: chunked section-5 drain. Parked unacked
-            // queues lose at most SM_DRAIN_CHUNK stanzas per iteration;
-            // leftovers re-drive the loop on the self-wake knote.
-            session_lifecycle.drainSmUnackedTick(self);
-
-            // C11: settle the expiry wheel's one-shot arm once per batch
-            // (detaches, destroys and drains all mark sm_expiry_pending).
-            self.armSmExpiry(&changes);
-
-            // ADR-2 end-of-iteration flush: every conn that accepted
-            // outbound bytes this batch sits on outbox_dirty; flush each
-            // once so EVFILT_WRITE arms only after a real EAGAIN.
-            self.flushDirtyOutboxes(&changes);
-
-            // S10: single point of truth for IPC write interest; heals
-            // any re-arm lost while handling this batch.
-            self.reconcileIpcWriteInterest(&changes);
+            self.settleAfterDispatch(&changes);
 
             if (iter_timer) |*t| metrics.recordIteration(t.read());
             if (metrics.get()) |c| {
@@ -1331,6 +1280,61 @@ pub const Server = struct {
                 metrics.bump(&c.kevent_changes, staged_changes);
             }
         }
+    }
+
+    noinline fn settleAfterDispatch(self: *Server, changes: *ChangeList) void {
+        // Drain pending fan-outs (bounded continuation — one batch per slot per tick)
+        if (self.fanout_queue.hasPending()) {
+            for (&self.fanout_queue.slots) |*slot| {
+                if (slot.active) {
+                    _ = muc_handler.drainPendingFanout(self, slot, changes);
+                }
+            }
+        }
+
+        // Double-check pattern: mark idle, then re-check for pending deliveries.
+        // Prevents lost wakeup when a producer enqueues between our last drain
+        // and entering kevent() wait.
+        if (self.delivery_system) |ds| {
+            ds.getState(self.worker_id).setIdle();
+            if (ds.getQueue(self.worker_id).hasPending()) {
+                routing_deliver.drainDeliveryQueue(self, changes);
+                _ = muc_actor.drainRoomMailboxes(self, changes);
+                muc_actor.drainActorRetries(self);
+                // Self-wake only for MPSC queue CAS race (producer reserved
+                // slot but hasn't stored ready=true yet). Room mailboxes
+                // don't need self-wake — they only grow from MPSC deliveries
+                // which have their own pipe-based wakeup.
+                if (ds.getQueue(self.worker_id).hasPending()) {
+                    ds.wakeWorker(self.worker_id);
+                }
+            } else {
+                // No MPSC pending, but drain room mailboxes opportunistically
+                _ = muc_actor.drainRoomMailboxes(self, changes);
+                muc_actor.drainActorRetries(self);
+            }
+        }
+
+        // Fail sessions whose outbound delivery overflowed in this batch.
+        session_lifecycle.reapOutboundOverflow(self, changes);
+
+        // C11/T-265C5A0E: chunked section-5 drain. Parked unacked
+        // queues lose at most SM_DRAIN_CHUNK stanzas per iteration;
+        // leftovers re-drive the loop on the self-wake knote.
+        session_lifecycle.drainSmUnackedTick(self);
+
+        // C11: settle the expiry wheel's one-shot arm once per batch
+        // (detaches, destroys and drains all mark sm_expiry_pending).
+        self.armSmExpiry(changes);
+
+        // ADR-2 end-of-iteration flush: every conn that accepted
+        // outbound bytes this batch sits on outbox_dirty; flush each
+        // once so EVFILT_WRITE arms only after a real EAGAIN.
+        self.flushDirtyOutboxes(changes);
+
+        // S10: single point of truth for IPC write interest; heals
+        // any re-arm lost while handling this batch.
+        self.reconcileIpcWriteInterest(changes);
     }
 
     /// M1: SIGUSR1 handler — dump this worker's counters (own thread).
@@ -1581,7 +1585,7 @@ pub const Server = struct {
         }
     }
 
-    fn handleSessionTimer(self: *Server, ident: usize, index: usize, changes: *ChangeList) void {
+    noinline fn handleSessionTimer(self: *Server, ident: usize, index: usize, changes: *ChangeList) void {
         if (ident != c2s_session.discard_timer_base + index) {
             session_lifecycle.retryOfflineDrain(self, index, changes);
             return;
@@ -5251,6 +5255,61 @@ test "Server: S10 failed reconnect timer staging keeps retries pending" {
     try std.testing.expectEqual(@as(usize, 1), changes.count());
     try std.testing.expect(server.auth_reconnect_pending);
     try std.testing.expect(server.s2s_reconnect_pending);
+}
+
+test "large stanza refusal: c2s early kernel timers re-arm and expire stalled discards" {
+    const iterations = 60;
+    const allocator = std.testing.allocator;
+    var server: Server = undefined;
+    try server.initWithMaxSessions("localhost", "127.0.0.1", 0, allocator, iterations + 1);
+    defer server.deinit();
+    var change_buf: [512]posix.Kevent = undefined;
+    var changes = ChangeList.init(&change_buf);
+    var peers: std.ArrayList(posix.fd_t) = .empty;
+    defer peers.deinit(allocator);
+    defer for (peers.items) |fd| posix.close(fd);
+    try peers.ensureTotalCapacity(allocator, iterations);
+
+    for (1..iterations + 1) |index| {
+        const session = try allocator.create(Session);
+        const fds = c2s_session.makeSocketPair() catch |err| {
+            allocator.destroy(session);
+            return err;
+        };
+        peers.appendAssumeCapacity(fds[1]);
+        session.init(fds[0], @intCast(index), "localhost", false, allocator);
+        try std.testing.expectEqual(index, server.free_ids[server.free_count - 1]);
+        server.sessions[index] = session;
+        server.free_count -= 1;
+        const xml_input = "<stream:stream xmlns:stream='http://etherx.jabber.org/streams'>" ++
+            "<message><body>";
+        var pos: usize = 0;
+        while (try session.reader.next(xml_input, &pos)) |_| {}
+        try session.reader.beginDiscard(.{ .max_depth = xml.max_ns_depth, .timeout_ms = 250 });
+        try c2s_session.armDiscardTimer(&server, session, &changes, 1);
+    }
+
+    const start = try std.time.Instant.now();
+    const early = try server.loop.submitAndPoll(changes.slice(), 1000);
+    changes.reset();
+    try std.testing.expect(early.len > 0);
+    server.dispatchEvents(early, &changes);
+    try std.testing.expect(changes.count() > 0);
+
+    for (0..iterations * 3) |_| {
+        if (std.mem.allEqual(?*Session, server.sessions[1 .. iterations + 1], null)) break;
+        if ((try std.time.Instant.now()).since(start) > 4 * std.time.ns_per_s)
+            return error.DiscardTimerDidNotExpire;
+        const events = try server.loop.submitAndPoll(changes.slice(), 500);
+        changes.reset();
+        server.dispatchEvents(events, &changes);
+    }
+    for (server.sessions[1 .. iterations + 1], peers.items) |session, fd| {
+        try std.testing.expect(session == null);
+        var reply: [1024]u8 = undefined;
+        const count = try posix.read(fd, &reply);
+        try std.testing.expect(std.mem.indexOf(u8, reply[0..count], "policy-violation") != null);
+    }
 }
 
 test "Server: S10 a reconnect owed by a full batch still gets its timer" {

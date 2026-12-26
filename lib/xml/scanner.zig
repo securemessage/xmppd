@@ -103,7 +103,7 @@ pub const Scanner = struct {
     max_item_bytes: usize = default_max_item_bytes,
     item_bytes: usize = 0,
     item_active: bool = false,
-    discard_remaining: ?usize = null,
+    discard_remaining: usize = 0,
     /// Optional byte-for-byte capture of the current top-level stream child.
     raw_capture_enabled: bool = false,
     raw_capture: std.ArrayList(u8) = .empty,
@@ -164,7 +164,7 @@ pub const Scanner = struct {
         self.saw_slash = false;
         self.item_bytes = 0;
         self.item_active = false;
-        self.discard_remaining = null;
+        self.discard_remaining = 0;
         self.clearRawCapture();
         self.pending.clearRetainingCapacity();
         _ = self.token_arena.reset(.retain_capacity);
@@ -224,7 +224,7 @@ pub const Scanner = struct {
     /// Every token passes through here on its way out, which is the one place
     /// `depth` is maintained (S11).
     pub fn next(self: *Scanner, input: []const u8, pos: *usize) !?Token {
-        const token = try self.nextToken(input, pos) orelse return null;
+        const token = try self.nextToken(input, pos, false) orelse return null;
         self.advance(token);
         return token;
     }
@@ -273,7 +273,7 @@ pub const Scanner = struct {
     }
 
     pub fn finishDiscard(self: *Scanner) void {
-        self.discard_remaining = null;
+        self.discard_remaining = 0;
         self.resetArena();
         self.buf.clearRetainingCapacity();
         if (self.buf.capacity > max_token_retain) {
@@ -282,21 +282,52 @@ pub const Scanner = struct {
         }
     }
 
-    pub fn nextToken(self: *Scanner, input: []const u8, pos: *usize) !?Token {
+    pub fn discardToken(self: *Scanner, input: []const u8, pos: *usize) !?Token {
+        const start = pos.*;
+        const end = start + @min(input.len - start, self.discard_remaining);
+        defer self.discard_remaining -= pos.* - start;
+        if (try self.nextToken(input[0..end], pos, true)) |token| {
+            self.advance(token);
+            return token;
+        }
+        if (end < input.len) return error.DiscardLimit;
+        return null;
+    }
+
+    pub fn nextToken(
+        self: *Scanner,
+        input: []const u8,
+        pos: *usize,
+        comptime discarding: bool,
+    ) !?Token {
         // If we have pending tokens, return them first
         if (self.pending.items.len > 0) {
             const token = self.pending.orderedRemove(0);
             return token;
         }
 
-        const discarding = self.discard_remaining != null;
+        const a = self.allocator;
 
         while (pos.* < input.len) {
             const c = input[pos.*];
-            try self.accountByte(c);
             pos.* += 1;
 
-            if (!discarding and self.raw_capture_enabled) try self.captureByte(c);
+            if (!discarding) {
+                if (self.raw_capture_enabled) {
+                    try self.captureByte(c);
+                }
+                if (self.state == .content and c == '<' and self.depth <= 1) {
+                    self.item_bytes = 0;
+                    self.item_active = true;
+                }
+                if (self.item_active) {
+                    if (self.item_bytes >= self.max_item_bytes) {
+                        pos.* -= 1;
+                        return error.ItemTooLong;
+                    }
+                    self.item_bytes += 1;
+                }
+            }
 
             switch (self.state) {
                 .content => {
@@ -310,7 +341,7 @@ pub const Scanner = struct {
                         if (self.depth <= 1) self.resetArena();
                         if (self.buf.items.len > 0) {
                             // Emit text token
-                            const text = try self.dupeAndClear(&self.buf);
+                            const text = try self.dupeAndClear(&self.buf, discarding);
                             self.state = .tag_start;
                             return Token{
                                 .type = .text,
@@ -328,7 +359,7 @@ pub const Scanner = struct {
                         // that already holds non-whitespace content keeps its
                         // trailing spaces so text is not corrupted.
                         if (self.depth <= 1 and self.buf.items.len == 0 and isSpace(c)) continue;
-                        try self.appendCapped(&self.buf, c);
+                        try self.appendCapped(&self.buf, c, discarding);
                     }
                 },
                 .tag_start => {
@@ -342,7 +373,7 @@ pub const Scanner = struct {
                         // DOCTYPE, ENTITY, CDATA are forbidden in XMPP (RFC 6120 §11.1).
                         self.state = .bang_start;
                     } else {
-                        try self.appendCapped(&self.buf, c);
+                        try self.appendCapped(&self.buf, c, discarding);
                         self.state = .tag_name;
                     }
                 },
@@ -351,7 +382,7 @@ pub const Scanner = struct {
                     if (c == ' ' or c == '\t' or c == '\n' or c == '\r') {
                         self.state = .tag_attributes;
                         if (!isValidXmlName(self.buf.items)) return error.InvalidName;
-                        const name = try self.dupeAndClear(&self.buf);
+                        const name = try self.dupeAndClear(&self.buf, discarding);
                         const parsed = splitPrefixLocal(name);
                         return Token{
                             .type = .element_open,
@@ -362,16 +393,14 @@ pub const Scanner = struct {
                     } else if (c == '>') {
                         self.state = .content;
                         if (!isValidXmlName(self.buf.items)) return error.InvalidName;
-                        const name = try self.dupeAndClear(&self.buf);
+                        const name = try self.dupeAndClear(&self.buf, discarding);
                         const parsed = splitPrefixLocal(name);
                         if (self.saw_slash) {
                             // Self-closing: <tag/>
                             self.saw_slash = false;
-                            try self.pending.append(self.allocator, .{
-                                .type = .element_self_close,
-                            });
+                            try self.pending.append(a, .{ .type = .element_self_close });
                         } else {
-                            try self.pending.append(self.allocator, .{ .type = .element_open_end });
+                            try self.pending.append(a, .{ .type = .element_open_end });
                         }
                         return Token{
                             .type = .element_open,
@@ -384,10 +413,10 @@ pub const Scanner = struct {
                     } else {
                         if (self.saw_slash) {
                             // Wasn't a self-close, put slash back
-                            try self.appendCapped(&self.buf, '/');
+                            try self.appendCapped(&self.buf, '/', discarding);
                             self.saw_slash = false;
                         }
-                        try self.appendCapped(&self.buf, c);
+                        try self.appendCapped(&self.buf, c, discarding);
                     }
                 },
                 .tag_attributes => {
@@ -407,7 +436,7 @@ pub const Scanner = struct {
                     } else {
                         // Start of attribute name
                         self.saw_slash = false;
-                        try self.appendCapped(&self.buf, c);
+                        try self.appendCapped(&self.buf, c, discarding);
                         self.state = .attr_name;
                     }
                 },
@@ -420,7 +449,7 @@ pub const Scanner = struct {
                         // into the attribute name.
                         self.state = .attr_name_ws;
                     } else {
-                        try self.appendCapped(&self.buf, c);
+                        try self.appendCapped(&self.buf, c, discarding);
                     }
                 },
                 .attr_name_ws => {
@@ -444,38 +473,7 @@ pub const Scanner = struct {
                 .attr_value => {
                     if (c == self.quote_char) {
                         self.state = .tag_attributes;
-                        const attr_name = try self.dupeAndClear(&self.buf);
-                        const attr_value = try self.dupeAndClear(&self.val_buf);
-
-                        // Determine if this is a namespace declaration
-                        if (std.mem.eql(u8, attr_name, "xmlns")) {
-                            return Token{
-                                .type = .namespace_decl,
-                                .name = attr_name,
-                                .value = attr_value,
-                                .prefix = "",
-                                .local_name = "",
-                            };
-                        } else if (std.mem.startsWith(u8, attr_name, "xmlns:")) {
-                            // An empty prefix is not a valid NCName.
-                            if (attr_name.len == 6) return error.InvalidName;
-                            return Token{
-                                .type = .namespace_decl,
-                                .name = attr_name,
-                                .value = attr_value,
-                                .prefix = attr_name[6..],
-                                .local_name = "",
-                            };
-                        } else {
-                            const parsed = splitPrefixLocal(attr_name);
-                            return Token{
-                                .type = .attribute,
-                                .name = attr_name,
-                                .value = attr_value,
-                                .prefix = parsed.prefix,
-                                .local_name = parsed.local,
-                            };
-                        }
+                        return try self.attributeToken(discarding);
                     } else if (c == '&') {
                         // Entity reference in attribute value; buf still
                         // holds the attribute name, so the entity name is
@@ -484,7 +482,7 @@ pub const Scanner = struct {
                     } else if (discarding) {
                         if (c == '<') return error.InvalidName;
                     } else {
-                        try self.appendCapped(&self.val_buf, c);
+                        try self.appendCapped(&self.val_buf, c, discarding);
                     }
                 },
                 .close_tag_name => {
@@ -499,7 +497,7 @@ pub const Scanner = struct {
                         while (end > 0 and isSpace(raw[end - 1])) : (end -= 1) {}
                         if (!isValidXmlName(raw[0..end])) return error.InvalidName;
                         self.buf.items.len = end;
-                        const name = try self.dupeAndClear(&self.buf);
+                        const name = try self.dupeAndClear(&self.buf, discarding);
                         const parsed = splitPrefixLocal(name);
                         return Token{
                             .type = .element_close,
@@ -508,7 +506,7 @@ pub const Scanner = struct {
                             .local_name = parsed.local,
                         };
                     } else {
-                        try self.appendCapped(&self.buf, c);
+                        try self.appendCapped(&self.buf, c, discarding);
                     }
                 },
                 .xml_decl => {
@@ -519,18 +517,18 @@ pub const Scanner = struct {
                     } else if (c == '>' and self.saw_slash) {
                         self.saw_slash = false;
                         self.state = .content;
-                        _ = try self.dupeAndClear(&self.buf);
+                        _ = try self.dupeAndClear(&self.buf, discarding);
                         return Token{ .type = .xml_declaration };
                     } else {
                         self.saw_slash = false;
-                        try self.appendCapped(&self.buf, c);
+                        try self.appendCapped(&self.buf, c, discarding);
                     }
                 },
                 .bang_start => {
                     if (discarding) return error.ForbiddenXmlConstruct;
                     // After `<!`: comments, DOCTYPE, ENTITY and CDATA are all
                     // forbidden in XMPP (RFC 6120 §11.1 restricted XML).
-                    try self.appendCapped(&self.buf, c);
+                    try self.appendCapped(&self.buf, c, discarding);
                     if (self.buf.items.len == 2) {
                         return error.ForbiddenXmlConstruct;
                     }
@@ -567,22 +565,7 @@ pub const Scanner = struct {
         return null; // Need more data
     }
 
-    fn accountByte(self: *Scanner, byte: u8) !void {
-        if (self.discard_remaining) |*remaining| {
-            if (remaining.* == 0) return error.DiscardLimit;
-            remaining.* -= 1;
-            return;
-        }
-        if (self.state == .content and byte == '<' and self.depth <= 1) {
-            self.item_bytes = 0;
-            self.item_active = true;
-        }
-        if (!self.item_active) return;
-        if (self.item_bytes >= self.max_item_bytes) return error.ItemTooLong;
-        self.item_bytes += 1;
-    }
-
-    fn captureByte(self: *Scanner, byte: u8) !void {
+    inline fn captureByte(self: *Scanner, byte: u8) !void {
         if (!self.raw_capture_active and self.state == .content and byte == '<' and
             self.depth == 1)
         {
@@ -596,11 +579,36 @@ pub const Scanner = struct {
         }
     }
 
+    inline fn attributeToken(self: *Scanner, comptime discarding: bool) !Token {
+        const name = try self.dupeAndClear(&self.buf, discarding);
+        const value = try self.dupeAndClear(&self.val_buf, discarding);
+        if (std.mem.eql(u8, name, "xmlns")) {
+            return .{ .type = .namespace_decl, .name = name, .value = value };
+        }
+        if (std.mem.startsWith(u8, name, "xmlns:")) {
+            if (name.len == 6) return error.InvalidName;
+            return .{ .type = .namespace_decl, .name = name, .value = value, .prefix = name[6..] };
+        }
+        const parsed = splitPrefixLocal(name);
+        return .{
+            .type = .attribute,
+            .name = name,
+            .value = value,
+            .prefix = parsed.prefix,
+            .local_name = parsed.local,
+        };
+    }
+
     /// Append one byte to a token buffer, enforcing max_token_bytes. The
     /// ceiling bounds what a peer can make the server allocate for a token it
     /// never terminates (S11).
-    fn appendCapped(self: *Scanner, list: *std.ArrayList(u8), byte: u8) !void {
-        if (self.discard_remaining != null) {
+    fn appendCapped(
+        self: *Scanner,
+        list: *std.ArrayList(u8),
+        byte: u8,
+        comptime discarding: bool,
+    ) !void {
+        if (discarding) {
             if (list.items.len >= max_discard_name) return error.TokenTooLong;
             list.appendAssumeCapacity(byte);
             return;
@@ -628,8 +636,12 @@ pub const Scanner = struct {
         list.clearRetainingCapacity();
     }
 
-    fn dupeAndClear(self: *Scanner, list: *std.ArrayList(u8)) ![]const u8 {
-        if (self.discard_remaining != null) {
+    fn dupeAndClear(
+        self: *Scanner,
+        list: *std.ArrayList(u8),
+        comptime discarding: bool,
+    ) ![]const u8 {
+        if (discarding) {
             const result = list.items;
             list.clearRetainingCapacity();
             return result;
@@ -640,7 +652,7 @@ pub const Scanner = struct {
         return result;
     }
 
-    fn finishEntity(self: *Scanner, out: *std.ArrayList(u8), discarding: bool) !void {
+    fn finishEntity(self: *Scanner, out: *std.ArrayList(u8), comptime discarding: bool) !void {
         const cp = try resolveEntity(self.ent_buf.items);
         if (discarding) return;
         var bytes: [4]u8 = undefined;

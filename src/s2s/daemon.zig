@@ -1413,7 +1413,7 @@ pub fn runLoopPass(daemon: *S2sDaemon, loop: *EventLoop, batch: *ChangeList) voi
     for (events) |ev| dispatchLoopEvent(daemon, batch, ev);
 }
 
-fn dispatchLoopEvent(daemon: *S2sDaemon, batch: *ChangeList, ev: event_loop_mod.Event) void {
+pub fn dispatchLoopEvent(daemon: *S2sDaemon, batch: *ChangeList, ev: event_loop_mod.Event) void {
     switch (ev) {
         .signal => |s| handleLoopSignal(daemon, s),
         .fd_readable => |e| dispatchLoopReadable(daemon, batch, e),
@@ -1869,7 +1869,10 @@ test "large stanza refusal: outbound quota reserves slots and failures never not
     const normal = link.conn.pending_stanzas.pop().?;
     normal.deinit(alloc);
     daemon.failOutboundInitiation(&batch, link.conn, "remote-server-not-found");
-    try std.testing.expectEqual(before + 1 + max_refusals_per_domain, outbound_refusal_drops.load(.monotonic));
+    try std.testing.expectEqual(
+        before + 1 + max_refusals_per_domain,
+        outbound_refusal_drops.load(.monotonic),
+    );
     try std.testing.expectEqual(notice_losses, delivery_failure_notice_losses.load(.monotonic));
 }
 

@@ -345,6 +345,13 @@ fn processOutboundElementStart(
         }
         return;
     }
+    // Self-closing features (e.g. post-auth <stream:features/>) emit no element_end.
+    if (elem.self_closing and std.mem.eql(u8, elem.local_name, "features") and
+        std.mem.eql(u8, elem.namespace_uri, xml.ns.streams))
+    {
+        handleOutboundFeaturesEnd(daemon, batch, slot, conn);
+        return;
+    }
     // <starttls> features
     if (std.mem.eql(u8, elem.namespace_uri, xml.ns.tls)) {
         if (std.mem.eql(u8, elem.local_name, "proceed")) {
@@ -1346,6 +1353,42 @@ fn recordOutboundDane(daemon: *S2sDaemon, batch: *ChangeList, slot: usize, conn:
         // stanzas bounce remote-server-not-found at once.
         daemon.failOutboundInitiation(batch, conn, "remote-server-not-found");
     }
+}
+
+test "S2sDaemon: self-closing stream features flushes queued stanzas on established outbound" {
+    const alloc = std.testing.allocator;
+    var daemon = try S2sDaemon.init(alloc, "us.example");
+    defer daemon.deinit();
+
+    var link = try makeTestTlsLink(&daemon, "them.example");
+    defer link.deinit();
+
+    const conn = link.conn;
+    conn.handleAuthSuccess();
+    daemon.outbound[0] = conn;
+
+    var scratch: [64]posix.Kevent = undefined;
+    var cl = ChangeList.init(&scratch);
+    try conn.queueStanza(
+        alloc,
+        0,
+        "a@us.example",
+        "b@them.example",
+        "<message to='b@them.example'/>",
+    );
+
+    const elem = xml.Element{
+        .name = "stream:features",
+        .prefix = "stream",
+        .local_name = "features",
+        .namespace_uri = xml.ns.streams,
+        .attributes = &.{},
+        .self_closing = true,
+    };
+    var reader = XmlReader.init(alloc);
+    defer reader.deinit();
+    processOutboundElementStart(&daemon, &cl, 0, conn, &reader, elem);
+    try std.testing.expectEqual(@as(usize, 0), conn.pendingCount());
 }
 
 test "S2sDaemon: outbox bytes resume on the writable edge of an idle link" {

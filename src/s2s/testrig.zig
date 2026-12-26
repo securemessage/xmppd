@@ -367,7 +367,7 @@ fn encodeDnsName(out: []u8, dotted: []const u8) usize {
 
 /// Build a DNS reply in out: echo the question, set response flags and
 /// rcode, append the pre-built answer section ("" for NODATA).
-fn nsBuildReply(out: []u8, q: []const u8, rcode: u16, answers: []const u8) usize {
+pub fn nsBuildReply(out: []u8, q: []const u8, rcode: u16, answers: []const u8) usize {
     @memcpy(out[0..2], q[0..2]);
     std.mem.writeInt(u16, out[2..4], 0x8180 | rcode, .big);
     std.mem.writeInt(u16, out[4..6], 1, .big);
@@ -381,7 +381,7 @@ fn nsBuildReply(out: []u8, q: []const u8, rcode: u16, answers: []const u8) usize
 }
 
 /// An SRV answer section for priority 10, weight 1, the given target.
-fn nsSrvAnswer(a: []u8, port: u16, target: []const u8) usize {
+pub fn nsSrvAnswer(a: []u8, port: u16, target: []const u8) usize {
     a[0] = 0xC0;
     a[1] = 0x0C; // compressed name: the question owner
     std.mem.writeInt(u16, a[2..4], 33, .big);
@@ -396,7 +396,7 @@ fn nsSrvAnswer(a: []u8, port: u16, target: []const u8) usize {
 }
 
 /// An A answer section for one IPv4 address.
-fn nsAAnswer(a: []u8, ip: [4]u8) usize {
+pub fn nsAAnswer(a: []u8, ip: [4]u8) usize {
     a[0] = 0xC0;
     a[1] = 0x0C;
     std.mem.writeInt(u16, a[2..4], 1, .big);

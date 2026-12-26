@@ -177,7 +177,7 @@ pub const StanzaHeader = struct {
     to: ?[]const u8 = null,
     stanza_type: []const u8 = "",
 
-    fn fromElement(elem: Element) ?StanzaHeader {
+    pub fn fromElement(elem: Element) ?StanzaHeader {
         const tag = elem.local_name;
         if (!(std.mem.eql(u8, tag, "message") or std.mem.eql(u8, tag, "presence") or
             std.mem.eql(u8, tag, "iq"))) return null;
@@ -225,6 +225,12 @@ const DiscardNames = struct {
     marks: [max_ns_depth]usize = @splat(0),
     len: usize = 0,
     started_at: std.time.Instant,
+    timeout_ms: u32,
+};
+
+pub const DiscardOptions = struct {
+    max_depth: u32,
+    timeout_ms: u32 = discard_timeout_ms,
 };
 
 pub const Reader = struct {
@@ -277,7 +283,6 @@ pub const Reader = struct {
     current_element_name: []const u8 = "",
     current_element_prefix: []const u8 = "",
     current_element_local: []const u8 = "",
-    stanza_header: ?StanzaHeader = null,
     discard_names: ?*DiscardNames = null,
 
     pub fn init(allocator: std.mem.Allocator) Reader {
@@ -361,15 +366,16 @@ pub const Reader = struct {
         self.ns_arena.deinit();
     }
 
-    pub fn beginDiscard(self: *Reader, max_depth: u32) !void {
-        if (self.depth > max_depth) return error.TooDeep;
-        std.debug.assert(self.stanza_header != null and self.depth >= 2);
+    pub fn beginDiscard(self: *Reader, options: DiscardOptions) !void {
+        if (self.depth > options.max_depth) return error.TooDeep;
+        std.debug.assert(self.depth >= 2);
         const started_at = try std.time.Instant.now();
         try self.scan.beginDiscard();
         self.discard_names = try self.allocator.create(DiscardNames);
         self.discard_names.?.marks = @splat(0);
         self.discard_names.?.len = 0;
         self.discard_names.?.started_at = started_at;
+        self.discard_names.?.timeout_ms = options.timeout_ms;
         if (self.pending_scope_pop) {
             self.pending_scope_pop = false;
             self.popScope();
@@ -377,9 +383,9 @@ pub const Reader = struct {
     }
 
     pub fn discard(self: *Reader, input: []const u8, pos: *usize, max_depth: u32) !DiscardResult {
-        if (self.discardExpired()) return .limit;
+        if (self.discardRemainingMs().? == 0) return .limit;
         while (self.depth > 1) {
-            const token = (self.scan.next(input, pos) catch |err| switch (err) {
+            const token = (self.scan.discardToken(input, pos) catch |err| switch (err) {
                 error.DiscardLimit => return .limit,
                 else => return err,
             }) orelse return .need_more;
@@ -391,10 +397,13 @@ pub const Reader = struct {
         return .done;
     }
 
-    pub fn discardExpired(self: *const Reader) bool {
-        const names = self.discard_names orelse return false;
-        const now = std.time.Instant.now() catch return true;
-        return now.since(names.started_at) >= discard_timeout_ms * std.time.ns_per_ms;
+    /// Null when inactive, zero when expired, otherwise the rounded-up time to re-arm.
+    pub fn discardRemainingMs(self: *const Reader) ?u32 {
+        const names = self.discard_names orelse return null;
+        const now = std.time.Instant.now() catch return 0;
+        const timeout_ns = @as(u64, names.timeout_ms) * std.time.ns_per_ms;
+        const remaining_ns = timeout_ns -| now.since(names.started_at);
+        return @intCast((remaining_ns + std.time.ns_per_ms - 1) / std.time.ns_per_ms);
     }
 
     fn discardToken(self: *Reader, token: Token, max_depth: u32) !void {
@@ -460,7 +469,7 @@ pub const Reader = struct {
             self.popScope();
         }
         while (true) {
-            const token = try self.scan.nextToken(input, pos) orelse return null;
+            const token = try self.scan.nextToken(input, pos, false) orelse return null;
             // Charge the item for what the previous token added and stop
             // before the next one: names and text are held by the scanner and
             // again by the reader, up to 4x the source bytes (H6).
@@ -476,7 +485,6 @@ pub const Reader = struct {
                 },
                 .element_open => {
                     if (self.depth <= 1) {
-                        self.stanza_header = null;
                         // Every root or top-level stanza starts a new item.
                         // Reset by depth even for a rejected root; the stream
                         // root name and namespace context remain in ns_arena.
@@ -562,7 +570,6 @@ pub const Reader = struct {
                         return Event{ .stream_open = elem };
                     }
 
-                    if (self.depth == 2) self.stanza_header = StanzaHeader.fromElement(elem);
                     return Event{ .element_start = elem };
                 },
                 .element_self_close => {
@@ -688,7 +695,6 @@ pub const Reader = struct {
     /// XML stream can be parsed from scratch.
     pub fn reset(self: *Reader) void {
         self.freeDiscardNames();
-        self.stanza_header = null;
         self.depth = 0;
         self.elem_depth = 0;
         self.stream_opened = false;
@@ -1420,7 +1426,7 @@ test "large stanza refusal: a text run over the token cap leaves the next raw it
     var pos: usize = 0;
     try std.testing.expectError(error.ItemTooLong, reader.next(&bytes, &pos));
     try std.testing.expectEqual(@as(usize, 64 - "<message id='big'><body>".len), pos);
-    try reader.beginDiscard(max_ns_depth);
+    try reader.beginDiscard(.{ .max_depth = max_ns_depth });
     try std.testing.expectEqual(.need_more, try reader.discard(&bytes, &pos, max_ns_depth));
     const memory = reader.scan.memoryBytes();
     for (0..1100) |_| {
@@ -1453,11 +1459,24 @@ test "large stanza refusal: memory-cap transition replays a structural token" {
     const wire = "</a></iq>";
     var pos: usize = 0;
     try std.testing.expectError(error.ItemTooLong, reader.next(wire, &pos));
-    try reader.beginDiscard(max_ns_depth);
+    try reader.beginDiscard(.{ .max_depth = max_ns_depth });
     try std.testing.expectEqual(.done, try reader.discard(wire, &pos, max_ns_depth));
     try std.testing.expectEqual(wire.len, pos);
     reader.setMaxItemBytes(max_item_bytes_authenticated);
     try drainAll(&reader, "<presence/>");
+}
+
+test "large stanza refusal: discard restores the default stream namespace" {
+    var reader = Reader.init(std.testing.allocator);
+    defer reader.deinit();
+    try drainAll(&reader, "<s:stream xmlns:s='http://etherx.jabber.org/streams' " ++
+        "xmlns='jabber:client'><message xmlns='urn:stanza'><body xmlns='urn:body'>");
+    try reader.beginDiscard(.{ .max_depth = max_ns_depth });
+    const wire = "</body></message><presence/>";
+    var pos: usize = 0;
+    try std.testing.expectEqual(.done, try reader.discard(wire, &pos, max_ns_depth));
+    const event = (try reader.next(wire, &pos)).?;
+    try std.testing.expectEqualStrings(ns.client, event.element_start.namespace_uri);
 }
 
 test "large stanza refusal: discard distinguishes malformed, resource and byte limits" {
@@ -1465,7 +1484,7 @@ test "large stanza refusal: discard distinguishes malformed, resource and byte l
         var reader = Reader.init(std.testing.allocator);
         defer reader.deinit();
         try drainAll(&reader, "<s:stream xmlns:s='http://etherx.jabber.org/streams'><iq>");
-        try reader.beginDiscard(3);
+        try reader.beginDiscard(.{ .max_depth = 3 });
         const err: anyerror = if (wire[1] == '/') error.MismatchedCloseTag else if (wire[2] == ' ')
             error.InvalidName
         else
@@ -1476,7 +1495,7 @@ test "large stanza refusal: discard distinguishes malformed, resource and byte l
     var reader = Reader.init(std.testing.allocator);
     defer reader.deinit();
     try drainAll(&reader, "<s:stream xmlns:s='http://etherx.jabber.org/streams'><iq>");
-    try reader.beginDiscard(max_ns_depth);
+    try reader.beginDiscard(.{ .max_depth = max_ns_depth });
     const bytes: [8192]u8 = @splat('x');
     for (0..scanner.max_discard_bytes / bytes.len) |_| {
         var pos: usize = 0;

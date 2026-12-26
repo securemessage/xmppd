@@ -165,8 +165,7 @@ pub fn handleInboundReadable(daemon: *S2sDaemon, batch: *ChangeList, slot: usize
         {
             post_auth_recv_limit = recv_attempts + 1;
         }
-        const recv_limit = post_auth_recv_limit orelse 1;
-        if (!want_recv or recv_attempts >= recv_limit) break;
+        if (!shouldRecvAgain(session, want_recv, recv_attempts, post_auth_recv_limit)) break;
         recv_attempts += 1;
         const n = session.recv() catch |err| {
             if (err == error.WouldBlock) break;
@@ -196,6 +195,24 @@ pub fn handleInboundReadable(daemon: *S2sDaemon, batch: *ChangeList, slot: usize
     }
 }
 
+fn shouldRecvAgain(
+    session: *S2sSession,
+    want_recv: bool,
+    recv_attempts: u8,
+    post_auth_recv_limit: ?u8,
+) bool {
+    if (!want_recv) return false;
+    const recv_limit = post_auth_recv_limit orelse 1;
+    if (recv_attempts < recv_limit) return true;
+    // OpenSSL keeps decrypted bytes from a record larger than one inbox read
+    // inside SSL, and kqueue does not fire for them. Drain those buffered
+    // bytes here; the post-SASL bound stays strict so it never chases an
+    // absent restart.
+    if (post_auth_recv_limit != null) return false;
+    if (session.tls_conn) |*tls| return tls.conn.pending() > 0;
+    return false;
+}
+
 fn processInboundSlice(
     daemon: *S2sDaemon,
     session: *S2sSession,
@@ -210,16 +227,10 @@ fn processInboundSlice(
             return true;
         } else |err| {
             if (err != error.ItemTooLong or !session.stream.isEstablished() or
-                !session.stanza_active or reader.stanza_header == null or reader.depth < 2)
+                !session.stanza_active or session.refusal_header == null or reader.depth < 2)
                 return err;
-            try reader.beginDiscard(xml.max_ns_depth);
-            const slot = session.id;
-            try batch.addTimer(
-                daemon_mod.inbound_discard_timer_base + slot,
-                xml.discard_timeout_ms,
-                true,
-                daemon.inbound_gens[slot],
-            );
+            try reader.beginDiscard(.{ .max_depth = xml.max_ns_depth });
+            try armDiscardTimer(daemon, batch, session.id, xml.discard_timeout_ms);
         }
     }
     switch (try reader.discard(data, pos, xml.max_ns_depth)) {
@@ -230,10 +241,26 @@ fn processInboundSlice(
     return true;
 }
 
+fn armDiscardTimer(daemon: *S2sDaemon, batch: *ChangeList, slot: usize, delay_ms: u32) !void {
+    try batch.addTimer(
+        daemon_mod.inbound_discard_timer_base + slot,
+        delay_ms,
+        true,
+        daemon.inbound_gens[slot],
+    );
+}
+
 pub fn expireDiscard(daemon: *S2sDaemon, batch: *ChangeList, slot: usize, generation: usize) void {
     if (daemon.inbound_gens[slot] != generation) return;
     const reader = daemon.readers[slot] orelse return;
-    if (!reader.discardExpired()) return;
+    const remaining_ms = reader.discardRemainingMs() orelse return;
+    if (remaining_ms > 0) {
+        armDiscardTimer(daemon, batch, slot, remaining_ms) catch |err| {
+            log.warn("inbound S2S id={d}: cannot re-arm stanza discard: {}", .{ slot, err });
+            closeInboundWithStreamError(daemon, batch, slot, .internal_server_error);
+        };
+        return;
+    }
     log.warn("inbound S2S id={d}: stanza discard timed out", .{slot});
     closeInboundWithStreamError(daemon, batch, slot, .policy_violation);
 }
@@ -319,6 +346,15 @@ pub fn processInboundEvent(daemon: *S2sDaemon, session: *S2sSession, reader: *Xm
         },
         .xml_declaration => {},
         .element_end => |name| {
+            // SASL success was queued at <auth> open; reset the reader only
+            // after the matching close so payload and </auth> are consumed.
+            if (session.sasl_auth_reset_depth != 0 and
+                reader.depth + 1 == session.sasl_auth_reset_depth)
+            {
+                session.sasl_auth_reset_depth = 0;
+                reader.reset();
+                return;
+            }
             // The root close dispatches the complete raw capture; child close
             // events only prove the captured bytes are well-formed.
             if (session.stanza_active) {
@@ -521,7 +557,12 @@ fn handleInboundSaslAuth(
         // After successful SASL, the remote will restart the stream.
         // State is awaiting_stream_open_tls (reused for post-SASL restart).
         if (live_session.stream.state == .awaiting_stream_open_tls) {
-            reader.reset();
+            if (elem.self_closing) {
+                live_session.sasl_auth_reset_depth = 0;
+                reader.reset();
+            } else {
+                live_session.sasl_auth_reset_depth = reader.depth;
+            }
         }
     } else {
         // Unsupported mechanism
@@ -991,7 +1032,7 @@ fn dispatchInboundStanza(
 
     if (refused) {
         defer session.resetStanza();
-        routeSizeRefusal(daemon, batch, reader.stanza_header.?, prepared_to, prepared_from);
+        routeSizeRefusal(daemon, batch, session.refusal_header.?, prepared_to, prepared_from);
         return;
     }
 
@@ -1873,6 +1914,51 @@ test "S2sDaemon: G5 the pre-auth cap covers an unterminated stream header" {
     try std.testing.expect(std.mem.indexOf(u8, response[0..n], "policy-violation") != null);
 }
 
+test "large stanza refusal: s2s early kernel timers re-arm and expire stalled discards" {
+    const iterations = 60;
+    const alloc = std.testing.allocator;
+    var daemon = try S2sDaemon.init(alloc, "a.example");
+    defer daemon.deinit();
+    var loop = try event_loop_mod.EventLoop.init(alloc, 128);
+    defer loop.deinit();
+    var scratch: [iterations + 1]posix.Kevent = undefined;
+    var batch = ChangeList.init(&scratch);
+    var peers: std.ArrayList(posix.fd_t) = .empty;
+    defer peers.deinit(alloc);
+    defer for (peers.items) |fd| posix.close(fd);
+    try peers.ensureTotalCapacity(alloc, iterations);
+
+    for (0..iterations) |slot| {
+        peers.appendAssumeCapacity(try attachInboundSocketpairForTest(&daemon, slot));
+        const reader = daemon.readers[slot].?;
+        const xml_input = "<stream:stream xmlns:stream='http://etherx.jabber.org/streams'>" ++
+            "<message><body>";
+        var pos: usize = 0;
+        while (try reader.next(xml_input, &pos)) |_| {}
+        try reader.beginDiscard(.{ .max_depth = xml.max_ns_depth, .timeout_ms = 250 });
+        try armDiscardTimer(&daemon, &batch, slot, 1);
+    }
+
+    const guard_ms = 1500;
+    const guard_ident = std.math.maxInt(usize);
+    try batch.addTimer(guard_ident, guard_ms, true, 0);
+    const start = try std.time.Instant.now();
+    daemon_mod.runLoopPass(&daemon, &loop, &batch);
+    try std.testing.expect(batch.count() > 0);
+    for (0..iterations * 3) |_| {
+        if (std.mem.allEqual(?*S2sSession, daemon.inbound[0..iterations], null)) break;
+        if ((try std.time.Instant.now()).since(start) >= (guard_ms - 20) * std.time.ns_per_ms)
+            return error.DiscardTimerDidNotExpire;
+        daemon_mod.runLoopPass(&daemon, &loop, &batch);
+    }
+    for (peers.items, 0..) |fd, slot| {
+        try std.testing.expect(daemon.getInbound(slot) == null);
+        var reply: [1024]u8 = undefined;
+        const count = try posix.read(fd, &reply);
+        try std.testing.expect(std.mem.indexOf(u8, reply[0..count], "policy-violation") != null);
+    }
+}
+
 test "large stanza refusal: S2S uses reverse TLS link and preserves inbound wire" {
     const alloc = std.testing.allocator;
     var daemon = try S2sDaemon.init(alloc, "a.example");
@@ -1922,7 +2008,10 @@ test "large stanza refusal: S2S uses reverse TLS link and preserves inbound wire
     try feedInboundForTest(&daemon, &batch, peer_fd, next);
     const ipc = daemon.ipc.getClient(0).?;
     const frame = (try protocol.parseFrame(ipc.unsentBytes())) orelse return error.NoIPCFrame;
-    try std.testing.expectEqualStrings(next, (try protocol.decode(frame.payload)).s2s_inbound.stanza_xml);
+    try std.testing.expectEqualStrings(
+        next,
+        (try protocol.decode(frame.payload)).s2s_inbound.stanza_xml,
+    );
 }
 
 test "large stanza refusal: S2S validates addresses and suppresses error loops" {
@@ -3645,6 +3734,88 @@ test "S2sDaemon: a SASL success that cannot be queued closes the inbound session
     try std.testing.expect(daemon.getInbound(1) == null);
     var rbuf: [64]u8 = undefined;
     try std.testing.expectEqual(@as(usize, 0), drainPeer(in1.peer_fd, &rbuf));
+}
+
+test "S2sDaemon: SASL EXTERNAL payload resets reader at auth close before stream restart" {
+    const alloc = std.testing.allocator;
+    const stream_open = "<stream:stream xmlns='jabber:server'" ++
+        " xmlns:stream='http://etherx.jabber.org/streams'" ++
+        " from='them.example' to='us.example' version='1.0'>";
+    const auth_bodies = [_][]const u8{
+        "<auth xmlns='urn:ietf:params:xml:ns:xmpp-sasl' mechanism='EXTERNAL'/>",
+        "<auth xmlns='urn:ietf:params:xml:ns:xmpp-sasl' mechanism='EXTERNAL'>dGhlbS5leGFtcGxl</auth>",
+    };
+    for (auth_bodies) |auth_xml| {
+        var daemon = try S2sDaemon.init(alloc, "us.example");
+        defer daemon.deinit();
+        const in1 = try makeTestInbound(alloc, &daemon, 1);
+        defer posix.close(in1.peer_fd);
+
+        _ = try posix.write(in1.peer_fd, stream_open);
+        var scratch: [64]posix.Kevent = undefined;
+        var cl = ChangeList.init(&scratch);
+        handleInboundReadable(&daemon, &cl, 1);
+        try std.testing.expect(daemon.getInbound(1) != null);
+
+        in1.session.stream.state = .features_auth;
+        in1.session.stream.setDaneVerified(true);
+        in1.session.setDaneCandidate("them.example");
+
+        const joined = try std.fmt.allocPrint(alloc, "{s}{s}", .{ auth_xml, stream_open });
+        defer alloc.free(joined);
+        _ = try posix.write(in1.peer_fd, joined);
+        handleInboundReadable(&daemon, &cl, 1);
+
+        try std.testing.expect(daemon.getInbound(1) != null);
+        try std.testing.expect(in1.session.stream.isEstablished());
+        try std.testing.expectEqual(@as(u32, 0), in1.session.sasl_auth_reset_depth);
+    }
+}
+
+test "S2sDaemon: inbound readable drains OpenSSL buffered bytes without a second event" {
+    const alloc = std.testing.allocator;
+    var daemon = try S2sDaemon.init(alloc, "us.example");
+    defer daemon.deinit();
+    try ensureTestTlsContexts(&daemon);
+
+    const in1 = try makeTestInboundTcp(alloc, &daemon, 1);
+    defer posix.close(in1.peer_fd);
+    in1.session.tls_conn = .{ .conn = try SslConn.init(daemon.tls_ctx.?, in1.session.fd) };
+    var peer = try SslConn.initClient(daemon.tls_client_ctx.?, in1.peer_fd, "localhost");
+    defer peer.deinit();
+    try completeTestTlsHandshake(&in1.session.tls_conn.?.conn, &peer);
+    in1.session.tls_state = .established;
+    in1.session.stream.setDaneVerified(true);
+    in1.session.setDaneCandidate("them.example");
+
+    var scratch: [64]posix.Kevent = undefined;
+    var cl = ChangeList.init(&scratch);
+    const stream_open = "<stream:stream xmlns='jabber:server'" ++
+        " xmlns:stream='http://etherx.jabber.org/streams'" ++
+        " from='them.example' to='us.example' version='1.0'>";
+    try std.testing.expectEqual(stream_open.len, (try peer.write(stream_open)).ok);
+    handleInboundReadable(&daemon, &cl, 1);
+    in1.session.dane_lookup_pending = false;
+    in1.session.stream.state = .established;
+
+    // One TLS record larger than the 8192-byte inbox read: OpenSSL pulls the
+    // whole record from the socket on the first SSL_read and holds the tail
+    // internally, where kqueue cannot observe it. The stanza stays open so
+    // completion never dispatches.
+    const header = "<message from='them.example' to='us.example' type='chat' id='tls-tail'><body>";
+    var payload = try alloc.alloc(u8, header.len + 14_000);
+    defer alloc.free(payload);
+    @memcpy(payload[0..header.len], header);
+    @memset(payload[header.len..], 'x');
+    try std.testing.expectEqual(payload.len, (try peer.write(payload)).ok);
+
+    handleInboundReadable(&daemon, &cl, 1);
+
+    const live = daemon.getInbound(1) orelse return error.TestUnexpectedResult;
+    try std.testing.expect(live.stream.isEstablished());
+    try std.testing.expect(live.stanza_active);
+    try std.testing.expectEqual(@as(usize, 0), live.tls_conn.?.conn.pending());
+    try std.testing.expectEqual(@as(usize, 0), live.readableSlice().len);
 }
 
 test "S2sDaemon: stream restart with unauthenticated from= is rejected" {

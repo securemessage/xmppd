@@ -58,6 +58,7 @@ comptime {
     _ = @import("dialback_verify.zig");
     _ = @import("ipc.zig");
     _ = @import("testrig.zig");
+    if (@import("builtin").is_test) _ = @import("live_refusal_test.zig");
 }
 
 /// Suppress SIGPIPE process-wide: a federation peer that resets a socket
