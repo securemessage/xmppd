@@ -417,60 +417,60 @@ pub fn commitMamText(session: *Session) void {
     session.mam_collecting = .none;
 }
 
+pub fn resetIqPayload(session: *Session) void {
+    session.iq_type = "";
+    session.iq_id = "";
+    session.iq_to = "";
+    session.iq_child_ns = "";
+    session.iq_child_name = "";
+    session.iq_pep_node = "";
+    session.iq_pubsub_verb = "";
+    session.iq_roster_item_jid = "";
+    session.iq_roster_item_name = "";
+    session.iq_roster_item_sub = "";
+    session.iq_muc_item_affiliation = "";
+    session.iq_roster_item_count = 0;
+    session.iq_roster_group_count = 0;
+    session.iq_roster_has_empty_group = false;
+    session.iq_roster_has_duplicate_group = false;
+    session.iq_roster_collecting_group = false;
+    session.iq_roster_group_text_len = 0;
+    session.iq_roster_group_hash_count = 0;
+    session.iq_roster_groups_len = 0;
+    // Reset MAM accumulation
+    session.mam_query_id = "";
+    session.mam_with = "";
+    session.mam_start = "";
+    session.mam_end = "";
+    session.mam_after = "";
+    session.mam_before = "";
+    session.mam_max = "";
+    session.mam_field_var = "";
+    session.mam_collecting = .none;
+    session.mam_text_len = 0;
+    // Reset vCard/PEP accumulation
+    session.vcard_collecting = false;
+    session.vcard_buf_len = 0;
+    session.vcard_overflow = false;
+    session.pep_collecting = false;
+    // Reset XEP-0115 caps disco accumulation
+    session.disco_node = "";
+    session.caps_disco_features = 0;
+    // Reset registration accumulation
+    session.reg_field_overflow = false;
+    session.reg_collecting_username = false;
+    session.reg_username_len = 0;
+    session.reg_collecting_password = false;
+    session.reg_password_len = 0;
+    session.reg_invite_field = false;
+    session.reg_collecting_invite = false;
+    session.reg_invite_len = 0;
+    session.reg_has_remove = false;
+}
+
 /// Dispatch a complete IQ stanza based on accumulated state.
 pub fn dispatchIq(server: *Server, session: *Session, changes: *ChangeList) void {
-    defer {
-        session.iq_active = false;
-        session.iq_type = "";
-        session.iq_id = "";
-        session.iq_to = "";
-        session.iq_child_ns = "";
-        session.iq_child_name = "";
-        session.iq_pep_node = "";
-        session.iq_pubsub_verb = "";
-        session.iq_roster_item_jid = "";
-        session.iq_roster_item_name = "";
-        session.iq_roster_item_sub = "";
-        session.iq_muc_item_affiliation = "";
-        session.iq_roster_item_count = 0;
-        session.iq_roster_group_count = 0;
-        session.iq_roster_has_empty_group = false;
-        session.iq_roster_has_duplicate_group = false;
-        session.iq_roster_collecting_group = false;
-        session.iq_roster_group_text_len = 0;
-        session.iq_roster_group_hash_count = 0;
-        session.iq_roster_groups_len = 0;
-        // Reset MAM accumulation
-        session.mam_query_id = "";
-        session.mam_with = "";
-        session.mam_start = "";
-        session.mam_end = "";
-        session.mam_after = "";
-        session.mam_before = "";
-        session.mam_max = "";
-        session.mam_field_var = "";
-        session.mam_collecting = .none;
-        session.mam_text_len = 0;
-        // Reset vCard/PEP accumulation
-        session.vcard_collecting = false;
-        session.vcard_buf_len = 0;
-        session.vcard_overflow = false;
-        session.pep_collecting = false;
-        // Reset XEP-0115 caps disco accumulation
-        session.disco_node = "";
-        session.caps_disco_features = 0;
-        // Reset registration accumulation
-        session.reg_field_overflow = false;
-        session.reg_collecting_username = false;
-        session.reg_username_len = 0;
-        session.reg_collecting_password = false;
-        session.reg_password_len = 0;
-        session.reg_invite_field = false;
-        session.reg_collecting_invite = false;
-        session.reg_invite_len = 0;
-        session.reg_has_remove = false;
-    }
-
+    defer session.clearIq();
     const iq_type = session.iq_type;
     const iq_id = session.iq_id;
     const iq_to = session.iq_to;

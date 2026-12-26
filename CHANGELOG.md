@@ -275,6 +275,16 @@
 
 ### Changed
 
+- Federation s2s stream handling changes in PR #141 (shipped alongside the
+  large-stanza refusal fix):
+  - Inbound SASL resets the XML reader at `</auth>` instead of at `<auth>`,
+    so the `<auth>` payload and closing tag are consumed before the reader
+    is reset for the post-SASL stream restart.
+  - A self-closing `<stream:features/>` now flushes stanzas already queued
+    for the stream instead of leaving them unsent.
+  - After the per-event socket read limit, inbound TLS reads now drain
+    bytes still buffered inside OpenSSL (`SSL_pending` > 0) that kqueue
+    cannot report as a socket read event.
 - DANE verification moved to dane-zig 0.2.1. TLSA usages 0 (PKIX-TA)
   and 1 (PKIX-EE) are now enforced: the peer chain must validate to
   the trust store in addition to satisfying the record, where before
