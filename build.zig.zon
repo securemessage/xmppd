@@ -2,7 +2,7 @@
     .name = .xmppd,
     // Project version. `version` in build.zig is the source the binaries
     // report through `--version` and XEP-0092; this field mirrors it.
-    .version = "0.9.0",
+    .version = "0.9.1",
     // Earliest Zig release this package builds with.
     .minimum_zig_version = "0.15.2",
     .dependencies = .{
