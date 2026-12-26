@@ -3147,6 +3147,29 @@ fn expectDaneVerifierBounce(daemon: *S2sDaemon, slot: usize) !void {
     try std.testing.expectEqualStrings("romeo@them.example", notice.s2s_delivery_failed.to_jid);
 }
 
+fn closePeerAndContinueDirectTls(
+    daemon: *S2sDaemon,
+    cl: *ChangeList,
+    slot: usize,
+    peer_fd: posix.fd_t,
+) !void {
+    const conn = daemon.outbound[slot] orelse return;
+    posix.close(peer_fd);
+    // Loopback FIN delivery is asynchronous; production only calls
+    // continueOutboundTls on a read-ready event. Read the slot before
+    // touching conn so a freed connection is never dereferenced.
+    var timer = try std.time.Timer.start();
+    while (timer.read() < 5 * std.time.ns_per_s) {
+        const live = daemon.outbound[slot] orelse return;
+        if (live != conn or conn.state != .tls_handshake) return;
+        var pfd = [1]posix.pollfd{.{ .fd = conn.fd, .events = std.c.POLL.IN, .revents = 0 }};
+        if (try posix.poll(&pfd, 20) > 0) {
+            cl.reset();
+            continueOutboundTls(daemon, cl, slot, conn);
+        }
+    }
+}
+
 test "S2sDaemon: F7 local failure with DANE armed retries as transient internal error" {
     const alloc = std.testing.allocator;
     var daemon = try S2sDaemon.init(alloc, "us.example");
@@ -3364,8 +3387,7 @@ test "S2sDaemon: direct DANE-armed local verifier errors retry without bouncing"
         daemon.outbound[slot] = conn;
         var scratch: [32]posix.Kevent = undefined;
         var cl = ChangeList.init(&scratch);
-        posix.close(attempt.fds[1]);
-        continueOutboundTls(&daemon, &cl, slot, conn);
+        try closePeerAndContinueDirectTls(&daemon, &cl, slot, attempt.fds[1]);
 
         try expectPooledDaneTransportBackoff(&daemon, conn, slot, stanza_xml);
         daemon.closeOutbound(&cl, slot);
@@ -3407,8 +3429,7 @@ test "S2sDaemon: direct DANE-armed peer verifier rejections bounce permanently" 
         daemon.outbound[slot] = conn;
         var scratch: [32]posix.Kevent = undefined;
         var cl = ChangeList.init(&scratch);
-        posix.close(attempt.fds[1]);
-        continueOutboundTls(&daemon, &cl, slot, conn);
+        try closePeerAndContinueDirectTls(&daemon, &cl, slot, attempt.fds[1]);
 
         try expectDaneVerifierBounce(&daemon, slot);
     }

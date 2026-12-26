@@ -626,8 +626,10 @@ test "core main worker run failure wakes and joins a peer before returning" {
         }
     }
 
-    var spins: usize = 0;
-    while (!ds.getState(0).isActive() and spins < 100_000) : (spins += 1) {
+    // Hang guard only: under host load 100,000 yields can elapse before
+    // the peer thread finishes worker initialization.
+    var timer = try std.time.Timer.start();
+    while (!ds.getState(0).isActive() and timer.read() < 10 * std.time.ns_per_s) {
         std.Thread.yield() catch {};
     }
     try testing.expect(ds.getState(0).isActive());
