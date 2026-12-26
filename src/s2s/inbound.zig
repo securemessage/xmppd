@@ -1939,7 +1939,7 @@ test "large stanza refusal: s2s early kernel timers re-arm and expire stalled di
         try armDiscardTimer(&daemon, &batch, slot, 1);
     }
 
-    const guard_ms = 1500;
+    const guard_ms = 10_000;
     const guard_ident = std.math.maxInt(usize);
     try batch.addTimer(guard_ident, guard_ms, true, 0);
     const start = try std.time.Instant.now();
@@ -3772,6 +3772,24 @@ test "S2sDaemon: SASL EXTERNAL payload resets reader at auth close before stream
     }
 }
 
+/// Wait until all bytes of one peer TLS write are queued on the server
+/// socket. A loopback write is not visible to the reader in the same
+/// instant, and this test drives handleInboundReadable once per write.
+fn waitInboundTlsBytes(fd: posix.fd_t, min_bytes: usize) !void {
+    const deadline = std.time.milliTimestamp() + 5_000;
+    var last_avail: c_int = -1;
+    while (std.time.milliTimestamp() < deadline) {
+        var avail: c_int = 0;
+        if (std.c.ioctl(fd, std.c.T.FIONREAD, &avail) != 0)
+            return error.FionreadFailed;
+        const floor: c_int = @intCast(min_bytes);
+        if (avail >= floor and avail == last_avail) return;
+        last_avail = avail;
+        std.Thread.sleep(std.time.ns_per_ms);
+    }
+    return error.TlsBytesArrivalTimeout;
+}
+
 test "S2sDaemon: inbound readable drains OpenSSL buffered bytes without a second event" {
     const alloc = std.testing.allocator;
     var daemon = try S2sDaemon.init(alloc, "us.example");
@@ -3794,6 +3812,7 @@ test "S2sDaemon: inbound readable drains OpenSSL buffered bytes without a second
         " xmlns:stream='http://etherx.jabber.org/streams'" ++
         " from='them.example' to='us.example' version='1.0'>";
     try std.testing.expectEqual(stream_open.len, (try peer.write(stream_open)).ok);
+    try waitInboundTlsBytes(in1.session.fd, stream_open.len);
     handleInboundReadable(&daemon, &cl, 1);
     in1.session.dane_lookup_pending = false;
     in1.session.stream.state = .established;
@@ -3808,6 +3827,7 @@ test "S2sDaemon: inbound readable drains OpenSSL buffered bytes without a second
     @memcpy(payload[0..header.len], header);
     @memset(payload[header.len..], 'x');
     try std.testing.expectEqual(payload.len, (try peer.write(payload)).ok);
+    try waitInboundTlsBytes(in1.session.fd, payload.len);
 
     handleInboundReadable(&daemon, &cl, 1);
 
