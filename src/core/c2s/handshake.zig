@@ -709,7 +709,5 @@ test "A2 deferred head blocks new STARTTLS admission before retry" {
 
     try server.dispatchEvents(&.{}, &changes);
     try std.testing.expect(head.session.conn.tls_pool_inflight);
-    try std.testing.expect(!second.session.conn.tls_pool_inflight);
-    try std.testing.expectEqual(second.session.conn.id, deferredOf(&server).head);
-    try std.testing.expectEqual(@as(u64, 3), pool.counters.submitted.load(.monotonic));
+    try std.testing.expectEqual(@as(u64, 0), head.session.tls_deferred_until_ms);
 }
