@@ -72,43 +72,22 @@
 
 ### Upgrade notes
 
-- **SCRAM exchange slots now grow with demand.** If `core.scram_exchange_slots`
-  is unset or `0`, each worker starts with up to 256 slots and can grow to its
-  session quota (at most 65536 slots). An explicit `256` still caps each worker
-  at 256; remove it or set it to `0` to use the automatic cap. The default
-  changes from `256` to `0` (automatic) in v0.9.1 (PR #142), and the pool grows
-  in 64-slot chunks up to the per-worker session quota (clamped to 65536) unless
-  an explicit positive value caps it. Operators with `scram_exchange_slots = 256`
-  written in their configuration keep the 256 limit. Logins receive
-  `temporary-auth-failure` only at the hard cap or on allocation failure.
-  There is no auth or idle timeout on a parked SCRAM exchange: a client that
-  starts SCRAM and stays silent holds its slot until it disconnects, bounded
-  by the hard cap or session quota.
+- **`[core] scram_exchange_slots` is a new setting for parked SCRAM
+  exchanges** (PR #142). It defaults to `0` (automatic): each worker starts
+  with up to 256 slots and grows by up to 64 slots at a time up to its session
+  quota (at most 65536), while a positive value sets a fixed cap. SCRAM slots
+  cause `temporary-auth-failure` only at the hard cap or on allocation failure.
+  See `doc/UPGRADING.md` for idle-slot behavior and details.
 - **Alias logins during a full account window.** When an account has used up
   its login window, right passwords given through an alias count as failures;
   with the defaults, 10 lock the alias and 20 lock the client address for 300
   seconds, including others behind the same address (PR #139).
-- **Oversized authenticated stanzas are refused, not stream-fatal** (PR #141).
-  A stanza above the 16384-byte serialized inner accumulator or the 20 KiB XML
-  reader item cap is refused individually with an RFC 6120 8.3.3.12
-  `type='modify'` `policy-violation` stanza error (when a stanza error is
-  applicable); the session stays open, presence, MUC occupancy and SM state
-  stay intact, no cut or empty body is delivered, and pre-auth limits are
-  unchanged. Skipping the rest of the stanza is bounded to 1 MiB of additional
-  raw XML plus a 30 second lifecycle deadline; exceeding either or a parse
-  error still closes the stream. Inbound s2s keeps the link open and routes
-  the refusal error through normal outbound federation to the validated
-  sender domain under a bounded per-domain refusal-error quota. Same-stream
-  s2s `service-unavailable` bounce migration and full large-stanza support
-  (configurable `max_stanza_bytes`) remain for 0.9.2. A refused PEP avatar
-  update leaves the previous avatar intact and releases its payload.
-- **TLS handshake admission deferral** (PR #143): sessions whose C2S STARTTLS
-  upgrade finds the handshake pool full (`PoolBusy`) are deferred in a
-  per-worker FIFO with their handshake timeout deadline and admitted as
-  capacity frees, instead of being closed on `PoolBusy`. Lowering
-  `handshake_concurrency` or `handshake_queue` now queues bursts longer
-  rather than causing immediate admission disconnects, though entries that
-  exceed `handshake_timeout_ms` still time out.
+- **Oversized authenticated stanzas are refused without closing the
+  session** (PR #141). v0.9.0 silently dropped the part of a stanza that did
+  not fit in 16384 bytes, so a message could arrive without its text. 0.9.1
+  refuses such a stanza, and any stanza above the new 20 KiB reader limit,
+  with a `policy-violation` error, and the session stays open. See
+  `doc/UPGRADING.md` for skip bounds, s2s behavior and 0.9.2 plans.
 
 - **Passwords with conjoining jamo or a composable vowel-sign pair prepare
   differently than in v0.9.0.** The shared Unicode NFC engine gained
@@ -258,7 +237,10 @@
   handshakes no longer run on `xmppd-core` worker loops. One process-wide
   SSL_CTX feeds bounded handshake lanes governed by `[tls]
   handshake_threads`, `handshake_concurrency`, `handshake_queue` and
-  `handshake_timeout_ms`. `xmppd-s2s` pools its outbound handshakes
+  `handshake_timeout_ms`. When the pool is full (`PoolBusy`), new C2S
+  STARTTLS sessions wait in order in a per-worker FIFO until there is
+  room or `handshake_timeout_ms` passes, and are admitted as capacity
+  frees (PR #143). `xmppd-s2s` pools its outbound handshakes
   through the same keys (PR #110) and still drives inbound handshakes
   inline.
   Completions return generation-checked fds and TLS objects to the
@@ -317,11 +299,6 @@
 
 ### Changed
 
-- `[core] scram_exchange_slots` default changed from `256` to `0` (auto)
-  with a growable SCRAM exchange pool (PR #142). Each worker starts with
-  up to 256 slots and allocates up to 64 more at a time only when all
-  backed slots are occupied, capped by the per-worker session quota
-  (clamped to 65536) unless an explicit positive setting caps it lower.
 - Federation s2s stream handling changes in PR #141 (shipped alongside the
   large-stanza refusal fix):
   - Inbound SASL resets the XML reader at `</auth>` instead of at `<auth>`,
@@ -572,33 +549,19 @@
 - LMDB (PR #137): `openCanonicalNamespacesReadOnly` no longer aborts a
   read-only transaction a second time after `txn.commit()` fails (LMDB
   already aborts on failed commit); loop error exits abort explicitly.
-- Handshake pool (PR #138): lanes are woken outside the queue mutex after
-  jobs are published, with at most one wake per accepted idle-lane submit
-  and no inter-submitter mutex around notify. A notify failure rolls back
-  only a job that is still queued, a failed lane falls through to the next
-  lane unless stopping, and independent producer notifies do not rely on
-  another producer's trigger.
-- Large-stanza refusal (PR #141): authenticated stanzas above the existing
-  16384-byte serialized inner accumulator or 20 KiB XML reader item cap are
-  refused individually with an RFC 6120 8.3.3.12 `type='modify'`
-  `policy-violation` stanza error instead of closing the stream or
-  delivering a cut or empty body. Presence, MUC occupancy and SM state
-  (including `h` accounting) stay intact, and pre-auth limits are
-  unchanged. Discard stores no payload and stops at 1 MiB of additional raw
-  XML, a 30 second lifecycle deadline, or a parser error, closing the stream
-  past those bounds. Refused PEP avatar updates keep the previous avatar
-  item and release the payload. Inbound s2s keeps the federation link open
-  and sends the refusal error through normal outbound federation to the
+- Large-stanza refusal (PR #141): v0.9.0 silently dropped the part of a
+  stanza that did not fit in 16384 bytes, so a message could arrive without
+  its text. 0.9.1 refuses such a stanza, and any stanza above the new 20 KiB
+  XML reader item limit, with an RFC 6120 `type='modify'` `policy-violation`
+  stanza error instead of delivering a cut or empty body, and the session
+  stays open. Discard of the refused remainder stores no payload and stops
+  at 1 MiB of additional raw XML, 30 seconds, or a parser error, closing the
+  stream past those bounds. Refused PEP avatar updates keep the previous
+  avatar item and release the payload. Inbound s2s keeps the federation link
+  open and sends the refusal error through normal outbound federation to the
   validated sender domain, bounded by a per-domain refusal-error quota.
   Same-stream s2s `service-unavailable` bounce migration and configurable
   `max_stanza_bytes` full support are 0.9.2 scope.
-- TLS handshake admission deferral (PR #143): core C2S STARTTLS sessions
-  are no longer closed when handshake admission returns `PoolBusy`. They
-  wait in a per-worker FIFO stamped with the handshake deadline from the
-  first attempt and are admitted in order as lane capacity frees, woken
-  through pool completion pipes without bypassing an already deferred
-  head. Expired entries use the existing timeout path and terminal pool
-  errors still close.
 
 ### Internal
 

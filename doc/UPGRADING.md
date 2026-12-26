@@ -29,12 +29,14 @@ listed at the end of this section.
   `handshake_timeout_ms`. `xmppd-s2s` drives inbound handshakes inline on
   its own loop. The defaults require no configuration. Raising the queue
   or concurrency increases worst-case handshake memory and CPU. When
-  C2S admission is full (`PoolBusy`), sessions are no longer closed:
-  they are deferred in a per-worker FIFO and admitted as capacity frees
-  (see "STARTTLS handshake admission deferral" below). Lowering
-  concurrency or queue capacity makes bursts queue longer instead of
-  causing immediate admission refusals, though a deferred session that
-  reaches its `handshake_timeout_ms` deadline still times out.
+  the C2S handshake pool is full, new STARTTLS sessions wait in order in
+  a per-worker FIFO (bounded by the worker's session quota, without read
+  or write interest while waiting) until there is room or
+  `handshake_timeout_ms` passes, and are admitted as capacity frees.
+  Lowering concurrency or queue capacity therefore makes bursts wait
+  longer rather than being refused immediately. Outbound s2s submissions
+  that find the pool full keep their domain queue and retry on the normal
+  reconnect backoff.
 
 - **Federation now requires a TLS context.** `xmppd-s2s` refuses to start
   when `[tls] enabled` is false or `[tls] cert`/`[tls] key` are empty, and
@@ -193,18 +195,15 @@ an explicit OIDC socket or child `--socket` overrides it.
 
 ## 0.9.0 -> 0.9.1: SCRAM exchange slots and alias lockout
 
-- `[core] scram_exchange_slots` changes its default from `256` to `0`
-  (automatic, PR #142). With `0` (or the key unset), each worker's SCRAM
-  exchange pool starts at up to 256 slots and grows in 64-slot chunks up
-  to the per-worker session quota (clamped to 65536). An explicit
-  positive value sets a fixed cap instead (also clamped to 65536).
-  Operators who have `scram_exchange_slots = 256` written in their
-  configuration keep the 256 limit; remove the line or set it to `0`
-  to get automatic growth. Logins receive `temporary-auth-failure`
-  only at the hard cap or on allocation failure. There is no auth or
-  idle timeout on a parked SCRAM exchange: a client that starts SCRAM
-  and stays silent holds its slot until it disconnects, bounded only
-  by the hard cap or session quota.
+- `[core] scram_exchange_slots` is a new setting in 0.9.1 for parked
+  SCRAM exchanges per worker (PR #142). Its default is `0` (automatic):
+  each worker's exchange pool starts at up to 256 slots and grows by up
+  to 64 slots at a time up to the worker's session quota (at most 65536).
+  A positive value sets a fixed cap instead (also at most 65536). SCRAM
+  slots cause `temporary-auth-failure` only at the hard cap or on
+  allocation failure. There is no auth or idle timeout on a parked SCRAM
+  exchange: a client that starts SCRAM and stays silent holds its slot
+  until it disconnects, bounded by the hard cap or session quota.
 - IdP PLAIN authentication now checks the typed account's rate window
   before password validation and in the OIDC daemon dispatcher, so a
   full window gives right and wrong passwords the same answer without
@@ -221,35 +220,27 @@ an explicit OIDC socket or child `--socket` overrides it.
 
 ## 0.9.0 -> 0.9.1: oversized stanza refusal
 
-No configuration change is required; size limits themselves do not
-increase in 0.9.1 (PR #141).
+No configuration change is required (PR #141). v0.9.0 silently dropped
+the part of a stanza that did not fit in 16384 bytes, so a message could
+arrive without its text; the XML reader's item byte limit for an
+authenticated peer was 1 MiB, not 20 KiB.
 
-- Authenticated stanzas above the existing 16384-byte serialized inner
-  accumulator or the 20 KiB XML reader item cap are refused individually
-  with an RFC 6120 8.3.3.12 `type='modify'` `policy-violation` stanza
-  error (where a stanza error is applicable). The sender's session stays
-  open, presence, MUC occupancy and stream-management (SM) state stay
-  intact (the refused stanza still counts once in `h`), and no cut or
-  empty body is delivered. Pre-authentication size limits and close
-  behavior are unchanged.
+- 0.9.1 refuses an authenticated stanza that does not fit in 16384
+  bytes, and any stanza above the new 20 KiB XML reader item limit, with
+  an RFC 6120 8.3.3.12 `type='modify'` `policy-violation` stanza error
+  (where a stanza error is applicable). The sender's session stays open,
+  presence, MUC occupancy and stream-management (SM) state stay intact
+  (the refused stanza still counts once in `h`), and no cut or empty
+  body is delivered. Pre-authentication size limits and close behavior
+  are unchanged.
 - Skipping the remainder of a refused stanza stores no payload and is
-  bounded to 1 MiB of additional raw XML plus a 30 second lifecycle
-  deadline. Exceeding either bound or hitting malformed XML closes the
-  stream, as before. Refused PEP avatar updates leave the previously
-  stored avatar item intact and release the refused payload.
+  bounded to 1 MiB of additional raw XML plus 30 seconds. Exceeding
+  either bound or hitting malformed XML closes the stream. Refused PEP
+  avatar updates leave the previously stored avatar item intact and
+  release the refused payload.
 - Inbound s2s keeps the federation link open and routes the refusal
   error through normal outbound federation to the validated sender
   domain, bounded by a per-domain refusal-error quota. Migrating
   same-stream s2s `service-unavailable` bounces to this behavior
   remains 0.9.2 work, and full large-stanza support (configurable
   `max_stanza_bytes`) is planned for 0.9.2 rather than 0.9.1.
-
-## 0.9.0 -> 0.9.1: STARTTLS handshake admission deferral
-
-Core C2S STARTTLS sessions whose handshake submission returns `PoolBusy`
-are deferred in a per-worker FIFO instead of closed (PR #143). Each entry
-carries a deadline stamped from its first attempt (`handshake_timeout_ms`),
-is admitted in FIFO order as lane capacity frees (woken via pool
-completion pipes), and cannot be bypassed by newer arrivals. Expired
-entries follow the existing handshake timeout path; terminal pool errors
-still close the session. No operator migration is required.
