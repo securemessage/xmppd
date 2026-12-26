@@ -18,13 +18,11 @@ const log = std.log.scoped(.xmppd);
 const batch_size = 64;
 const none: u32 = 0; // Slot zero is reserved by the worker.
 
-pub const Deferred = struct {
-    head: u32 = none,
-    tail: u32 = none,
-    retry_ready: bool = false,
-    count: u64 = 0,
-    timed_out: u64 = 0,
-};
+pub const Deferred = pool_mod.DeferredState;
+
+fn deferredOf(server: *Server) *Deferred {
+    return server.handshake_pool.?.deferredState(server.worker_id);
+}
 
 pub fn admit(server: *Server, session: *Session, changes: *ChangeList) bool {
     const fd = session.conn.fd;
@@ -32,7 +30,7 @@ pub fn admit(server: *Server, session: *Session, changes: *ChangeList) bool {
     changes.removeWrite(fd) catch |err| return refuse(server, session, changes, err);
     const deadline_ms = net.monotonicMs() +| server.handshake_pool.?.options.timeout_ms;
     // An already parked head owns the next admission attempt.
-    if (server.handshake_deferred.head == none) {
+    if (deferredOf(server).head == none) {
         submit(server, session) catch |err| switch (err) {
             error.PoolBusy => {
                 enqueue(server, session, deadline_ms);
@@ -67,7 +65,7 @@ fn refuse(server: *Server, session: *Session, changes: *ChangeList, err: anyerro
 }
 
 fn enqueue(server: *Server, session: *Session, deadline_ms: u64) void {
-    const fifo = &server.handshake_deferred;
+    const fifo = deferredOf(server);
     const id: u32 = @intCast(session.conn.id);
     std.debug.assert(id != none);
     std.debug.assert(session.tls_deferred_until_ms == 0);
@@ -87,7 +85,7 @@ fn enqueue(server: *Server, session: *Session, deadline_ms: u64) void {
 
 pub fn unlink(server: *Server, session: *Session) void {
     if (session.tls_deferred_until_ms == 0) return;
-    const fifo = &server.handshake_deferred;
+    const fifo = deferredOf(server);
     const prev = session.tls_deferred_prev;
     const next = session.tls_deferred_next;
     if (prev != none) {
@@ -107,7 +105,8 @@ pub fn unlink(server: *Server, session: *Session) void {
 }
 
 pub fn retryDeferred(server: *Server, changes: *ChangeList) !void {
-    const fifo = &server.handshake_deferred;
+    const pool = server.handshake_pool orelse return;
+    const fifo = pool.deferredState(server.worker_id);
     if (!fifo.retry_ready) return;
     fifo.retry_ready = false;
     if (fifo.head == none) return;
@@ -194,7 +193,7 @@ pub fn drainCompletions(server: *Server, changes: *ChangeList) !void {
     while (pool.popCompletion(server.worker_id)) |comp| {
         handleCompletion(server, comp, changes);
     }
-    server.handshake_deferred.retry_ready = true;
+    pool.deferredState(server.worker_id).retry_ready = true;
 }
 
 fn destroyCompletion(comp: *pool_mod.Completion) void {
@@ -348,7 +347,7 @@ test "A2 saturated STARTTLS defers, then completes after a same-batch credit wak
     try std.testing.expect(
         peer.session.tls_deferred_until_ms >= before_ms + pool.options.timeout_ms,
     );
-    try std.testing.expectEqual(@as(u64, 1), server.handshake_deferred.count);
+    try std.testing.expectEqual(@as(u64, 1), deferredOf(&server).count);
 
     var client_ctx = try ssl.SslContext.initClient();
     defer client_ctx.deinit();
@@ -411,20 +410,20 @@ test "A2 shared capacity wakes a worker with no jobs, preserving FIFO through a 
     try std.testing.expectEqual(head.session.conn.id, tail.session.tls_deferred_prev);
 
     try server.dispatchEvents(&.{}, &changes);
-    try std.testing.expect(!server.handshake_deferred.retry_ready);
+    try std.testing.expect(!deferredOf(&server).retry_ready);
     try std.testing.expectEqual(@as(usize, 0), worker.poolEndpointState(&pool, 1).reserved);
     try posix.shutdown(active, .both);
     try pumpTestWorker(&server, &changes, head.session.conn.id, .admitted);
     try std.testing.expect(!tail.session.conn.tls_pool_inflight);
-    try std.testing.expectEqual(tail.session.conn.id, server.handshake_deferred.head);
+    try std.testing.expectEqual(tail.session.conn.id, deferredOf(&server).head);
 
     // Failure of the last lane must wake and close the still-deferred tail.
     pool.lanes[0].test_wait_error.store(true, .release);
     try pool.lanes[0].loop.waker().notify();
     try pumpTestWorker(&server, &changes, tail.session.conn.id, .closed);
     try std.testing.expect(pool.lanes[0].failed.load(.acquire));
-    try std.testing.expectEqual(none, server.handshake_deferred.head);
-    try std.testing.expectEqual(@as(u64, 0), server.handshake_deferred.timed_out);
+    try std.testing.expectEqual(none, deferredOf(&server).head);
+    try std.testing.expectEqual(@as(u64, 0), deferredOf(&server).timed_out);
 }
 
 test "A2 retry self-wakes after a bounded batch and expires the deferred head" {
@@ -457,7 +456,7 @@ test "A2 retry self-wakes after a bounded batch and expires the deferred head" {
     var changes = ChangeList.init(&change_buf);
     try server.dispatchEvents(&.{}, &changes);
     try std.testing.expectEqual(batch_size, pool.counters.submitted.load(.monotonic));
-    try std.testing.expectEqual(batch_size + 1, server.handshake_deferred.head);
+    try std.testing.expectEqual(batch_size + 1, deferredOf(&server).head);
     server.sessions[batch_size + 1].?.tls_deferred_until_ms = net.monotonicMs();
 
     const events = try server.loop.submitAndPoll(&.{}, 5_000);
@@ -465,7 +464,7 @@ test "A2 retry self-wakes after a bounded batch and expires the deferred head" {
     try std.testing.expectEqual(loop_mod.SELF_WAKE_IDENT, events[0].user.ident);
     try server.dispatchEvents(events, &changes);
     try std.testing.expect(server.sessions[batch_size + 1] == null);
-    try std.testing.expectEqual(@as(u64, 1), server.handshake_deferred.timed_out);
+    try std.testing.expectEqual(@as(u64, 1), deferredOf(&server).timed_out);
     try std.testing.expectEqual(batch_size + 1, pool.counters.submitted.load(.monotonic));
-    try std.testing.expectEqual(none, server.handshake_deferred.head);
+    try std.testing.expectEqual(none, deferredOf(&server).head);
 }

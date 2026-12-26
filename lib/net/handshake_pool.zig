@@ -118,10 +118,20 @@ const Lane = struct {
     stopping: *std.atomic.Value(bool),
     pool: *Pool,
     thread: ?std.Thread = null,
+    // Pool-wide capacity wake bitmask kept on lane 0 so Pool's inline size is unchanged.
+    capacity_waiters: std.atomic.Value(u64) = .init(0),
 
     fn wakePtr(self: *Lane) *net.Wake {
         return &self.loop.wake_state;
     }
+};
+
+pub const DeferredState = struct {
+    head: u32 = 0,
+    tail: u32 = 0,
+    retry_ready: bool = false,
+    count: u64 = 0,
+    timed_out: u64 = 0,
 };
 
 const Endpoint = struct {
@@ -129,6 +139,7 @@ const Endpoint = struct {
     ring: []Completion,
     head: usize = 0,
     len: usize = 0,
+    deferred: DeferredState = .{},
     /// Accepted jobs whose terminal completion belongs to this worker. A
     /// credit is held from submit until the completion is popped, or until
     /// the job is rolled back locally before a completion exists.
@@ -149,8 +160,6 @@ pub const Pool = struct {
     started: bool = false,
     loops_initialized: usize = 0,
     next_lane: std.atomic.Value(usize) = std.atomic.Value(usize).init(0),
-    // One-shot subscriptions to shared lane capacity, one bit per endpoint.
-    capacity_waiters: std.atomic.Value(u64) = .init(0),
     counters: Counters = .{},
 
     pub fn init(self: *Pool, gpa: std.mem.Allocator, options: Options) Error!void {
@@ -299,22 +308,31 @@ pub const Pool = struct {
         return self.endpoints[worker_id].read_fd;
     }
 
+    fn capacityWaiters(self: *Pool) *std.atomic.Value(u64) {
+        return &self.lanes[0].capacity_waiters;
+    }
+
     /// Arm before rechecking admission. A capacity change either precedes this
     /// arm (and is visible to the recheck), or consumes it and wakes the worker.
     pub fn armCapacityWake(self: *Pool, worker_id: u16) void {
         std.debug.assert(worker_id < self.endpoints.len);
-        _ = self.capacity_waiters.fetchOr(@as(u64, 1) << @intCast(worker_id), .acq_rel);
+        _ = self.capacityWaiters().fetchOr(@as(u64, 1) << @intCast(worker_id), .acq_rel);
     }
 
     pub fn cancelCapacityWake(self: *Pool, worker_id: u16) void {
         std.debug.assert(worker_id < self.endpoints.len);
-        _ = self.capacity_waiters.fetchAnd(~(@as(u64, 1) << @intCast(worker_id)), .acq_rel);
+        _ = self.capacityWaiters().fetchAnd(~(@as(u64, 1) << @intCast(worker_id)), .acq_rel);
+    }
+
+    pub fn deferredState(self: *Pool, worker_id: u16) *DeferredState {
+        std.debug.assert(worker_id < self.endpoints.len);
+        return &self.endpoints[worker_id].deferred;
     }
 
     fn wakeCapacityWaiters(self: *Pool, completing_worker: ?u16) void {
         // Publish the capacity change before consuming the arms. The owner
         // of a completion is signaled separately after its result is published.
-        var waiters = self.capacity_waiters.swap(0, .acq_rel);
+        var waiters = self.capacityWaiters().swap(0, .acq_rel);
         if (completing_worker) |id| waiters &= ~(@as(u64, 1) << @intCast(id));
         while (waiters != 0) {
             self.wakeEndpoint(@ctz(waiters));

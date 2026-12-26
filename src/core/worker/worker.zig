@@ -277,7 +277,6 @@ pub const Server = struct {
 
     /// Process-wide F7 handshake pool and this worker's completion endpoint.
     handshake_pool: ?*handshake_pool_mod.Pool = null,
-    handshake_deferred: handshake.Deferred = .{},
 
     /// Multi-worker startup/teardown latch owned by main. When set, every
     /// worker loop exits even if no process signal was the cause.
@@ -1341,8 +1340,11 @@ pub const Server = struct {
 
     /// M1: SIGUSR1 handler — dump this worker's counters (own thread).
     fn dumpMetrics(self: *Server) void {
+        const deferred = if (self.handshake_pool) |p| p.deferredState(self.worker_id) else null;
         log.info("worker {d} TLS admission: deferred={d} deferred_timed_out={d}", .{
-            self.worker_id, self.handshake_deferred.count, self.handshake_deferred.timed_out,
+            self.worker_id,
+            if (deferred) |d| d.count else 0,
+            if (deferred) |d| d.timed_out else 0,
         });
         metrics.dump(self.worker_id, .{
             .room_mailbox_drops = room_mailbox_mod.mailbox_drops.load(.monotonic),
