@@ -2658,8 +2658,15 @@ test "S2sDaemon: a silent nameserver leaves the loop responsive" {
 
     // The silent job dies on its chain deadline (temporary), not by
     // blocking the loop. The conn goes to backoff and retries rather
-    // than bouncing the queue at once (ADR-13).
-    daemon.resolver.step(200);
+    // than bouncing the queue at once (ADR-13). One step dispatches a
+    // single kevent batch that may not carry the timer knote yet.
+    const timeout_ns = 5 * std.time.ns_per_s;
+    var timer = try std.time.Timer.start();
+    while (timer.read() < timeout_ns) {
+        const live = daemon.pool.connections.get("gone.example") orelse break;
+        if (live == conn1 and conn1.retry_ident != 0 and conn1.dns_key == 0) break;
+        daemon.resolver.step(200);
+    }
     try std.testing.expect(daemon.pool.connections.get("gone.example") == conn1);
     try std.testing.expect(conn1.retry_ident != 0);
     try std.testing.expect(conn1.dns_key == 0);
