@@ -75,9 +75,13 @@ fn enqueue(server: *Server, session: *Session, deadline_ms: u64) void {
         server.sessions[fifo.tail].?.tls_deferred_next = id;
     } else {
         fifo.head = id;
-        // Recheck after arming at the batch tail: capacity may have
-        // opened since submit returned Busy, even with no local jobs.
+        // Callers such as the end-of-iteration dirty flush run after this
+        // dispatch's retryDeferred pass. Self-wake so the worker rechecks
+        // after arming instead of sleeping until a timer or external event.
         fifo.retry_ready = true;
+        server.loop.selfWake() catch |err| {
+            log.warn("TLS admission deferral self-wake failed: {s}", .{@errorName(err)});
+        };
     }
     fifo.tail = id;
     fifo.count += 1;
@@ -467,4 +471,177 @@ test "A2 retry self-wakes after a bounded batch and expires the deferred head" {
     try std.testing.expectEqual(@as(u64, 1), deferredOf(&server).timed_out);
     try std.testing.expectEqual(batch_size + 1, pool.counters.submitted.load(.monotonic));
     try std.testing.expectEqual(none, deferredOf(&server).head);
+}
+
+fn waitTcpReady(
+    loop: *loop_mod.EventLoop,
+    fd: posix.fd_t,
+    filter: loop_mod.Filter,
+    deadline_ms: u64,
+) !void {
+    const now = net.monotonicMs();
+    if (now >= deadline_ms) return error.TestUnexpectedResult;
+    const timeout_ms: u32 = @intCast(@min(deadline_ms - now, std.math.maxInt(u32)));
+    try loop.addFd(fd, filter, 0);
+    const events = try loop.submitAndPoll(&.{}, timeout_ms);
+    try loop.removeFd(fd, filter);
+    if (events.len == 0) return error.TestUnexpectedResult;
+}
+
+fn tcpSend(fd: posix.fd_t, bytes: []const u8, deadline_ms: u64) !void {
+    var loop = try loop_mod.EventLoop.init(std.testing.allocator, 8);
+    defer loop.deinit();
+    var written: usize = 0;
+    while (written < bytes.len) {
+        if (net.monotonicMs() >= deadline_ms) return error.TestUnexpectedResult;
+        const n = posix.write(fd, bytes[written..]) catch |err| switch (err) {
+            error.WouldBlock => {
+                try waitTcpReady(&loop, fd, .write, deadline_ms);
+                continue;
+            },
+            else => return err,
+        };
+        written += n;
+    }
+}
+
+fn tcpExpect(fd: posix.fd_t, buf: []u8, needle: []const u8, deadline_ms: u64) !void {
+    var loop = try loop_mod.EventLoop.init(std.testing.allocator, 8);
+    defer loop.deinit();
+    var len: usize = 0;
+    while (std.mem.indexOf(u8, buf[0..len], needle) == null) {
+        if (net.monotonicMs() >= deadline_ms or len == buf.len) {
+            return error.TestUnexpectedResult;
+        }
+        const n = posix.read(fd, buf[len..]) catch |err| switch (err) {
+            error.WouldBlock => {
+                try waitTcpReady(&loop, fd, .read, deadline_ms);
+                continue;
+            },
+            else => return err,
+        };
+        if (n == 0) return error.PeerClosed;
+        len += n;
+    }
+}
+
+fn openStartTlsClient(server: *Server) !posix.fd_t {
+    var addr: posix.sockaddr.storage = undefined;
+    var alen: posix.socklen_t = @sizeOf(posix.sockaddr.storage);
+    try posix.getsockname(server.listener.fd, @ptrCast(&addr), &alen);
+    const fd = try posix.socket(posix.AF.INET, posix.SOCK.STREAM | posix.SOCK.NONBLOCK, 0);
+    errdefer posix.close(fd);
+    const deadline = net.monotonicMs() + 2_000;
+    posix.connect(fd, @ptrCast(&addr), alen) catch |err| switch (err) {
+        error.WouldBlock => {
+            var loop = try loop_mod.EventLoop.init(std.testing.allocator, 4);
+            defer loop.deinit();
+            try waitTcpReady(&loop, fd, .write, deadline);
+        },
+        else => return err,
+    };
+    var buf: [4096]u8 = undefined;
+    try tcpSend(fd, "<?xml version='1.0'?><stream:stream to='localhost' version='1.0' " ++
+        "xmlns='jabber:client' xmlns:stream='http://etherx.jabber.org/streams'>", deadline);
+    try tcpExpect(fd, &buf, "</stream:features>", deadline);
+    try tcpSend(fd, "<starttls xmlns='urn:ietf:params:xml:ns:xmpp-tls'/>", deadline);
+    try tcpExpect(fd, &buf, "<proceed", deadline);
+    return fd;
+}
+
+fn finishClientTls(fd: posix.fd_t, ctx: ssl.SslContext, deadline_ms: u64) !u64 {
+    var loop = try loop_mod.EventLoop.init(std.testing.allocator, 8);
+    defer loop.deinit();
+    var client = try ssl.SslConn.initClient(ctx, fd, null);
+    defer client.deinit();
+    var timer = try std.time.Timer.start();
+    while (true) {
+        const filter: loop_mod.Filter = switch (try client.doHandshake()) {
+            .complete => return timer.read() / std.time.ns_per_ms,
+            .want_read => .read,
+            .want_write => .write,
+        };
+        try waitTcpReady(&loop, fd, filter, deadline_ms);
+    }
+}
+
+fn runDeferredWorker(server: *Server) void {
+    server.run() catch |err| {
+        log.err("A2 production-order test worker exited with error: {s}", .{@errorName(err)});
+    };
+}
+
+fn waitDeferredCount(pool: *pool_mod.Pool, worker_id: u16, want: u64) !void {
+    const deadline = net.monotonicMs() + 2_000;
+    while (net.monotonicMs() < deadline) {
+        if (pool.deferredState(worker_id).count == want) return;
+        std.Thread.yield() catch |err| return err;
+    }
+    return error.TestUnexpectedResult;
+}
+
+fn waitWorkerCreditIdle(pool: *pool_mod.Pool, worker_id: u16) !void {
+    const deadline = net.monotonicMs() + 2_000;
+    while (net.monotonicMs() < deadline) {
+        if (worker.poolEndpointState(pool, worker_id).reserved == 0) return;
+        std.Thread.yield() catch |err| return err;
+    }
+    return error.TestUnexpectedResult;
+}
+
+test "A2 dirty-flush deferral wakes and admits before the offline timer" {
+    // Goal: STARTTLS deferred during the end-of-iteration dirty flush (after
+    // dispatchEvents already ran retryDeferred) is admitted promptly once pool
+    // capacity frees, without relying on the 5 s offline timer or client traffic.
+    // Method: real Server.run on worker 1 owning no pool jobs, lane 0 saturated by
+    // worker 0 jobs, then release capacity after deferral and bound TLS to 2 s.
+    var pool: pool_mod.Pool = undefined;
+    try pool.init(std.testing.allocator, .{
+        .workers = 2,
+        .threads = 1,
+        .active_per_thread = 1,
+        .queue_per_thread = 1,
+    });
+    defer pool.deinit();
+    try pool.start();
+    var server: Server = undefined;
+    try initTestServer(&server, &pool, 1);
+    defer server.deinit();
+    const dirty = worker.connection_mod.dirtyForWorker(1);
+    dirty.* = .{};
+    defer dirty.* = .{};
+
+    const active = try worker.submitPoolServerHandshake(&pool, server.ssl_ctx.?, 1000, false);
+    defer posix.close(active);
+    try worker.waitLaneOccupancy(&pool, 0, 1, 0);
+    const queued = try worker.submitPoolServerHandshake(&pool, server.ssl_ctx.?, 1001, false);
+    defer posix.close(queued);
+    try worker.waitLaneOccupancy(&pool, 0, 1, 1);
+
+    const thread = try std.Thread.spawn(.{}, runDeferredWorker, .{&server});
+    defer {
+        server.stop();
+        server.loop.selfWake() catch |err| {
+            log.warn("A2 production-order test stop wake failed: {s}", .{@errorName(err)});
+        };
+        thread.join();
+    }
+
+    const fd = try openStartTlsClient(&server);
+    defer posix.close(fd);
+    try waitDeferredCount(&pool, 1, 1);
+    try std.testing.expectEqual(@as(u64, 2), pool.counters.submitted.load(.monotonic));
+
+    // Free lane 0 capacity only after the login is deferred on worker 1.
+    try posix.shutdown(active, .both);
+    try posix.shutdown(queued, .both);
+
+    var client_ctx = try ssl.SslContext.initClient();
+    defer client_ctx.deinit();
+    client_ctx.disableKtls();
+    const handshake_ms = try finishClientTls(fd, client_ctx, net.monotonicMs() + 2_000);
+    try std.testing.expect(handshake_ms < 2_000);
+    try std.testing.expectEqual(@as(u64, 3), pool.counters.submitted.load(.monotonic));
+    try std.testing.expectEqual(@as(u64, 1), pool.deferredState(1).count);
+    try waitWorkerCreditIdle(&pool, 1);
 }
