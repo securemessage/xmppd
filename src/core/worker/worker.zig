@@ -6813,6 +6813,54 @@ test "F7 handshake pool tries the next lane when the first fails during submit" 
     );
 }
 
+test "F7 handshake pool promotion wakes an armed worker without a completion" {
+    // Goal: promoting a queued job wakes a capacity-waiting worker even when the
+    // promoted job produces no completion yet.
+    // Method: arm worker 1, submit one worker 0 job with a silent peer, then wait
+    // on worker 1's completion pipe with kqueue and check no completion exists.
+    const allocator = std.testing.allocator;
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const pem_path = try connection_mod.makeTestPem(allocator, tmp.dir);
+    defer allocator.free(pem_path);
+    var server_ctx = try ssl.SslContext.initServer(pem_path, pem_path);
+    defer server_ctx.deinit();
+
+    var pool: handshake_pool_mod.Pool = undefined;
+    try pool.init(allocator, .{
+        .workers = 2,
+        .threads = 1,
+        .active_per_thread = 1,
+        .queue_per_thread = 1,
+        .timeout_ms = 10_000,
+    });
+    defer pool.deinit();
+    try pool.start();
+
+    var wake_bytes: [16]u8 = undefined;
+    try std.testing.expectError(error.WouldBlock, posix.read(pool.completionFd(1), wake_bytes[0..1]));
+
+    var loop = try EventLoop.init(allocator, 4);
+    defer loop.deinit();
+    try loop.addFd(pool.completionFd(1), .read, 0);
+
+    pool.armCapacityWake(1);
+    const peer = try submitPoolServerHandshake(&pool, server_ctx, 1, false);
+    defer posix.close(peer);
+
+    const events = try loop.submitAndPoll(&.{}, 5_000);
+    try loop.removeFd(pool.completionFd(1), .read);
+    try std.testing.expectEqual(@as(usize, 1), events.len);
+    try std.testing.expect(try posix.read(pool.completionFd(1), &wake_bytes) > 0);
+
+    try waitLaneOccupancy(&pool, 0, 1, 0);
+    try std.testing.expectEqual(@as(usize, 1), pool.lanes[0].active_count.load(.acquire));
+    try std.testing.expectEqual(@as(u64, 0), pool.lanes[0].capacity_waiters.load(.acquire) & 2);
+    try std.testing.expect(pool.popCompletion(0) == null);
+    try std.testing.expect(pool.popCompletion(1) == null);
+    try std.testing.expectEqual(@as(usize, 0), poolEndpointState(&pool, 1).len);
+}
+
 test "Server: pooled STARTTLS handoff removes fd and TLS ownership from the worker" {
     const allocator = std.testing.allocator;
     defer connection_mod.dirtyForWorker(0).* = .{};

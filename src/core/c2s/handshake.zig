@@ -645,3 +645,71 @@ test "A2 dirty-flush deferral wakes and admits before the offline timer" {
     try std.testing.expectEqual(@as(u64, 1), pool.deferredState(1).count);
     try waitWorkerCreditIdle(&pool, 1);
 }
+
+fn drainPoolCompletions(pool: *pool_mod.Pool, worker_id: u16) void {
+    while (pool.popCompletion(worker_id)) |comp| {
+        var owned = comp;
+        destroyCompletion(&owned);
+    }
+}
+
+test "A2 deferred head blocks new STARTTLS admission before retry" {
+    // Goal: a session deferred on the worker FIFO keeps admission priority over
+    // a later STARTTLS upgrade even after pool capacity frees, until retry runs.
+    // Method: saturate lane 0, defer head, release pool jobs and drain their
+    // completions, then upgrade second without dispatching events first.
+    var pool: pool_mod.Pool = undefined;
+    try pool.init(std.testing.allocator, .{
+        .workers = 1,
+        .threads = 1,
+        .active_per_thread = 1,
+        .queue_per_thread = 1,
+    });
+    defer pool.deinit();
+    try pool.start();
+    var server: Server = undefined;
+    try initTestServer(&server, &pool, 0);
+    defer server.deinit();
+
+    const active = try worker.submitPoolServerHandshake(&pool, server.ssl_ctx.?, 1000, false);
+    defer posix.close(active);
+    try worker.waitLaneOccupancy(&pool, 0, 1, 0);
+    const queued = try worker.submitPoolServerHandshake(&pool, server.ssl_ctx.?, 1001, false);
+    defer posix.close(queued);
+    try worker.waitLaneOccupancy(&pool, 0, 1, 1);
+
+    var change_buf: [16]posix.Kevent = undefined;
+    var changes = ChangeList.init(&change_buf);
+    const head = try acceptTestPeer(&server);
+    defer posix.close(head.peer);
+    try watchTestPeer(&server, head.session);
+    try std.testing.expect(c2s.startTlsUpgrade(&server, head.session, &changes));
+    try std.testing.expect(!head.session.conn.tls_pool_inflight);
+    try std.testing.expectEqual(head.session.conn.id, deferredOf(&server).head);
+
+    try posix.shutdown(active, .both);
+    try posix.shutdown(queued, .both);
+    try worker.waitPoolEndpointLen(&pool, 0, 2);
+    drainPoolCompletions(&pool, 0);
+    try std.testing.expectEqual(@as(usize, 0), worker.poolEndpointState(&pool, 0).reserved);
+
+    const second = try acceptTestPeer(&server);
+    defer posix.close(second.peer);
+    try watchTestPeer(&server, second.session);
+    // Called before dispatchEvents runs retryDeferred, with capacity now free.
+    try std.testing.expect(c2s.startTlsUpgrade(&server, second.session, &changes));
+    try std.testing.expect(!second.session.conn.tls_pool_inflight);
+    try std.testing.expect(second.session.conn.tls != null);
+    try std.testing.expect(second.session.tls_deferred_until_ms != 0);
+    try std.testing.expectEqual(head.session.conn.id, deferredOf(&server).head);
+    try std.testing.expectEqual(second.session.conn.id, deferredOf(&server).tail);
+    try std.testing.expectEqual(second.session.conn.id, head.session.tls_deferred_next);
+    try std.testing.expectEqual(head.session.conn.id, second.session.tls_deferred_prev);
+    try std.testing.expectEqual(@as(u64, 2), pool.counters.submitted.load(.monotonic));
+
+    try server.dispatchEvents(&.{}, &changes);
+    try std.testing.expect(head.session.conn.tls_pool_inflight);
+    try std.testing.expect(!second.session.conn.tls_pool_inflight);
+    try std.testing.expectEqual(second.session.conn.id, deferredOf(&server).head);
+    try std.testing.expectEqual(@as(u64, 3), pool.counters.submitted.load(.monotonic));
+}
