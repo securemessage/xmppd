@@ -220,12 +220,6 @@ const DIRTY_FLUSH_POPS_MAX: u32 = 256;
 pub const SCRAM_PARAM_CACHE_SIZE = 1024;
 pub const SCRAM_PARAM_TTL_SECONDS: i64 = 300;
 pub const SCRAM_PARAM_USER_MAX = 256;
-/// Default parked-SCRAM-exchange capacity per worker (ADR-6): sized for
-/// far more concurrent in-flight exchanges than the measured auth loop
-/// rate (~700 verifies/s at ~ms each) could ever occupy; config can pull
-/// it down. Each slot costs ~2.1 KiB.
-pub const DEFAULT_SCRAM_EXCHANGE_SLOTS: usize = 256;
-
 pub const ScramParamEntry = struct {
     user_hash: u64 = 0,
     user_len: usize = 0,
@@ -506,13 +500,10 @@ pub const Server = struct {
     /// stack; an empty slice means "no cache" (tests) and always misses.
     scram_param_cache: []ScramParamEntry = &.{},
     /// Bounded pool of parked SCRAM exchanges (ADR-6); sessions carry a
-    /// token into it instead of ~2 KiB of inline buffers. Empty pool means
-    /// "not provisioned" (tests without ensureScramPool) and refuses every
-    /// acquire.
+    /// token into it instead of ~2 KiB of inline buffers.
     scram_pool: scram_exchange.ScramExchangePool = .{},
-    /// Pool capacity from core.scram_exchange_slots; applied at the next
-    /// ensureScramPool (run() start or first acquire).
-    scram_exchange_slots: usize = DEFAULT_SCRAM_EXCHANGE_SLOTS,
+    /// Explicit cap from core.scram_exchange_slots; zero uses the worker quota.
+    scram_exchange_slots: usize = 0,
     /// ensureScramPool runs once: an alloc failure must not retry per
     /// login attempt.
     scram_pool_ready: bool = false,
@@ -933,7 +924,7 @@ pub const Server = struct {
         if (self.free_ids.len > 0) self.allocator.free(self.free_ids);
         if (self.slot_gen.len > 0) self.allocator.free(self.slot_gen);
         if (self.scram_param_cache.len > 0) self.allocator.free(self.scram_param_cache);
-        self.scram_pool.deinit(self.allocator);
+        self.scram_pool.deinit();
         if (self.delivered_targets.len > 0) self.allocator.free(self.delivered_targets);
         if (self.fanout_entries.len > 0) self.allocator.free(self.fanout_entries);
         if (self.byte_scratch.len > 0) self.allocator.free(self.byte_scratch);
@@ -1277,58 +1268,7 @@ pub const Server = struct {
 
             try self.dispatchEvents(events, &changes);
 
-            // Drain pending fan-outs (bounded continuation — one batch per slot per tick)
-            if (self.fanout_queue.hasPending()) {
-                for (&self.fanout_queue.slots) |*slot| {
-                    if (slot.active) {
-                        _ = muc_handler.drainPendingFanout(self, slot, &changes);
-                    }
-                }
-            }
-
-            // Double-check pattern: mark idle, then re-check for pending deliveries.
-            // Prevents lost wakeup when a producer enqueues between our last drain
-            // and entering kevent() wait.
-            if (self.delivery_system) |ds| {
-                ds.getState(self.worker_id).setIdle();
-                if (ds.getQueue(self.worker_id).hasPending()) {
-                    routing_deliver.drainDeliveryQueue(self, &changes);
-                    _ = muc_actor.drainRoomMailboxes(self, &changes);
-                    muc_actor.drainActorRetries(self);
-                    // Self-wake only for MPSC queue CAS race (producer reserved
-                    // slot but hasn't stored ready=true yet). Room mailboxes
-                    // don't need self-wake — they only grow from MPSC deliveries
-                    // which have their own pipe-based wakeup.
-                    if (ds.getQueue(self.worker_id).hasPending()) {
-                        ds.wakeWorker(self.worker_id);
-                    }
-                } else {
-                    // No MPSC pending, but drain room mailboxes opportunistically
-                    _ = muc_actor.drainRoomMailboxes(self, &changes);
-                    muc_actor.drainActorRetries(self);
-                }
-            }
-
-            // Fail sessions whose outbound delivery overflowed in this batch.
-            session_lifecycle.reapOutboundOverflow(self, &changes);
-
-            // C11/T-265C5A0E: chunked section-5 drain. Parked unacked
-            // queues lose at most SM_DRAIN_CHUNK stanzas per iteration;
-            // leftovers re-drive the loop on the self-wake knote.
-            session_lifecycle.drainSmUnackedTick(self);
-
-            // C11: settle the expiry wheel's one-shot arm once per batch
-            // (detaches, destroys and drains all mark sm_expiry_pending).
-            self.armSmExpiry(&changes);
-
-            // ADR-2 end-of-iteration flush: every conn that accepted
-            // outbound bytes this batch sits on outbox_dirty; flush each
-            // once so EVFILT_WRITE arms only after a real EAGAIN.
-            self.flushDirtyOutboxes(&changes);
-
-            // S10: single point of truth for IPC write interest; heals
-            // any re-arm lost while handling this batch.
-            self.reconcileIpcWriteInterest(&changes);
+            self.settleAfterDispatch(&changes);
 
             if (iter_timer) |*t| metrics.recordIteration(t.read());
             if (metrics.get()) |c| {
@@ -1336,6 +1276,61 @@ pub const Server = struct {
                 metrics.bump(&c.kevent_changes, staged_changes);
             }
         }
+    }
+
+    noinline fn settleAfterDispatch(self: *Server, changes: *ChangeList) void {
+        // Drain pending fan-outs (bounded continuation — one batch per slot per tick)
+        if (self.fanout_queue.hasPending()) {
+            for (&self.fanout_queue.slots) |*slot| {
+                if (slot.active) {
+                    _ = muc_handler.drainPendingFanout(self, slot, changes);
+                }
+            }
+        }
+
+        // Double-check pattern: mark idle, then re-check for pending deliveries.
+        // Prevents lost wakeup when a producer enqueues between our last drain
+        // and entering kevent() wait.
+        if (self.delivery_system) |ds| {
+            ds.getState(self.worker_id).setIdle();
+            if (ds.getQueue(self.worker_id).hasPending()) {
+                routing_deliver.drainDeliveryQueue(self, changes);
+                _ = muc_actor.drainRoomMailboxes(self, changes);
+                muc_actor.drainActorRetries(self);
+                // Self-wake only for MPSC queue CAS race (producer reserved
+                // slot but hasn't stored ready=true yet). Room mailboxes
+                // don't need self-wake — they only grow from MPSC deliveries
+                // which have their own pipe-based wakeup.
+                if (ds.getQueue(self.worker_id).hasPending()) {
+                    ds.wakeWorker(self.worker_id);
+                }
+            } else {
+                // No MPSC pending, but drain room mailboxes opportunistically
+                _ = muc_actor.drainRoomMailboxes(self, changes);
+                muc_actor.drainActorRetries(self);
+            }
+        }
+
+        // Fail sessions whose outbound delivery overflowed in this batch.
+        session_lifecycle.reapOutboundOverflow(self, changes);
+
+        // C11/T-265C5A0E: chunked section-5 drain. Parked unacked
+        // queues lose at most SM_DRAIN_CHUNK stanzas per iteration;
+        // leftovers re-drive the loop on the self-wake knote.
+        session_lifecycle.drainSmUnackedTick(self);
+
+        // C11: settle the expiry wheel's one-shot arm once per batch
+        // (detaches, destroys and drains all mark sm_expiry_pending).
+        self.armSmExpiry(changes);
+
+        // ADR-2 end-of-iteration flush: every conn that accepted
+        // outbound bytes this batch sits on outbox_dirty; flush each
+        // once so EVFILT_WRITE arms only after a real EAGAIN.
+        self.flushDirtyOutboxes(changes);
+
+        // S10: single point of truth for IPC write interest; heals
+        // any re-arm lost while handling this batch.
+        self.reconcileIpcWriteInterest(changes);
     }
 
     /// M1: SIGUSR1 handler — dump this worker's counters (own thread).
@@ -1477,7 +1472,7 @@ pub const Server = struct {
                         // session that reused it (ADR-4).
                         const timer_token = Token.fromUdata(t.udata);
                         if (self.validateSessionToken(timer_token)) {
-                            session_lifecycle.retryOfflineDrain(self, timer_token.index, changes);
+                            self.handleSessionTimer(t.ident, timer_token.index, changes);
                         } else {
                             self.stale_token_skips += 1;
                         }
@@ -1496,6 +1491,14 @@ pub const Server = struct {
             }
         }
         try handshake.retryDeferred(self, changes);
+    }
+
+    noinline fn handleSessionTimer(self: *Server, ident: usize, index: usize, changes: *ChangeList) void {
+        if (ident != c2s_session.discard_timer_base + index) {
+            session_lifecycle.retryOfflineDrain(self, index, changes);
+            return;
+        }
+        if (self.sessions[index]) |session| c2s_session.expireDiscard(self, session, changes);
     }
 
     /// C11: settle the expiry wheel's arm state into at most one staged
@@ -1787,22 +1790,25 @@ pub const Server = struct {
         entry.occupied = false;
     }
 
-    /// One-time exchange-pool allocation, sized by scram_exchange_slots.
-    /// Lazy like growScramParamCache: run() warms it, tests and the first
-    /// acquire can trigger it; an alloc failure degrades to a pool that
-    /// refuses every acquire (temporary-auth-failure per login attempt).
+    /// Provision pool metadata and the initial chunk once. run() warms this
+    /// at startup; the first acquire also handles tests without run().
     pub fn ensureScramPool(self: *Server) void {
         if (self.scram_pool_ready) return;
         self.scram_pool_ready = true;
-        self.scram_pool.init(self.allocator, self.scram_exchange_slots) catch {
-            log.err("scram exchange pool alloc of {d} slots failed; every acquire refuses", .{self.scram_exchange_slots});
+        const configured = self.scram_exchange_slots;
+        const quota = if (configured == 0) self.max_sessions else configured;
+        const hard_cap = @min(quota, scram_exchange.MAX_SLOTS);
+        self.scram_pool.init(self.allocator, hard_cap) catch |err| {
+            log.err("SCRAM exchange pool startup failed at hard cap {d}; every acquire refuses: {}", .{
+                hard_cap, err,
+            });
             return;
         };
     }
 
     /// Lease the exchange slot for a session: an already-held token is
     /// reused (a retry overwrites the parked pieces), a missing one comes
-    /// out of the pool. Null when the pool is exhausted, counted.
+    /// out of the pool. Exhaustion or allocation failure is counted.
     pub fn scramExchangeAcquire(self: *Server, session: *Session) ?*scram_exchange.ScramExchange {
         if (self.scram_pool.get(session.scram_ex)) |ex| return ex;
         std.debug.assert(session.scram_ex == scram_exchange.TOKEN_NONE);
@@ -5162,6 +5168,61 @@ test "Server: S10 failed reconnect timer staging keeps retries pending" {
     try std.testing.expect(server.s2s_reconnect_pending);
 }
 
+test "large stanza refusal: c2s early kernel timers re-arm and expire stalled discards" {
+    const iterations = 60;
+    const allocator = std.testing.allocator;
+    var server: Server = undefined;
+    try server.initWithMaxSessions("localhost", "127.0.0.1", 0, allocator, iterations + 1);
+    defer server.deinit();
+    var change_buf: [512]posix.Kevent = undefined;
+    var changes = ChangeList.init(&change_buf);
+    var peers: std.ArrayList(posix.fd_t) = .empty;
+    defer peers.deinit(allocator);
+    defer for (peers.items) |fd| posix.close(fd);
+    try peers.ensureTotalCapacity(allocator, iterations);
+
+    for (1..iterations + 1) |index| {
+        const session = try allocator.create(Session);
+        const fds = c2s_session.makeSocketPair() catch |err| {
+            allocator.destroy(session);
+            return err;
+        };
+        peers.appendAssumeCapacity(fds[1]);
+        session.init(fds[0], @intCast(index), "localhost", false, allocator);
+        try std.testing.expectEqual(index, server.free_ids[server.free_count - 1]);
+        server.sessions[index] = session;
+        server.free_count -= 1;
+        const xml_input = "<stream:stream xmlns:stream='http://etherx.jabber.org/streams'>" ++
+            "<message><body>";
+        var pos: usize = 0;
+        while (try session.reader.next(xml_input, &pos)) |_| {}
+        try session.reader.beginDiscard(.{ .max_depth = xml.max_ns_depth, .timeout_ms = 250 });
+        try c2s_session.armDiscardTimer(&server, session, &changes, 1);
+    }
+
+    const start = try std.time.Instant.now();
+    const early = try server.loop.submitAndPoll(changes.slice(), 1000);
+    changes.reset();
+    try std.testing.expect(early.len > 0);
+    server.dispatchEvents(early, &changes);
+    try std.testing.expect(changes.count() > 0);
+
+    for (0..iterations * 3) |_| {
+        if (std.mem.allEqual(?*Session, server.sessions[1 .. iterations + 1], null)) break;
+        if ((try std.time.Instant.now()).since(start) > 4 * std.time.ns_per_s)
+            return error.DiscardTimerDidNotExpire;
+        const events = try server.loop.submitAndPoll(changes.slice(), 500);
+        changes.reset();
+        server.dispatchEvents(events, &changes);
+    }
+    for (server.sessions[1 .. iterations + 1], peers.items) |session, fd| {
+        try std.testing.expect(session == null);
+        var reply: [1024]u8 = undefined;
+        const count = try posix.read(fd, &reply);
+        try std.testing.expect(std.mem.indexOf(u8, reply[0..count], "policy-violation") != null);
+    }
+}
+
 test "Server: S10 a reconnect owed by a full batch still gets its timer" {
     var server: Server = undefined;
     try server.init("localhost", "127.0.0.1", 0, std.testing.allocator);
@@ -6389,6 +6450,59 @@ test "F7 handshake pool partial spawn joins lanes before loop teardown" {
     try std.testing.expectEqual(@as(usize, 0), pool.loops_initialized);
     for (pool.lanes) |lane| try std.testing.expect(lane.thread == null);
     pool.deinit();
+}
+
+test "Server: SCRAM cap follows the worker quota unless explicitly configured" {
+    const cases = [_]struct { quota: usize, configured: usize, cap: usize }{
+        .{ .quota = 600, .configured = 0, .cap = 600 },
+        .{ .quota = 70_000, .configured = 0, .cap = 65_536 },
+        .{ .quota = 600, .configured = 100, .cap = 100 },
+        .{ .quota = 600, .configured = 256, .cap = 256 },
+        .{ .quota = 600, .configured = 900, .cap = 900 },
+        .{ .quota = 600, .configured = 70_000, .cap = 65_536 },
+    };
+    for (cases) |case| {
+        var server: Server = undefined;
+        try server.initWithMaxSessions(
+            "localhost",
+            "127.0.0.1",
+            0,
+            std.testing.allocator,
+            case.quota,
+        );
+        defer server.deinit();
+        server.scram_exchange_slots = case.configured;
+        server.ensureScramPool();
+        try std.testing.expectEqual(case.cap, server.scram_pool.hardCap());
+        try std.testing.expectEqual(@min(case.cap, 256), server.scram_pool.freeCount());
+    }
+}
+
+test "Server: SCRAM growth allocation failure counts a refusal and permits retry" {
+    var failing = std.testing.FailingAllocator.init(std.testing.allocator, .{});
+    const allocator = failing.allocator();
+    var server: Server = undefined;
+    try server.init("localhost", "127.0.0.1", 0, allocator);
+    defer server.deinit();
+    server.ensureScramPool();
+    for (0..256) |_| try std.testing.expect(server.scram_pool.acquire() != null);
+
+    var counters: metrics.Counters = .{};
+    metrics.current = &counters;
+    defer metrics.current = null;
+    var session: Session = undefined;
+    session.init(-1, 1, "localhost", false, allocator);
+    defer session.deinit();
+
+    failing.fail_index = failing.alloc_index;
+    try std.testing.expect(server.scramExchangeAcquire(&session) == null);
+    try std.testing.expectEqual(scram_exchange.TOKEN_NONE, session.scram_ex);
+    try std.testing.expectEqual(@as(u64, 1), counters.scram_exchange_full.load(.monotonic));
+
+    failing.fail_index = std.math.maxInt(usize);
+    try std.testing.expect(server.scramExchangeAcquire(&session) != null);
+    server.scramExchangeRelease(&session);
+    try std.testing.expectEqual(@as(u64, 1), counters.scram_exchange_full.load(.monotonic));
 }
 
 test "Server: shared shutdown latch exits before the first event-loop wait" {

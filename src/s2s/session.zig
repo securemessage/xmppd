@@ -152,6 +152,10 @@ pub const S2sSession = struct {
     db_result_to_len: usize = 0,
     db_result_key_buf: [128]u8 = undefined,
     db_result_key_len: usize = 0,
+    /// Depth of an accepted non-self-closing <auth> awaiting its close tag
+    /// before the XML reader resets for the post-SASL stream restart; 0 when
+    /// no reset is pending.
+    sasl_auth_reset_depth: u32 = 0,
 
     /// Inbound dialback state tracker.
     inbound_dialback: dialback_mod.InboundDialback = .{},
@@ -199,6 +203,7 @@ pub const S2sSession = struct {
     /// Inbound stanza identity and addressing captured from the root start
     /// tag. Child bytes are forwarded from the reader's raw capture instead.
     stanza_active: bool = false,
+    refusal_header: ?xml.StanzaHeader = null,
     stanza_tag_buf: [32]u8 = undefined,
     stanza_tag_len: usize = 0,
     stanza_from_buf: [xmpp.max_jid_octets]u8 = undefined,
@@ -725,6 +730,7 @@ pub const S2sSession = struct {
     /// message/presence/iq is seen on an established session.
     pub fn startStanza(self: *S2sSession, elem: xml.Element) void {
         self.stanza_active = true;
+        self.refusal_header = xml.StanzaHeader.fromElement(elem);
         // Tag name
         const tl = @min(elem.local_name.len, self.stanza_tag_buf.len);
         @memcpy(self.stanza_tag_buf[0..tl], elem.local_name[0..tl]);
@@ -761,6 +767,7 @@ pub const S2sSession = struct {
     /// Reset stanza root state.
     pub fn resetStanza(self: *S2sSession) void {
         self.stanza_active = false;
+        self.refusal_header = null;
         self.stanza_tag_len = 0;
         self.stanza_from_len = 0;
         self.stanza_to_len = 0;

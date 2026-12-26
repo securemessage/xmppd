@@ -88,7 +88,7 @@ listed under the daemon that accepts them.
 | `max_sessions` | `4096` | core | Maximum concurrent C2S sessions, divided evenly across workers |
 | `fan_out_batch_size` | `32` | core | MUC occupants delivered per loop tick before yielding |
 | `max_resources_per_account` | `256` | core | Maximum resources per account |
-| `scram_exchange_slots` | `256` | core | Concurrent in-flight SCRAM logins per worker; a full pool answers temporary-auth-failure |
+| `scram_exchange_slots` | `0` | core | SCRAM exchanges per worker: start with up to 256 slots and grow by up to 64. `0` (auto) caps at the per-worker session quota; a positive value explicitly sets the cap. Both are capped at 65536. At the hard cap or on allocation failure, logins receive temporary-auth-failure |
 | `sm_max_unacked_bytes` | `4194304` | core | Per-session bound on retained stream-management unacked stanza bytes; a session that would exceed it is failed alone, alongside the 256-stanza count bound |
 | `workers` | `auto` | master | C2S listener count; `auto` detects CPUs |
 | `log_level` | `info` | (none yet) | Log verbosity (`debug`, `info`, `warn`, `err`); no daemon reads it yet (`std_options` pins `info`) |
@@ -280,7 +280,7 @@ File keys:
   [core] max_sessions                 default: 4096  session cap
   [core] fan_out_batch_size           default: 32  fan-out batch
   [core] max_resources_per_account    default: 256  resource cap
-  [core] scram_exchange_slots         default: 256  parked SCRAM exchanges
+  [core] scram_exchange_slots         default: 0  parked SCRAM exchanges
   [core] sm_max_unacked_bytes         default: 4194304  SM unacked byte bound
   [core] workers                      default: auto  worker count
   [core] log_level                    default: info  log verbosity

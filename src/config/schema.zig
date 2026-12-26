@@ -106,9 +106,8 @@ pub const Sections = struct {
         max_sessions: usize = 4096,
         fan_out_batch_size: u8 = 32,
         max_resources_per_account: usize = 256,
-        /// Parked SCRAM exchanges per worker: bounds concurrent in-flight
-        /// logins; a full pool answers temporary-auth-failure.
-        scram_exchange_slots: usize = 256,
+        /// Hard cap on parked SCRAM exchanges per worker; zero uses its session quota.
+        scram_exchange_slots: usize = 0,
         /// Per-session bound on retained XEP-0198 unacked stanza bytes;
         /// mirrored from sm_state.DEFAULT_MAX_UNACKED_BYTES.
         sm_max_unacked_bytes: u64 = 4 * 1024 * 1024,
@@ -211,7 +210,7 @@ pub const file_spec = [_]conf.FieldSpec{
     .{ .section = "core", .field = "max_sessions", .help = "session cap", .used_by = "core", .doc = "Maximum concurrent C2S sessions, divided evenly across workers" },
     .{ .section = "core", .field = "fan_out_batch_size", .help = "fan-out batch", .used_by = "core", .doc = "MUC occupants delivered per loop tick before yielding" },
     .{ .section = "core", .field = "max_resources_per_account", .help = "resource cap", .used_by = "core", .doc = "Maximum resources per account" },
-    .{ .section = "core", .field = "scram_exchange_slots", .help = "parked SCRAM exchanges", .used_by = "core", .doc = "Concurrent in-flight SCRAM logins per worker; a full pool answers temporary-auth-failure" },
+    .{ .section = "core", .field = "scram_exchange_slots", .help = "parked SCRAM exchanges", .used_by = "core", .doc = "SCRAM exchanges per worker: start with up to 256 slots and grow by up to 64. `0` (auto) caps at the per-worker session quota; a positive value explicitly sets the cap. Both are capped at 65536. At the hard cap or on allocation failure, logins receive temporary-auth-failure" },
     .{ .section = "core", .field = "sm_max_unacked_bytes", .help = "SM unacked byte bound", .used_by = "core", .doc = "Per-session bound on retained stream-management unacked stanza bytes; a session that would exceed it is failed alone, alongside the 256-stanza count bound" },
     .{ .section = "core", .field = "workers", .help = "worker count", .used_by = "master", .doc = "C2S listener count; `auto` detects CPUs" },
     .{ .section = "core", .field = "listen_fd", .in_file = false, .help = "inherited listen fd" },
