@@ -108,8 +108,12 @@ const GenericPepStore = pep_store_mod.PepStore(OpBackendType);
 const token_kinds = @import("token_kinds");
 const Token = @import("net_token").Token;
 const handshake_pool_mod = @import("handshake_pool");
+const handshake = @import("../c2s/handshake.zig");
 
 const log = std.log.scoped(.xmppd);
+comptime {
+    std.debug.assert(metrics.MAX_WORKERS <= handshake_pool_mod.Pool.max_workers);
+}
 
 pub const Session = c2s_session.Session;
 pub const StanzaKind = c2s_session.StanzaKind;
@@ -911,6 +915,7 @@ pub const Server = struct {
         // Close all sessions
         for (self.sessions) |session_opt| {
             if (session_opt) |session| {
+                handshake.unlink(self, session);
                 session.deinit();
                 self.allocator.destroy(session);
             }
@@ -1261,7 +1266,7 @@ pub const Server = struct {
             // drains share it; exhausted credit bulk-counts drops.
             self.sm_drain_turn_credit = session_lifecycle.SM_DRAIN_CHUNK;
 
-            self.dispatchEvents(events, &changes);
+            try self.dispatchEvents(events, &changes);
 
             self.settleAfterDispatch(&changes);
 
@@ -1330,6 +1335,12 @@ pub const Server = struct {
 
     /// M1: SIGUSR1 handler — dump this worker's counters (own thread).
     fn dumpMetrics(self: *Server) void {
+        const deferred = if (self.handshake_pool) |p| p.deferredState(self.worker_id) else null;
+        log.info("worker {d} TLS admission: deferred={d} deferred_timed_out={d}", .{
+            self.worker_id,
+            if (deferred) |d| d.count else 0,
+            if (deferred) |d| d.timed_out else 0,
+        });
         metrics.dump(self.worker_id, .{
             .room_mailbox_drops = room_mailbox_mod.mailbox_drops.load(.monotonic),
             .ring_drops_full = delivery_queue_mod.ring_drops_full.load(.monotonic),
@@ -1370,28 +1381,6 @@ pub const Server = struct {
     // Read handler — XML parsing → stream FSM → response
     // ========================================================================
 
-    // ========================================================================
-    // TLS handshake dispatch
-    // ========================================================================
-
-    fn handleReadableOrHandshake(self: *Server, token: Token, changes: *ChangeList) void {
-        const session = self.sessionForEventToken(token) orelse return;
-        const id: usize = token.index;
-        // A flush that stalled on TLS want_read gets its read event now:
-        // re-link so the batch tail retries it (ADR-2).
-        if (session.conn.flush_want_read) {
-            session.conn.flush_want_read = false;
-            session.conn.linkDirty();
-        }
-        if (session.conn.isTlsHandshaking()) {
-            if (!session.conn.tls_pool_inflight) {
-                c2s_session.continueTlsHandshake(self, id, session, changes);
-            }
-            return;
-        }
-        c2s_session.handleReadable(self, id, changes);
-    }
-
     /// The ADR-2 end-of-iteration walk: each conn that accepted outbound
     /// bytes this batch links itself on the worker's dirty list and is
     /// flushed once here. Only the population linked at walk start belongs
@@ -1424,82 +1413,10 @@ pub const Server = struct {
         }
     }
 
-    fn destroyHandshakeCompletion(comp: *handshake_pool_mod.Completion) void {
-        comp.tls.conn.deinit();
-        if (comp.fd >= 0) posix.close(comp.fd);
-        comp.fd = -1;
-    }
-
-    /// Drain the F7 completion pipe, then the bounded completion ring. The
-    /// pipe byte is only a wake; ordering it before the ring drain means a
-    /// completion arriving after the drain leaves a byte for the next event.
-    fn handleHandshakeCompletions(self: *Server, changes: *ChangeList) void {
-        const pool = self.handshake_pool orelse return;
-        const fd = pool.completionFd(self.worker_id);
-        var buf: [128]u8 = undefined;
-        while (true) {
-            _ = posix.read(fd, &buf) catch |err| switch (err) {
-                error.WouldBlock => break,
-                else => break,
-            };
-        }
-
-        while (pool.popCompletion(self.worker_id)) |comp_in| {
-            var comp = comp_in;
-            const token = Token.fromUdata(comp.token_udata);
-            const live = self.validateSessionToken(token) and
-                self.sessions[token.index] != null and
-                self.sessions[token.index].?.conn.tls_pool_inflight;
-            if (!live) {
-                self.stale_token_skips += 1;
-                destroyHandshakeCompletion(&comp);
-                continue;
-            }
-
-            const id: usize = token.index;
-            const session = self.sessions[token.index].?;
-            if (comp.status != .success or comp.fd < 0) {
-                switch (comp.status) {
-                    .timed_out => log.info("connection {d} TLS handshake timed out", .{id}),
-                    .local_failed => log.info("connection {d} TLS handshake pool failed locally", .{id}),
-                    .handshake_failed => log.info("connection {d} TLS handshake failed", .{id}),
-                    .verification_failed => log.info("connection {d} TLS certificate verification failed", .{id}),
-                    .verification_inconclusive => log.info("connection {d} TLS certificate verification inconclusive", .{id}),
-                    .success => log.info("connection {d} TLS handshake detach failed", .{id}),
-                }
-                destroyHandshakeCompletion(&comp);
-                session.conn.failTlsPoolHandoff();
-                session_lifecycle.closeSession(self, id, changes);
-                continue;
-            }
-
-            session.conn.adoptTlsFromPool(comp.fd, comp.tls);
-            c2s_session.completeTlsHandshake(self, id, session, changes);
-            if (self.sessions[id] != null and !session.conn.isClosed()) {
-                changes.addWriteDisabled(session.conn.fd, self.sessionToken(id).toUdata()) catch {
-                    session_lifecycle.closeSession(self, id, changes);
-                    continue;
-                };
-            }
-        }
-    }
-
-    fn handleWritableOrHandshake(self: *Server, token: Token, changes: *ChangeList) void {
-        const session = self.sessionForEventToken(token) orelse return;
-        const id: usize = token.index;
-        if (session.conn.isTlsHandshaking()) {
-            if (!session.conn.tls_pool_inflight) {
-                c2s_session.continueTlsHandshake(self, id, session, changes);
-            }
-            return;
-        }
-        c2s_session.handleWritable(self, id, changes);
-    }
-
     /// Route one batch of kqueue events to their handlers. The wake pipe is
     /// drained before this, in a separate pass, so cross-thread deliveries
     /// land ahead of any session-closing event in the same batch.
-    fn dispatchEvents(self: *Server, events: []const Event, changes: *ChangeList) void {
+    pub fn dispatchEvents(self: *Server, events: []const Event, changes: *ChangeList) !void {
         for (events) |ev| {
             switch (ev) {
                 .fd_readable => |e| {
@@ -1512,14 +1429,13 @@ pub const Server = struct {
                     } else if (e.udata == WAKE_PIPE_UDATA) {
                         // Already handled in the first pass
                     } else if (e.udata == HANDSHAKE_PIPE_UDATA) {
-                        self.handleHandshakeCompletions(changes);
+                        try handshake.drainCompletions(self, changes);
                     } else {
-                        self.handleReadableOrHandshake(Token.fromUdata(e.udata), changes);
+                        handshake.readable(self, Token.fromUdata(e.udata), changes);
                     }
                 },
                 .user => |u| {
-                    // The dirty-list self-wake carries no work itself; the
-                    // batch tail below re-flushes whatever stayed linked.
+                    // Dirty flush and TLS admission continuations run at the batch tail.
                     if (u.ident != @import("loop.zig").SELF_WAKE_IDENT) {
                         log.warn("unknown EVFILT_USER event ident={d}", .{u.ident});
                     }
@@ -1530,7 +1446,7 @@ pub const Server = struct {
                     } else if (e.udata == IPC_S2S_UDATA) {
                         self.flushS2sIpc(changes);
                     } else {
-                        self.handleWritableOrHandshake(Token.fromUdata(e.udata), changes);
+                        handshake.writable(self, Token.fromUdata(e.udata), changes);
                     }
                 },
                 .signal => |s| {
@@ -1574,6 +1490,7 @@ pub const Server = struct {
                 else => {},
             }
         }
+        try handshake.retryDeferred(self, changes);
     }
 
     noinline fn handleSessionTimer(self: *Server, ident: usize, index: usize, changes: *ChangeList) void {
@@ -2926,7 +2843,7 @@ test "Server: S28 a same-batch kqueue race keeps a detached session resumable" {
     changes.purgeFd(session.conn.fd);
     session.conn.close();
 
-    server.dispatchEvents(events, &changes);
+    try server.dispatchEvents(events, &changes);
 
     // The session is still there and still resumable, and the stale events
     // were counted rather than acted on.
@@ -5287,7 +5204,7 @@ test "large stanza refusal: c2s early kernel timers re-arm and expire stalled di
     const early = try server.loop.submitAndPoll(changes.slice(), 1000);
     changes.reset();
     try std.testing.expect(early.len > 0);
-    server.dispatchEvents(early, &changes);
+    try server.dispatchEvents(early, &changes);
     try std.testing.expect(changes.count() > 0);
 
     for (0..iterations * 3) |_| {
@@ -5296,7 +5213,7 @@ test "large stanza refusal: c2s early kernel timers re-arm and expire stalled di
             return error.DiscardTimerDidNotExpire;
         const events = try server.loop.submitAndPoll(changes.slice(), 500);
         changes.reset();
-        server.dispatchEvents(events, &changes);
+        try server.dispatchEvents(events, &changes);
     }
     for (server.sessions[1 .. iterations + 1], peers.items) |session, fd| {
         try std.testing.expect(session == null);
@@ -6275,14 +6192,14 @@ fn destroyPoolTestCompletion(comp: *handshake_pool_mod.Completion) void {
 
 const PoolEndpointState = struct { len: usize, reserved: usize };
 
-fn poolEndpointState(pool: *handshake_pool_mod.Pool, worker_id: u16) PoolEndpointState {
+pub fn poolEndpointState(pool: *handshake_pool_mod.Pool, worker_id: u16) PoolEndpointState {
     const ep = &pool.endpoints[worker_id];
     ep.mutex.lock();
     defer ep.mutex.unlock();
     return .{ .len = ep.len, .reserved = ep.reserved };
 }
 
-fn waitPoolEndpointLen(pool: *handshake_pool_mod.Pool, worker_id: u16, want: usize) !void {
+pub fn waitPoolEndpointLen(pool: *handshake_pool_mod.Pool, worker_id: u16, want: usize) !void {
     const deadline = std.time.milliTimestamp() + 5_000;
     while (std.time.milliTimestamp() < deadline) {
         if (poolEndpointState(pool, worker_id).len == want) return;
@@ -6300,7 +6217,7 @@ fn waitPoolCompletion(pool: *handshake_pool_mod.Pool, worker_id: u16) !handshake
     return error.TestUnexpectedResult;
 }
 
-fn waitLaneOccupancy(pool: *handshake_pool_mod.Pool, lane_index: usize, active: usize, queued: usize) !void {
+pub fn waitLaneOccupancy(pool: *handshake_pool_mod.Pool, lane_index: usize, active: usize, queued: usize) !void {
     const deadline = std.time.milliTimestamp() + 5_000;
     while (std.time.milliTimestamp() < deadline) {
         const lane = &pool.lanes[lane_index];
@@ -6317,7 +6234,7 @@ fn waitLaneOccupancy(pool: *handshake_pool_mod.Pool, lane_index: usize, active: 
 /// Submit a server-side Unix-socketpair half to the pool. On success the
 /// pool owns fds[0] and the SSL object; the returned peer fd remains owned
 /// by the caller, or is -1 when close_peer already closed it.
-fn submitPoolServerHandshake(
+pub fn submitPoolServerHandshake(
     pool: *handshake_pool_mod.Pool,
     server_ctx: ssl.SslContext,
     token_index: usize,
@@ -7008,6 +6925,57 @@ test "F7 handshake pool tries the next lane when the first fails during submit" 
         PoolEndpointState{ .len = 0, .reserved = 0 },
         poolEndpointState(&pool, 0),
     );
+}
+
+test "F7 handshake pool promotion wakes an armed worker without a completion" {
+    // Goal: promoting a queued job wakes a capacity-waiting worker even when the
+    // promoted job produces no completion yet.
+    // Method: arm worker 1, submit one worker 0 job with a silent peer, then wait
+    // on worker 1's completion pipe with kqueue and check no completion exists.
+    const allocator = std.testing.allocator;
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const pem_path = try connection_mod.makeTestPem(allocator, tmp.dir);
+    defer allocator.free(pem_path);
+    var server_ctx = try ssl.SslContext.initServer(pem_path, pem_path);
+    defer server_ctx.deinit();
+
+    var pool: handshake_pool_mod.Pool = undefined;
+    try pool.init(allocator, .{
+        .workers = 2,
+        .threads = 1,
+        .active_per_thread = 1,
+        .queue_per_thread = 1,
+        .timeout_ms = 10_000,
+    });
+    defer pool.deinit();
+    try pool.start();
+
+    var wake_bytes: [16]u8 = undefined;
+    try std.testing.expectError(
+        error.WouldBlock,
+        posix.read(pool.completionFd(1), wake_bytes[0..1]),
+    );
+
+    var loop = try EventLoop.init(allocator, 4);
+    defer loop.deinit();
+    try loop.addFd(pool.completionFd(1), .read, 0);
+
+    pool.armCapacityWake(1);
+    const peer = try submitPoolServerHandshake(&pool, server_ctx, 1, false);
+    defer posix.close(peer);
+
+    const events = try loop.submitAndPoll(&.{}, 5_000);
+    try loop.removeFd(pool.completionFd(1), .read);
+    try std.testing.expectEqual(@as(usize, 1), events.len);
+    try std.testing.expect(try posix.read(pool.completionFd(1), &wake_bytes) > 0);
+
+    try waitLaneOccupancy(&pool, 0, 1, 0);
+    try std.testing.expectEqual(@as(usize, 1), pool.lanes[0].active_count.load(.acquire));
+    try std.testing.expectEqual(@as(u64, 0), pool.lanes[0].capacity_waiters.load(.acquire) & 2);
+    try std.testing.expect(pool.popCompletion(0) == null);
+    try std.testing.expect(pool.popCompletion(1) == null);
+    try std.testing.expectEqual(@as(usize, 0), poolEndpointState(&pool, 1).len);
 }
 
 test "Server: pooled STARTTLS handoff removes fd and TLS ownership from the worker" {
