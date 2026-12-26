@@ -222,8 +222,7 @@ an explicit OIDC socket or child `--socket` overrides it.
 
 No configuration change is required (PR #141). v0.9.0 silently dropped
 the part of a stanza that did not fit in 16384 bytes, so a message could
-arrive without its text; the XML reader's item byte limit for an
-authenticated peer was 1 MiB, not 20 KiB.
+arrive without its text; its XML reader had no size limit.
 
 - 0.9.1 refuses an authenticated stanza that does not fit in 16384
   bytes, and any stanza above the new 20 KiB XML reader item limit, with
@@ -231,8 +230,8 @@ authenticated peer was 1 MiB, not 20 KiB.
   (where a stanza error is applicable). The sender's session stays open,
   presence, MUC occupancy and stream-management (SM) state stay intact
   (the refused stanza still counts once in `h`), and no cut or empty
-  body is delivered. Pre-authentication size limits and close behavior
-  are unchanged.
+  body is delivered. Before authentication, 0.9.1 closes a stream whose
+  XML item exceeds 16 KiB; this limit is also new.
 - Skipping the remainder of a refused stanza stores no payload and is
   bounded to 1 MiB of additional raw XML plus 30 seconds. Exceeding
   either bound or hitting malformed XML closes the stream. Refused PEP

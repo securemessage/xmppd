@@ -97,8 +97,8 @@ to the originating worker behind a generation-checked session token.
 `[tls] handshake_threads`, `handshake_concurrency`, `handshake_queue`
 and `handshake_timeout_ms` bound the pool. When C2S admission is full
 (`PoolBusy`), new STARTTLS sessions defer in a per-worker FIFO bounded
-by the worker's session quota, without read or write interest, and are
-admitted in order until there is room or their `handshake_timeout_ms`
+by the worker's session quota, without read or write interest, and wait
+in order until there is room or their `handshake_timeout_ms`
 deadline passes; other admission errors and terminal pool failures
 close only that session. Successful completions log cipher and kTLS
 TX/RX engagement once.
