@@ -49,22 +49,30 @@ pub const ScramExchange = struct {
 };
 
 pub const ScramExchangePool = struct {
-    allocator: std.mem.Allocator = undefined,
-    chunks: []?*Chunk = &.{},
-    /// Generations outlive the backing chunks, indexed by logical slot.
-    generations: []u16 = &.{},
-    capacity: usize = 0,
-    active: usize = 0,
-    reserve: ?usize = null,
-    first_free_hint: ?usize = null,
-    chunks_with_free: ChunkMask = ChunkMask.initEmpty(),
-    first_unallocated: usize = 0,
-    warned_growth_failure: bool = false,
+    // Keep the chunk bitmap and pool bookkeeping off the worker's stack.
+    state: ?*State = null,
+
+    const State = struct {
+        allocator: std.mem.Allocator,
+        chunks: []?*Chunk,
+        /// Generations outlive the backing chunks, indexed by logical slot.
+        generations: []u16,
+        capacity: usize = 0,
+        active: usize = 0,
+        reserve: ?usize = null,
+        first_free_hint: ?usize = null,
+        chunks_with_free: ChunkMask = ChunkMask.initEmpty(),
+        first_unallocated: usize = 0,
+        warned_growth_failure: bool = false,
+    };
 
     /// Allocate metadata for the cap and back only the start chunk.
     pub fn init(self: *ScramExchangePool, allocator: std.mem.Allocator, hard_cap: usize) !void {
         if (hard_cap > MAX_SLOTS) return error.CapacityTooLarge;
         if (hard_cap == 0) return;
+        const state = try allocator.create(State);
+        errdefer allocator.destroy(state);
+
         const chunks = try allocator.alloc(?*Chunk, chunkCount(hard_cap));
         errdefer allocator.free(chunks);
         @memset(chunks, null);
@@ -73,73 +81,79 @@ pub const ScramExchangePool = struct {
         errdefer allocator.free(generations);
         @memset(generations, 0);
 
-        var pool: ScramExchangePool = .{
+        state.* = .{
             .allocator = allocator,
             .chunks = chunks,
             .generations = generations,
         };
-        _ = try pool.addChunk();
-        self.* = pool;
+        _ = try addChunk(state);
+        self.state = state;
     }
 
-    pub fn deinit(self: *ScramExchangePool, allocator: std.mem.Allocator) void {
-        for (self.chunks) |entry| {
+    pub fn deinit(self: *ScramExchangePool) void {
+        const state = self.state orelse return;
+        const allocator = state.allocator;
+        for (state.chunks) |entry| {
             if (entry) |chunk| chunk.destroy(allocator);
         }
-        allocator.free(self.chunks);
-        allocator.free(self.generations);
-        self.* = .{};
+        allocator.free(state.chunks);
+        allocator.free(state.generations);
+        allocator.destroy(state);
+        self.state = null;
     }
 
     pub fn freeCount(self: *const ScramExchangePool) usize {
-        return self.capacity - self.active;
+        const state = self.state orelse return 0;
+        return state.capacity - state.active;
     }
 
     pub fn hardCap(self: *const ScramExchangePool) usize {
-        return self.generations.len;
+        const state = self.state orelse return 0;
+        return state.generations.len;
     }
 
     /// Lease the lowest chunk's free slot, growing only if none is backed.
     pub fn acquire(self: *ScramExchangePool) ?u32 {
-        const chunk_no = self.first_free_hint orelse blk: {
-            if (self.capacity == self.hardCap()) return null;
-            break :blk self.addChunk() catch {
-                if (!self.warned_growth_failure) {
-                    self.warned_growth_failure = true;
+        const state = self.state orelse return null;
+        const chunk_no = state.first_free_hint orelse blk: {
+            if (state.capacity == state.generations.len) return null;
+            break :blk addChunk(state) catch {
+                if (!state.warned_growth_failure) {
+                    state.warned_growth_failure = true;
                     log.warn("cannot grow SCRAM exchange pool at {d} slots: out of memory", .{
-                        self.capacity,
+                        state.capacity,
                     });
                 }
                 return null;
             };
         };
-        const chunk = self.chunks[chunk_no].?;
-        if (self.reserve == chunk_no) self.reserve = null;
+        const chunk = state.chunks[chunk_no].?;
+        if (state.reserve == chunk_no) state.reserve = null;
         chunk.free_count -= 1;
         const offset = chunk.freeOffsets()[chunk.free_count];
         chunk.slots()[offset] = .{ .in_use = true };
-        self.active += 1;
+        state.active += 1;
         if (chunk.free_count == 0) {
-            self.chunks_with_free.unset(chunk_no);
-            self.first_free_hint = self.chunks_with_free.findFirstSet();
+            state.chunks_with_free.unset(chunk_no);
+            state.first_free_hint = state.chunks_with_free.findFirstSet();
         }
         const idx = chunkStart(chunk_no) + offset;
-        return (@as(u32, self.generations[idx]) << 16) | @as(u32, @intCast(idx));
+        return (@as(u32, state.generations[idx]) << 16) | @as(u32, @intCast(idx));
     }
 
-    fn addChunk(self: *ScramExchangePool) std.mem.Allocator.Error!usize {
-        const chunk_no = self.first_unallocated;
+    fn addChunk(state: *State) std.mem.Allocator.Error!usize {
+        const chunk_no = state.first_unallocated;
         const start = chunkStart(chunk_no);
         const limit: usize = if (chunk_no == 0) START_SLOTS else GROWTH_SLOTS;
-        const chunk = try Chunk.create(self.allocator, @min(limit, self.hardCap() - start));
+        const chunk = try Chunk.create(state.allocator, @min(limit, state.generations.len - start));
 
-        self.chunks[chunk_no] = chunk;
-        self.capacity += chunk.len;
-        self.chunks_with_free.set(chunk_no);
-        self.first_free_hint = chunk_no;
-        self.first_unallocated += 1;
-        while (self.first_unallocated < self.chunks.len and
-            self.chunks[self.first_unallocated] != null) : (self.first_unallocated += 1)
+        state.chunks[chunk_no] = chunk;
+        state.capacity += chunk.len;
+        state.chunks_with_free.set(chunk_no);
+        state.first_free_hint = chunk_no;
+        state.first_unallocated += 1;
+        while (state.first_unallocated < state.chunks.len and
+            state.chunks[state.first_unallocated] != null) : (state.first_unallocated += 1)
         {}
         return chunk_no;
     }
@@ -148,11 +162,12 @@ pub const ScramExchangePool = struct {
     /// slot or an out-of-range index.
     pub fn get(self: *ScramExchangePool, token: u32) ?*ScramExchange {
         if (token == TOKEN_NONE) return null;
+        const state = self.state orelse return null;
         const idx: usize = @intCast(token & 0xFFFF);
-        if (idx >= self.hardCap()) return null;
-        if (self.generations[idx] != @as(u16, @truncate(token >> 16))) return null;
+        if (idx >= state.generations.len) return null;
+        if (state.generations[idx] != @as(u16, @truncate(token >> 16))) return null;
         const chunk_no = chunkOf(idx);
-        const chunk = self.chunks[chunk_no] orelse return null;
+        const chunk = state.chunks[chunk_no] orelse return null;
         const slot = &chunk.slots()[idx - chunkStart(chunk_no)];
         return if (slot.in_use) slot else null;
     }
@@ -160,34 +175,35 @@ pub const ScramExchangePool = struct {
     /// Return a live slot; repeated or stale releases do nothing.
     pub fn release(self: *ScramExchangePool, token: u32) void {
         const slot = self.get(token) orelse return;
+        const state = self.state.?;
         const idx: usize = @intCast(token & 0xFFFF);
         const chunk_no = chunkOf(idx);
-        const chunk = self.chunks[chunk_no].?;
+        const chunk = state.chunks[chunk_no].?;
         slot.in_use = false;
-        self.generations[idx] = nextGeneration(idx, self.generations[idx]);
-        self.active -= 1;
+        state.generations[idx] = nextGeneration(idx, state.generations[idx]);
+        state.active -= 1;
         chunk.freeOffsets()[chunk.free_count] = @intCast(idx - chunkStart(chunk_no));
         chunk.free_count += 1;
         if (chunk_no != 0 and chunk.free_count == chunk.len) {
-            if (self.reserve != null) {
-                self.removeChunk(chunk_no, chunk);
+            if (state.reserve != null) {
+                removeChunk(state, chunk_no, chunk);
                 return;
             }
-            self.reserve = chunk_no;
+            state.reserve = chunk_no;
         }
-        self.chunks_with_free.set(chunk_no);
-        self.first_free_hint = @min(self.first_free_hint orelse chunk_no, chunk_no);
+        state.chunks_with_free.set(chunk_no);
+        state.first_free_hint = @min(state.first_free_hint orelse chunk_no, chunk_no);
     }
 
-    fn removeChunk(self: *ScramExchangePool, chunk_no: usize, chunk: *Chunk) void {
-        self.capacity -= chunk.len;
-        self.chunks[chunk_no] = null;
-        self.first_unallocated = @min(self.first_unallocated, chunk_no);
-        self.chunks_with_free.unset(chunk_no);
-        if (self.first_free_hint == chunk_no) {
-            self.first_free_hint = self.chunks_with_free.findFirstSet();
+    fn removeChunk(state: *State, chunk_no: usize, chunk: *Chunk) void {
+        state.capacity -= chunk.len;
+        state.chunks[chunk_no] = null;
+        state.first_unallocated = @min(state.first_unallocated, chunk_no);
+        state.chunks_with_free.unset(chunk_no);
+        if (state.first_free_hint == chunk_no) {
+            state.first_free_hint = state.chunks_with_free.findFirstSet();
         }
-        chunk.destroy(self.allocator);
+        chunk.destroy(state.allocator);
     }
 };
 
@@ -257,7 +273,7 @@ test "pool: acquire, generation-checked get, release and reuse" {
     const allocator = std.testing.allocator;
     var pool: ScramExchangePool = .{};
     try pool.init(allocator, 2);
-    defer pool.deinit(allocator);
+    defer pool.deinit();
 
     const t0 = pool.acquire().?;
     const t1 = pool.acquire().?;
@@ -289,13 +305,15 @@ test "pool: small and partial chunks enforce the exact cap" {
     for ([_]usize{ 0, 1, 100, 256, 321 }) |cap| {
         var pool: ScramExchangePool = .{};
         try pool.init(allocator, cap);
-        defer pool.deinit(allocator);
-        try std.testing.expectEqual(@min(cap, START_SLOTS), pool.capacity);
+        defer pool.deinit();
+        try std.testing.expectEqual(@min(cap, START_SLOTS), pool.freeCount());
+        try std.testing.expectEqual(cap, pool.hardCap());
         for (0..cap) |idx| {
             const token = pool.acquire() orelse return error.UnexpectedPoolRefusal;
             try std.testing.expectEqual(@as(u32, @intCast(idx)), token);
         }
-        try std.testing.expectEqual(cap, pool.capacity);
+        const capacity = if (pool.state) |state| state.capacity else 0;
+        try std.testing.expectEqual(cap, capacity);
         try std.testing.expectEqual(@as(usize, 0), pool.freeCount());
         try std.testing.expect(pool.acquire() == null);
     }
@@ -305,41 +323,43 @@ test "pool: growth is lazy and the free hint picks the lowest backed chunk" {
     const allocator = std.testing.allocator;
     var pool: ScramExchangePool = .{};
     try pool.init(allocator, 512);
-    defer pool.deinit(allocator);
+    defer pool.deinit();
+    const state = pool.state.?;
 
     for (0..256) |_| try std.testing.expect(pool.acquire() != null);
-    try std.testing.expectEqual(@as(usize, 256), pool.capacity);
-    try std.testing.expectEqual(@as(?usize, null), pool.first_free_hint);
+    try std.testing.expectEqual(@as(usize, 256), state.capacity);
+    try std.testing.expectEqual(@as(?usize, null), state.first_free_hint);
 
     const upper = pool.acquire().?;
     try std.testing.expectEqual(@as(u32, 256), upper);
-    try std.testing.expectEqual(@as(usize, 320), pool.capacity);
-    try std.testing.expectEqual(@as(?usize, 1), pool.first_free_hint);
+    try std.testing.expectEqual(@as(usize, 320), state.capacity);
+    try std.testing.expectEqual(@as(?usize, 1), state.first_free_hint);
 
     pool.release(0);
-    try std.testing.expectEqual(@as(?usize, 0), pool.first_free_hint);
+    try std.testing.expectEqual(@as(?usize, 0), state.first_free_hint);
     try std.testing.expectEqual(@as(u32, 0x10000), pool.acquire().?);
-    try std.testing.expectEqual(@as(?usize, 1), pool.first_free_hint);
+    try std.testing.expectEqual(@as(?usize, 1), state.first_free_hint);
     try std.testing.expectEqual(@as(u32, 257), pool.acquire().?);
-    try std.testing.expectEqual(@as(usize, 320), pool.capacity);
+    try std.testing.expectEqual(@as(usize, 320), state.capacity);
 }
 
 test "pool: empty growth chunks shrink and regrow at the same generations" {
     const allocator = std.testing.allocator;
     var pool: ScramExchangePool = .{};
     try pool.init(allocator, 385);
-    defer pool.deinit(allocator);
+    defer pool.deinit();
+    const state = pool.state.?;
     for (0..385) |_| try std.testing.expect(pool.acquire() != null);
-    try std.testing.expectEqual(@as(usize, 385), pool.capacity);
+    try std.testing.expectEqual(@as(usize, 385), state.capacity);
 
     // Leave the upper, one-slot chunk live while freeing the middle chunk.
     for (320..384) |idx| pool.release(@intCast(idx));
-    try std.testing.expectEqual(@as(?usize, 2), pool.reserve);
+    try std.testing.expectEqual(@as(?usize, 2), state.reserve);
     for (256..320) |idx| pool.release(@intCast(idx));
-    try std.testing.expect(pool.chunks[1] == null);
+    try std.testing.expect(state.chunks[1] == null);
     try std.testing.expect(pool.get(256) == null);
     try std.testing.expect(pool.get(384) != null);
-    try std.testing.expectEqual(@as(usize, 321), pool.capacity);
+    try std.testing.expectEqual(@as(usize, 321), state.capacity);
 
     for (320..384) |_| try std.testing.expect(pool.acquire() != null);
     const reissued = pool.acquire().?;
@@ -351,10 +371,10 @@ test "pool: empty growth chunks shrink and regrow at the same generations" {
     pool.release(reissued);
     for (320..384) |idx| pool.release(@as(u32, @intCast(idx)) | 0x10000);
     pool.release(384);
-    try std.testing.expectEqual(@as(usize, 0), pool.active);
-    try std.testing.expectEqual(@as(usize, 320), pool.capacity);
+    try std.testing.expectEqual(@as(usize, 0), state.active);
+    try std.testing.expectEqual(@as(usize, 320), state.capacity);
     try std.testing.expectEqual(@as(usize, 320), pool.freeCount());
-    try std.testing.expectEqual(@as(?usize, 1), pool.reserve);
+    try std.testing.expectEqual(@as(?usize, 1), state.reserve);
 }
 
 test "pool: a failed allocation leaves the free hints and backing intact" {
@@ -362,32 +382,35 @@ test "pool: a failed allocation leaves the free hints and backing intact" {
     const allocator = failing.allocator();
     var pool: ScramExchangePool = .{};
     try pool.init(allocator, 320);
-    defer pool.deinit(allocator);
+    defer pool.deinit();
+    const state = pool.state.?;
     for (0..256) |_| try std.testing.expect(pool.acquire() != null);
 
     failing.fail_index = failing.alloc_index;
     try std.testing.expect(pool.acquire() == null);
-    try std.testing.expect(pool.chunks[1] == null);
-    try std.testing.expectEqual(@as(usize, 256), pool.capacity);
-    try std.testing.expectEqual(@as(?usize, null), pool.first_free_hint);
+    try std.testing.expect(state.chunks[1] == null);
+    try std.testing.expectEqual(@as(usize, 256), state.capacity);
+    try std.testing.expectEqual(@as(?usize, null), state.first_free_hint);
     try std.testing.expect(pool.get(255) != null);
     pool.release(255);
     try std.testing.expectEqual(@as(u32, 0x100FF), pool.acquire().?);
 
     failing.fail_index = std.math.maxInt(usize);
     try std.testing.expectEqual(@as(u32, 256), pool.acquire().?);
-    try std.testing.expectEqual(@as(usize, 320), pool.capacity);
+    try std.testing.expectEqual(@as(usize, 320), state.capacity);
 }
 
 test "pool: startup allocation failures leave the pool absent" {
-    for (0..3) |fail_index| {
+    // State, chunk table, generations, and start chunk each allocate once.
+    for (0..4) |fail_index| {
         var failing = std.testing.FailingAllocator.init(std.testing.allocator, .{
             .fail_index = fail_index,
         });
         const allocator = failing.allocator();
         var pool: ScramExchangePool = .{};
-        defer pool.deinit(allocator);
+        defer pool.deinit();
         try std.testing.expectError(error.OutOfMemory, pool.init(allocator, 320));
+        try std.testing.expect(pool.state == null);
         try std.testing.expect(pool.acquire() == null);
     }
 }
@@ -396,9 +419,9 @@ test "pool: each generation wraps independently and never issues TOKEN_NONE" {
     const allocator = std.testing.allocator;
     var pool: ScramExchangePool = .{};
     try pool.init(allocator, 2);
-    defer pool.deinit(allocator);
+    defer pool.deinit();
 
-    pool.generations[0] = 0xFFFE;
+    pool.state.?.generations[0] = 0xFFFE;
     const near_wrap = pool.acquire().?;
     const other = pool.acquire().?;
     pool.release(near_wrap);
@@ -415,11 +438,14 @@ test "pool: cap-sized metadata covers all u16 slots without backing them" {
     const allocator = std.testing.allocator;
     var pool: ScramExchangePool = .{};
     try pool.init(allocator, MAX_SLOTS);
-    defer pool.deinit(allocator);
-    try std.testing.expectEqual(@as(usize, 1021), pool.chunks.len);
-    try std.testing.expectEqual(@as(usize, 128 * 1024), std.mem.sliceAsBytes(pool.generations).len);
-    try std.testing.expectEqual(@as(usize, START_SLOTS), pool.capacity);
-    const last_chunk = pool.chunks.len - 1;
+    defer pool.deinit();
+    const state = pool.state.?;
+    try std.testing.expectEqual(@sizeOf(usize), @sizeOf(ScramExchangePool));
+    try std.testing.expectEqual(@as(usize, 1021), state.chunks.len);
+    const generation_bytes = std.mem.sliceAsBytes(state.generations);
+    try std.testing.expectEqual(@as(usize, 128 * 1024), generation_bytes.len);
+    try std.testing.expectEqual(@as(usize, START_SLOTS), state.capacity);
+    const last_chunk = state.chunks.len - 1;
     try std.testing.expectEqual(last_chunk, chunkOf(MAX_SLOTS - 1));
     try std.testing.expectEqual(MAX_SLOTS - GROWTH_SLOTS, chunkStart(last_chunk));
 }

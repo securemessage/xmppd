@@ -919,7 +919,7 @@ pub const Server = struct {
         if (self.free_ids.len > 0) self.allocator.free(self.free_ids);
         if (self.slot_gen.len > 0) self.allocator.free(self.slot_gen);
         if (self.scram_param_cache.len > 0) self.allocator.free(self.scram_param_cache);
-        self.scram_pool.deinit(self.allocator);
+        self.scram_pool.deinit();
         if (self.delivered_targets.len > 0) self.allocator.free(self.delivered_targets);
         if (self.fanout_entries.len > 0) self.allocator.free(self.fanout_entries);
         if (self.byte_scratch.len > 0) self.allocator.free(self.byte_scratch);
