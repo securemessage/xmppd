@@ -4584,6 +4584,47 @@ test "Server: a full SCRAM exchange pool answers temporary-auth-failure, counted
     var buf: [2048]u8 = undefined;
     const n = posix.read(fds2[1], &buf) catch 0;
     try std.testing.expect(std.mem.indexOf(u8, buf[0..n], "temporary-auth-failure") != null);
+
+    server.scramExchangeRelease(s1);
+    processScramAuthComplete(&server, s2, client_first, cb, &changes);
+    try std.testing.expectEqual(AuthState.awaiting_client_final, s2.auth_state);
+    try std.testing.expectEqual(@as(u64, 1), c.scram_exchange_full.load(.monotonic) - full_before);
+}
+
+test "Server: one worker parks 500 concurrent SCRAM exchanges without refusing" {
+    const allocator = std.testing.allocator;
+    var server: Server = undefined;
+    try server.init("localhost", "127.0.0.1", 0, allocator);
+    defer server.deinit();
+
+    var counters: metrics.Counters = .{};
+    metrics.current = &counters;
+    defer metrics.current = null;
+
+    const sessions = try allocator.alloc(Session, 500);
+    defer allocator.free(sessions);
+    var initialized: usize = 0;
+    defer for (sessions[0..initialized]) |*session| {
+        server.scramExchangeRelease(session);
+        session.deinit();
+    };
+
+    server.ensureScramPool();
+    server.growScramParamCache();
+    server.scramParamsStore("user", &([_]u8{0x5A} ** 32), 4096);
+    var change_buf: [16]posix.Kevent = undefined;
+    var changes = ChangeList.init(&change_buf);
+    const cb = .{ .cb_type = @as(u8, 0), .data = @as([]const u8, "") };
+
+    var challenged: usize = 0;
+    for (sessions, 1..) |*session, id| {
+        session.init(-1, id, "localhost", false, allocator);
+        initialized += 1;
+        processScramAuthComplete(&server, session, "n,,n=user,r=abcdef", cb, &changes);
+        if (session.auth_state == .awaiting_client_final) challenged += 1;
+    }
+    try std.testing.expectEqual(sessions.len, challenged);
+    try std.testing.expectEqual(@as(u64, 0), counters.scram_exchange_full.load(.monotonic));
 }
 
 test "Server: the exchange slot returns to the pool once the verify is sent" {
@@ -4634,7 +4675,7 @@ test "Server: the exchange slot returns to the pool once the verify is sent" {
     processSaslResponseComplete(&server, session, &changes);
 
     try std.testing.expectEqual(scram_exchange_mod.TOKEN_NONE, session.scram_ex);
-    try std.testing.expectEqual(@as(usize, 2), server.scram_pool.free_count);
+    try std.testing.expectEqual(@as(usize, 2), server.scram_pool.freeCount());
     try std.testing.expect(session.auth_state == .awaiting_result);
 
     var frame_buf: [4096]u8 = undefined;

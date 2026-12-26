@@ -63,6 +63,11 @@
 
 ### Upgrade notes
 
+- **SCRAM exchange slots now grow with demand.** If `core.scram_exchange_slots`
+  is unset or `0`, each worker starts with up to 256 slots and can grow to its
+  session quota (at most 65536 slots). An explicit `256` still caps each worker
+  at 256; remove it or set it to `0` to use the automatic cap.
+
 - **Passwords with conjoining jamo or a composable vowel-sign pair prepare
   differently than in v0.9.0.** The shared Unicode NFC engine gained
   algorithmic Hangul composition and starter-second pair composition
