@@ -609,7 +609,7 @@ pub const Connection = struct {
     }
 
     /// Put back a handoff the pool refused before taking ownership. The
-    /// handshake remains unstarted; callers normally fail the session closed.
+    /// handshake remains unstarted and the connection owns both objects again.
     pub fn restoreTlsFromPool(self: *Connection, fd: posix.fd_t, tls: net.Tls) void {
         std.debug.assert(self.tls_pool_inflight);
         std.debug.assert(self.tls == null);

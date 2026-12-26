@@ -20,6 +20,7 @@ const Event = @import("../worker/loop.zig").Event;
 
 const ssl = @import("ssl");
 const net = @import("net");
+const handshake = @import("handshake.zig");
 const IpcClient = @import("ipc_client").IpcClient;
 const ipc_protocol = @import("ipc_protocol");
 const backend_mod = @import("backend");
@@ -348,6 +349,11 @@ pub const Session = struct {
     /// triggers on </starttls> (T215).
     starttls_close_pending: bool = false,
 
+    /// Worker-owned FIFO links. A nonzero deadline marks membership.
+    tls_deferred_until_ms: u64 = 0,
+    tls_deferred_prev: u32 = 0,
+    tls_deferred_next: u32 = 0,
+
     /// IQ stanza accumulation — tracks child element namespace for dispatching.
     iq_active: bool = false,
     iq_type: []const u8 = "",
@@ -568,6 +574,7 @@ pub const Session = struct {
     }
 
     pub fn deinit(self: *Session) void {
+        std.debug.assert(self.tls_deferred_until_ms == 0);
         if (self.sm_unacked) |queue| {
             queue.deinit();
             self.reader.allocator.destroy(queue);
@@ -2398,6 +2405,7 @@ pub fn executeAction(self: *Server, session: *Session, action: xmpp.StreamAction
 /// false when the flush error or a failed STARTTLS upgrade closed the
 /// session: callers must stop touching it.
 pub fn flushSessionOutbox(self: *Server, session: *Session, changes: *ChangeList) bool {
+    if (session.tls_deferred_until_ms != 0) return true;
     const conn = &session.conn;
     switch (conn.flushOutbox(connection_mod.FLUSH_BUDGET_BYTES)) {
         .drained => {},
@@ -2481,34 +2489,8 @@ pub fn startTlsUpgrade(self: *Server, session: *Session, changes: *ChangeList) b
             session_lifecycle.closeSession(self, session.conn.id, changes);
             return false;
         };
-        if (self.handshake_pool) |pool| {
-            const fd = session.conn.fd;
-            changes.removeRead(fd) catch {
-                log.warn("connection {d} TLS upgrade failed: changelist full", .{session.conn.id});
-                session_lifecycle.closeSession(self, session.conn.id, changes);
-                return false;
-            };
-            changes.removeWrite(fd) catch {
-                log.warn("connection {d} TLS upgrade failed: changelist full", .{session.conn.id});
-                session_lifecycle.closeSession(self, session.conn.id, changes);
-                return false;
-            };
-            const released = session.conn.releaseTlsForPool() orelse {
-                session_lifecycle.closeSession(self, session.conn.id, changes);
-                return false;
-            };
-            pool.submit(.{
-                .worker_id = self.worker_id,
-                .token_udata = self.sessionToken(session.conn.id).toUdata(),
-                .fd = released.fd,
-                .tls = released.tls,
-            }) catch |err| {
-                session.conn.restoreTlsFromPool(released.fd, released.tls);
-                log.warn("connection {d} TLS handshake admission refused: {s}", .{ session.conn.id, @errorName(err) });
-                session_lifecycle.closeSession(self, session.conn.id, changes);
-                return false;
-            };
-            log.info("connection {d} starting pooled TLS handshake", .{session.conn.id});
+        if (self.handshake_pool != null) {
+            return handshake.admit(self, session, changes);
         } else {
             // Tests may drive the direct state machine without a pool. The
             // daemon main always configures one when TLS is enabled (F7).

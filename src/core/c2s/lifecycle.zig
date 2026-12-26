@@ -17,6 +17,7 @@ const xmpp = @import("xmpp");
 const server_mod = @import("../worker/worker.zig");
 const c2s_session = @import("session.zig");
 const c2s_sm = @import("sm.zig");
+const handshake = @import("handshake.zig");
 const Server = server_mod.Server;
 const Session = server_mod.Session;
 const sm_state = server_mod.sm_state;
@@ -364,6 +365,7 @@ fn abortAuthIfInFlight(server: *Server, session: *Session) void {
 /// Detach a session for SM resume: free connection resources, preserve session state.
 /// The session remains in sessions[] and session_map for the resume timeout period.
 fn detachSession(server: *Server, id: usize, session: *Session, changes: *ChangeList) void {
+    handshake.unlink(server, session);
     session.sm_detached = true;
     server.detached_count += 1;
     c2s_sm.smIdMapInsert(server, session.sm_id[0..session.sm_id_len], id);
@@ -398,6 +400,7 @@ fn destroySession(server: *Server, id: usize, session: *Session, changes: *Chang
         server.double_destroy_skips += 1;
         return;
     }
+    handshake.unlink(server, session);
     if (session.sm_detached and server.detached_count > 0) {
         server.detached_count -= 1;
         c2s_sm.smIdMapRemove(server, session.sm_id[0..session.sm_id_len]);
