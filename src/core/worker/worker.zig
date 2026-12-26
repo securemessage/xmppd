@@ -6838,7 +6838,10 @@ test "F7 handshake pool promotion wakes an armed worker without a completion" {
     try pool.start();
 
     var wake_bytes: [16]u8 = undefined;
-    try std.testing.expectError(error.WouldBlock, posix.read(pool.completionFd(1), wake_bytes[0..1]));
+    try std.testing.expectError(
+        error.WouldBlock,
+        posix.read(pool.completionFd(1), wake_bytes[0..1]),
+    );
 
     var loop = try EventLoop.init(allocator, 4);
     defer loop.deinit();
