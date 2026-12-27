@@ -282,8 +282,8 @@ pub fn handleMucGroupchat(
         if (delivered >= batch_size) {
             resume_slot = @intCast(idx + 1);
             if (resume_slot < room_registry.MAX_OCCUPANTS) {
-                for (room.occupants[resume_slot..]) |remaining| {
-                    if (remaining) |r| {
+                for (&room.occupants[resume_slot..]) |slot| {
+                    if (slot.*) |*r| {
                         if (r.worker_id == server.worker_id) {
                             all_done = false;
                             break;
@@ -396,8 +396,8 @@ pub fn drainPendingFanout(
         if (delivered >= batch_size) {
             pf.next_slot = @intCast(i + 1);
             if (pf.next_slot < room_registry.MAX_OCCUPANTS) {
-                for (room.occupants[pf.next_slot..]) |remaining| {
-                    if (remaining) |r| {
+                for (&room.occupants[pf.next_slot..]) |slot| {
+                    if (slot.*) |*r| {
                         if (r.worker_id == server.worker_id) return false;
                     }
                 }
@@ -2424,8 +2424,8 @@ pub fn processRemoteGroupchat(
         if (delivered >= batch_size) {
             resume_slot = @intCast(idx + 1);
             if (resume_slot < room_registry.MAX_OCCUPANTS) {
-                for (room.occupants[resume_slot..]) |remaining| {
-                    if (remaining) |r| {
+                for (&room.occupants[resume_slot..]) |slot| {
+                    if (slot.*) |*r| {
                         if (r.worker_id == server.worker_id) {
                             all_done = false;
                             break;
