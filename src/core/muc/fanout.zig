@@ -208,8 +208,8 @@ pub fn escapedLen(value: []const u8) usize {
 /// rejection from firing on a stanza some recipient could still receive.
 pub fn longestEncodedRealJid(room: *const Room) usize {
     var longest: usize = 0;
-    for (room.occupants) |slot| {
-        const occ = slot orelse continue;
+    for (&room.occupants) |*slot| {
+        const occ = if (slot.*) |*o| o else continue;
         longest = @max(longest, escapedLen(occ.getRealJid()));
     }
     return longest;
@@ -434,6 +434,43 @@ test "FanoutQueue alloc and complete" {
 
     slot2.complete();
     // Still pending (slots 3 and 4)
+}
+
+test "longestEncodedRealJid sizes escaped real JIDs across sparse occupants" {
+    const allocator = std.testing.allocator;
+    const room = try allocator.create(Room);
+    defer allocator.destroy(room);
+    room.initInPlace(allocator);
+    defer room.deinit();
+
+    // Goal: an empty room needs zero recipient bytes and null slots are skipped.
+    try std.testing.expectEqual(@as(usize, 0), longestEncodedRealJid(room));
+
+    // Method: populate sparse slots with JIDs containing each of the five XML
+    // escaped characters, then verify the maximum escaped byte length.
+    var short_occ = Occupant{};
+    short_occ.setRealJid("u&a@example.com/r");
+    room.occupants[3] = short_occ;
+
+    var widest_occ = Occupant{};
+    widest_occ.setRealJid("o'p<q>r\"s@example.com/r");
+    room.occupants[127] = widest_occ;
+
+    var mid_occ = Occupant{};
+    mid_occ.setRealJid("u@e.co");
+    room.occupants[64] = mid_occ;
+
+    const widest_escaped = "o&apos;p&lt;q&gt;r&quot;s@example.com/r";
+    const short_escaped = "u&amp;a@example.com/r";
+    try std.testing.expectEqual(widest_escaped.len, longestEncodedRealJid(room));
+
+    // Removing the widest occupant must fall back to the next longest slot.
+    room.occupants[127] = null;
+    try std.testing.expectEqual(short_escaped.len, longestEncodedRealJid(room));
+
+    room.occupants[3] = null;
+    room.occupants[64] = null;
+    try std.testing.expectEqual(@as(usize, 0), longestEncodedRealJid(room));
 }
 
 test "PendingFanout stores room JID" {
