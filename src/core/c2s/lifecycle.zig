@@ -42,6 +42,19 @@ noinline fn noteDrop(comptime fmt: []const u8, args: anytype) void {
     log.warn(fmt, args);
 }
 
+/// Bind a freshly accepted session and its conn to this worker's batch-end
+/// lists: outbox counters, the dirty flush list (conn.bindOutbox) and the
+/// overflow-pending reap list (Session.bindOverflow). noinline:
+/// acceptConnections holds its measured M4 stack-frame cap, so the accept
+/// path pays one call, not one per list.
+noinline fn bindSessionLists(server: *Server, session: *Session) void {
+    session.conn.bindOutbox(
+        connection_mod.countersForWorker(server.worker_id),
+        connection_mod.dirtyForWorker(server.worker_id),
+    );
+    session.bindOverflow(c2s_session.overflowForWorker(server.worker_id));
+}
+
 /// Drain all pending connections from the listener socket.
 pub fn acceptConnections(server: *Server, changes: *ChangeList) void {
     while (true) {
@@ -74,9 +87,10 @@ pub fn acceptConnections(server: *Server, changes: *ChangeList) void {
         session.auth_ipc_gen = std.crypto.random.int(u16);
         session.conn = conn;
         // The conn reached its permanent home: point the outbox ring at
-        // its write_buf, its counters at this worker's block, and its
-        // dirty links at this worker's end-of-iteration flush list (C2).
-        session.conn.bindOutbox(connection_mod.countersForWorker(server.worker_id), connection_mod.dirtyForWorker(server.worker_id));
+        // its write_buf, its counters at this worker's block, its dirty
+        // links at this worker's end-of-iteration flush list, and the
+        // session's overflow links at this worker's batch-end reap list.
+        bindSessionLists(server, session);
         server.sessions[id] = session;
 
         const udata = server.sessionToken(id).toUdata();
@@ -473,20 +487,35 @@ fn recordLastOffline(roster: anytype, bare_jid: []const u8) void {
 /// Live sessions close with resource-constraint so they reconnect and resync.
 /// Detached sessions are destroyed; a later resume fails with item-not-found
 /// and the client performs a full bind and MAM catch-up.
-/// Called once per event batch from the worker event loop.
+/// Called once per event batch from the worker event loop; it pops the
+/// worker's overflow-pending list, which Session.markOverflow links.
 /// noinline: the teardown chains (destroySession, parkUnackedDrain)
 /// are cold paths and must stay out of the Server.run frame.
 pub noinline fn reapOutboundOverflow(server: *Server, changes: *ChangeList) void {
-    for (server.sessions, 0..) |slot, i| {
-        const session = slot orelse continue;
+    const pending = c2s_session.overflowForWorker(server.worker_id);
+    // The snapshot count bounds the walk like flushDirtyOutboxes bounds its
+    // flush: a mark raised while the reaper runs (a teardown cascade
+    // failing another slow reader's delivery) appends behind the snapshot
+    // and waits for the next batch, so no session is popped twice and the
+    // walk cannot spin.
+    var todo = pending.count;
+    while (todo > 0) : (todo -= 1) {
+        const session = pending.pop() orelse break;
+        // Slot-reuse defenses: Session.deinit unlinks, so a linked session
+        // normally owns its slot; a session whose slot was already freed
+        // fails the identity check or the flag check and is skipped. A
+        // closed conn is NOT skipped: detached sessions have no fd but are
+        // still live sessions to destroy here.
+        if (session.conn.id >= server.sessions.len) continue;
+        if (server.sessions[session.conn.id] != session) continue;
         if (!session.sm_overflow) continue;
         session.sm_overflow = false;
         if (session.sm_detached) {
-            log.warn("session {d} outbound queue overflowed while detached: destroying (resume will fail item-not-found)", .{i});
+            log.warn("session {d} outbound queue overflowed while detached: destroying (resume will fail item-not-found)", .{session.conn.id});
             session.sm_resume_enabled = false; // Prevent re-detach
-            destroySession(server, i, session, changes);
+            destroySession(server, session.conn.id, session, changes);
         } else {
-            log.warn("connection {d} outbound queue overflowed: closing stream (resource-constraint)", .{i});
+            log.warn("connection {d} outbound queue overflowed: closing stream (resource-constraint)", .{session.conn.id});
             c2s_session.sendStreamError(server, session, .resource_constraint);
             // Flush the stream error before teardown so the client sees it.
             session.conn.flushSync();
@@ -494,8 +523,15 @@ pub noinline fn reapOutboundOverflow(server: *Server, changes: *ChangeList) void
             // for what the client never acknowledged; its messages go to
             // offline storage instead of dying with the session.
             parkUnackedDrain(server, session);
-            forceCloseSession(server, i, changes);
+            forceCloseSession(server, session.conn.id, changes);
         }
+    }
+    if (!pending.empty()) {
+        // A mark raised during the walk waits for the next batch; the
+        // self-wake knote guarantees that batch even if no event arrives.
+        server.loop.selfWake() catch |err| {
+            log.warn("overflow-reap self-wake failed: {s}; pending marks wait for the next event", .{@errorName(err)});
+        };
     }
 }
 
@@ -2093,6 +2129,9 @@ test "S13: stalled offline drain resumes via drainOfflinePending" {
 // 6121 forbids offline (error, groupchat) are skipped.
 test "S15: an overflowed session drains unacked messages to offline storage" {
     const allocator = std.testing.allocator;
+    // The worker slot list is process-global; reset it first so it runs
+    // last (after server.deinit unlinks the session).
+    defer c2s_session.overflowForWorker(0).* = .{};
 
     var tmp = std.testing.tmpDir(.{});
     defer tmp.cleanup();
@@ -2117,6 +2156,13 @@ test "S15: an overflowed session drains unacked messages to offline storage" {
     defer posix.close(fds[1]);
     const session = try server.allocator.create(Session);
     session.init(fds[0], 1, server.server_host, false, server.allocator);
+    // Bind like acceptConnections does so markOverflow reaches the list
+    // reapOutboundOverflow walks.
+    session.conn.bindOutbox(
+        connection_mod.countersForWorker(server.worker_id),
+        connection_mod.dirtyForWorker(server.worker_id),
+    );
+    session.bindOverflow(c2s_session.overflowForWorker(server.worker_id));
     session.stream.state = .active;
     session.stream.authenticated = true;
     session.stream.setBoundJid(.{ .local = "bob", .domain = server.server_host, .resource = "res" });
@@ -2133,8 +2179,14 @@ test "S15: an overflowed session drains unacked messages to offline storage" {
     _ = queue.push("<message type='groupchat' from='alice@localhost' id='g1'/>");
     _ = queue.push("<iq type='result' id='i1'/>");
 
-    session.sm_overflow = true;
+    session.markOverflow();
+    try std.testing.expectEqual(
+        @as(usize, 1),
+        c2s_session.overflowForWorker(server.worker_id).count,
+    );
     reapOutboundOverflow(&server, &changes);
+    // The reap consumed the pending entry.
+    try std.testing.expect(c2s_session.overflowForWorker(server.worker_id).empty());
     // The drain is parked at teardown and runs chunked at the batch tail.
     drainParkedFully(&server);
 
@@ -2145,6 +2197,106 @@ test "S15: an overflowed session drains unacked messages to offline storage" {
     const ptrs = try offline_store.getPointers("bob@localhost");
     defer offline_store.freePointers(ptrs);
     try std.testing.expectEqualStrings("m1", ptrs[0].stanza_id);
+}
+
+// The reaper walks the worker's overflow-pending list: only marked (and
+// bound) sessions are visited, duplicate marks queue one entry, and a
+// destroyed pending session unlinks so a reused slot is never touched.
+test "the overflow reaper visits only pending sessions" {
+    const allocator = std.testing.allocator;
+    defer c2s_session.overflowForWorker(0).* = .{};
+
+    var server: Server = undefined;
+    try server.initWithMaxSessions("localhost", "127.0.0.1", 0, allocator, 16);
+    defer server.deinit();
+
+    var change_buf: [16]posix.Kevent = undefined;
+    var changes = ChangeListT.init(&change_buf);
+
+    // Marked detached session (destroyed by the reap), bound like accept.
+    const marked = try makeAuthenticatedSession(&server, 1, "alice");
+    marked.conn.bindOutbox(
+        connection_mod.countersForWorker(server.worker_id),
+        connection_mod.dirtyForWorker(server.worker_id),
+    );
+    marked.bindOverflow(c2s_session.overflowForWorker(server.worker_id));
+    server.free_count -= 1;
+    marked.sm_detached = true;
+    server.detached_count += 1;
+
+    marked.markOverflow();
+    marked.markOverflow(); // duplicate marks queue one entry
+    try std.testing.expect(marked.sm_overflow);
+    try std.testing.expectEqual(
+        @as(usize, 1),
+        c2s_session.overflowForWorker(server.worker_id).count,
+    );
+
+    // Unmarked live session on the same list: the reap must not touch it.
+    const other = try makeAuthenticatedSession(&server, 2, "carol");
+    other.conn.bindOutbox(
+        connection_mod.countersForWorker(server.worker_id),
+        connection_mod.dirtyForWorker(server.worker_id),
+    );
+    other.bindOverflow(c2s_session.overflowForWorker(server.worker_id));
+
+    reapOutboundOverflow(&server, &changes);
+    try std.testing.expect(server.sessions[1] == null); // detached: destroyed
+    try std.testing.expect(server.sessions[2] == other); // untouched, alive
+    try std.testing.expect(!other.sm_overflow);
+    try std.testing.expect(!other.conn.closed);
+    try std.testing.expect(c2s_session.overflowForWorker(server.worker_id).empty());
+}
+
+// Teardown of a pending session unlinks it before the memory can be
+// reused, and the reaper's identity check keeps a reused slot alone
+// until its own mark queues it.
+test "destroying a pending session unlinks; slot reuse reaps once" {
+    const allocator = std.testing.allocator;
+    defer c2s_session.overflowForWorker(0).* = .{};
+
+    var server: Server = undefined;
+    try server.initWithMaxSessions("localhost", "127.0.0.1", 0, allocator, 16);
+    defer server.deinit();
+
+    var change_buf: [16]posix.Kevent = undefined;
+    var changes = ChangeListT.init(&change_buf);
+
+    const first = try makeAuthenticatedSession(&server, 1, "alice");
+    first.conn.bindOutbox(
+        connection_mod.countersForWorker(server.worker_id),
+        connection_mod.dirtyForWorker(server.worker_id),
+    );
+    first.bindOverflow(c2s_session.overflowForWorker(server.worker_id));
+    server.free_count -= 1;
+    first.markOverflow();
+    try std.testing.expectEqual(
+        @as(usize, 1),
+        c2s_session.overflowForWorker(server.worker_id).count,
+    );
+
+    // Destroyed before any reap: Session.deinit leaves nothing linked.
+    first.sm_resume_enabled = false;
+    destroySession(&server, 1, first, &changes);
+    try std.testing.expect(server.sessions[1] == null);
+    try std.testing.expect(c2s_session.overflowForWorker(server.worker_id).empty());
+
+    // Same slot, new session: an unmarked reap must leave it alone.
+    const second = try makeAuthenticatedSession(&server, 1, "dave");
+    second.conn.bindOutbox(
+        connection_mod.countersForWorker(server.worker_id),
+        connection_mod.dirtyForWorker(server.worker_id),
+    );
+    second.bindOverflow(c2s_session.overflowForWorker(server.worker_id));
+    server.free_count -= 1;
+    reapOutboundOverflow(&server, &changes);
+    try std.testing.expect(server.sessions[1] == second);
+
+    // Marked, then reaped once.
+    second.markOverflow();
+    reapOutboundOverflow(&server, &changes);
+    try std.testing.expect(server.sessions[1] == null);
+    try std.testing.expect(c2s_session.overflowForWorker(server.worker_id).empty());
 }
 
 // S13: a pointer whose archive entry is gone must not be skipped on every
@@ -3427,6 +3579,8 @@ test "C11: SM retention never charges the producer's transport budget" {
 
 test "C11: the session byte bound fails only the holder into a counted drain" {
     const allocator = std.testing.allocator;
+    // Reset first so it runs last (after server.deinit unlinks sessions).
+    defer c2s_session.overflowForWorker(0).* = .{};
 
     var tmp = std.testing.tmpDir(.{});
     defer tmp.cleanup();
@@ -3455,6 +3609,13 @@ test "C11: the session byte bound fails only the holder into a counted drain" {
     server.free_count -= 1;
 
     const session = try makeAuthenticatedSession(&server, 1, "alice");
+    // Bind like acceptConnections does so the smTrackOutbound overflow
+    // mark reaches the list reapOutboundOverflow walks.
+    session.conn.bindOutbox(
+        connection_mod.countersForWorker(server.worker_id),
+        connection_mod.dirtyForWorker(server.worker_id),
+    );
+    session.bindOverflow(c2s_session.overflowForWorker(server.worker_id));
     session.stream.state = .active;
     session.stream.setBoundJid(xmpp_lib.Jid.parse("alice@localhost/res") catch null);
     session.sm_enabled = true;
@@ -3488,8 +3649,15 @@ test "C11: the session byte bound fails only the holder into a counted drain" {
     const bounced0 = delivery_queue_mod.sm_unacked_bounced.load(.monotonic);
     const dropped0 = delivery_queue_mod.sm_unacked_dropped.load(.monotonic);
     const failed0 = delivery_queue_mod.sm_unacked_bounce_failed.load(.monotonic);
+    // The mark linked the session once: the detached session stays pending
+    // across conn.close() (detachSession) until the reap pops it.
+    try std.testing.expectEqual(
+        @as(usize, 1),
+        c2s_session.overflowForWorker(server.worker_id).count,
+    );
     reapOutboundOverflow(&server, &changes);
     try std.testing.expect(server.sessions[1] == null);
+    try std.testing.expect(c2s_session.overflowForWorker(server.worker_id).empty());
     drainParkedFully(&server);
 
     // Every queued stanza reached a counted outcome: the message stored,
