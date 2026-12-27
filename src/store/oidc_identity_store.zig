@@ -709,8 +709,9 @@ pub fn Resolver(comptime Backend: type, comptime ArchiveBackend: type) type {
         }
 
         /// Any namespace row owned by the localpart in the op or archive
-        /// envs. A store that is not there is no data; an open or read fault
-        /// propagates so a storage failure never allows a claim.
+        /// envs. A store that is not there is no data; an open fault, a read fault
+        /// and a scan that ends on a fault all propagate, so a storage failure
+        /// never allows a claim.
         fn accountHasData(
             self: *Self,
             archive: *ArchiveProbe,
@@ -746,7 +747,8 @@ pub fn Resolver(comptime Backend: type, comptime ArchiveBackend: type) type {
 
         /// room_affiliations keys are room\x00member_bare_jid, so a member
         /// lookup needs a suffix match over the whole table, bounded by
-        /// room_scan_limit rows.
+        /// room_scan_limit rows. A scan that reaches the end without a match is
+        /// .none only if it ended cleanly: a read fault is not "no affiliation".
         fn roomAffiliationScan(self: *Self, op: *Backend, bare: []const u8) !AffilScan {
             var suffix_buf: [512]u8 = undefined;
             suffix_buf[0] = 0;
@@ -761,15 +763,23 @@ pub fn Resolver(comptime Backend: type, comptime ArchiveBackend: type) type {
                 if (scanned > self.room_scan_limit) return .capped;
                 if (std.mem.endsWith(u8, entry.key, suffix)) return .hit;
             }
+            try it.check();
             return .none;
         }
     };
 }
 
+/// True when the namespace holds a row with this prefix. The end of a scan is not
+/// the same answer as its failure: a read fault (a corrupt block, an unreadable
+/// table) propagates through the iterator's check(), so a probe never reports "no
+/// data" for rows it could not read. A row found on the first step needs no
+/// check; the answer is already "data".
 fn hasPrefixRow(backend: anytype, ns: []const u8, prefix: []const u8) !bool {
     var it = try backend.iterator(ns, prefix);
     defer it.deinit();
-    return it.next() != null;
+    if (it.next() != null) return true;
+    try it.check();
+    return false;
 }
 
 /// Suffix candidate "base-N" for N in 2..99. The whole candidate is
@@ -1697,4 +1707,154 @@ test "write surface: every store write targets only oidc_identities" {
     for (auth.writes.items) |ns| {
         try testing.expectEqualStrings(NAMESPACE, ns);
     }
+}
+
+/// Backend stand-in whose scan of one namespace ends on a read fault instead of at
+/// the end of the range, the shape a real backend reports through
+/// Iterator.check(). Everything else forwards to MemoryBackend.
+const ScanFaultBackend = struct {
+    inner: backend_mod.MemoryBackend,
+    fault_ns: []const u8 = "",
+
+    const Self = @This();
+
+    pub fn open(path: []const u8, opts: backend_mod.OpenOptions) !Self {
+        return .{ .inner = try backend_mod.MemoryBackend.open(path, opts) };
+    }
+
+    pub fn openStableReadOnly(path: []const u8, opts: backend_mod.OpenOptions) !Self {
+        return open(path, opts);
+    }
+
+    pub fn close(self: *Self) void {
+        self.inner.close();
+    }
+
+    pub fn get(self: *Self, allocator: std.mem.Allocator, ns: []const u8, key: []const u8) !?[]u8 {
+        return self.inner.get(allocator, ns, key);
+    }
+
+    pub fn put(self: *Self, ns: []const u8, key: []const u8, value: []const u8) !void {
+        return self.inner.put(ns, key, value);
+    }
+
+    pub fn delete(self: *Self, ns: []const u8, key: []const u8) !void {
+        return self.inner.delete(ns, key);
+    }
+
+    pub fn writeBatch(self: *Self) !backend_mod.MemoryBackend.WriteBatch {
+        return self.inner.writeBatch();
+    }
+
+    pub const Iterator = struct {
+        inner: backend_mod.MemoryBackend.Iterator,
+        fault: bool,
+
+        pub fn next(self: *Iterator) ?backend_mod.Entry {
+            return self.inner.next();
+        }
+
+        pub fn check(self: *Iterator) !void {
+            if (self.fault) return error.RocksDbReadFailed;
+        }
+
+        pub fn deinit(self: *Iterator) void {
+            self.inner.deinit();
+        }
+    };
+
+    pub fn iterator(self: *Self, ns: []const u8, prefix: []const u8) !Iterator {
+        return .{
+            .inner = try self.inner.iterator(ns, prefix),
+            .fault = std.mem.eql(u8, ns, self.fault_ns),
+        };
+    }
+};
+
+/// Binding rows the store holds, counted through the reverse index. Generic over
+/// the backend so the fault-injecting doubles can assert it too.
+fn bindingCount(store: anytype) !usize {
+    var it = try store.iterateBindings();
+    defer it.deinit();
+    var n: usize = 0;
+    while (try it.next()) |_| n += 1;
+    return n;
+}
+
+test "Resolver: an archive scan that ends on a read fault refuses the claim" {
+    // Goal: "the archive holds no row for this localpart" and "the archive could
+    // not be read to the end" are different answers, and only the first allows a
+    // claim. Method: an archive whose messages scan yields nothing and then
+    // reports a read fault (Iterator.check(), the shape a corrupt block gives)
+    // must give .unavailable, where the same empty store without the fault binds.
+    var auth = try ScanFaultBackend.open("", .{});
+    defer auth.close();
+    var op = try ScanFaultBackend.open("", .{});
+    defer op.close();
+    var arch = try ScanFaultBackend.open("", .{});
+    defer arch.close();
+    arch.fault_ns = MESSAGES_NS;
+
+    var r = Resolver(ScanFaultBackend, ScanFaultBackend){
+        .store = Store(ScanFaultBackend).init(&auth),
+        .op_backend = &op,
+        .archive_backend = &arch,
+        .user_domain = "morante.dev",
+    };
+
+    var lp: [max_localpart_len]u8 = undefined;
+    var len: usize = 0;
+    const out = try r.resolve(testing.allocator, "https://idp.example", "sub-1", "alice", &lp, &len);
+    try testing.expectEqual(out, Resolution.unavailable);
+    try testing.expectEqual(@as(usize, 0), try bindingCount(&r.store));
+}
+
+test "Resolver: a room-affiliation scan that ends on a read fault refuses the claim" {
+    // Goal: the unbounded room_affiliations suffix scan is the one probe scan that
+    // walks the whole table, so a fault part-way through it must not read as "no
+    // affiliation". Method: the op backend faults only that namespace's scan.
+    var auth = try ScanFaultBackend.open("", .{});
+    defer auth.close();
+    var op = try ScanFaultBackend.open("", .{});
+    defer op.close();
+    var arch = try backend_mod.MemoryBackend.open("", .{});
+    defer arch.close();
+    op.fault_ns = ROOM_AFFIL_NS;
+
+    var r = Resolver(ScanFaultBackend, backend_mod.MemoryBackend){
+        .store = Store(ScanFaultBackend).init(&auth),
+        .op_backend = &op,
+        .archive_backend = &arch,
+        .user_domain = "morante.dev",
+    };
+
+    var lp: [max_localpart_len]u8 = undefined;
+    var len: usize = 0;
+    const out = try r.resolve(testing.allocator, "https://idp.example", "sub-1", "alice", &lp, &len);
+    try testing.expectEqual(out, Resolution.unavailable);
+    try testing.expectEqual(@as(usize, 0), try bindingCount(&r.store));
+}
+
+test "Resolver: the same stores without a scan fault bind" {
+    // Control for the two tests above: the fault, not the empty store, is what
+    // refuses the claim.
+    var auth = try ScanFaultBackend.open("", .{});
+    defer auth.close();
+    var op = try ScanFaultBackend.open("", .{});
+    defer op.close();
+    var arch = try ScanFaultBackend.open("", .{});
+    defer arch.close();
+
+    var r = Resolver(ScanFaultBackend, ScanFaultBackend){
+        .store = Store(ScanFaultBackend).init(&auth),
+        .op_backend = &op,
+        .archive_backend = &arch,
+        .user_domain = "morante.dev",
+    };
+
+    var lp: [max_localpart_len]u8 = undefined;
+    var len: usize = 0;
+    const out = try r.resolve(testing.allocator, "https://idp.example", "sub-1", "alice", &lp, &len);
+    try testing.expectEqual(out, Resolution{ .bound = 5 });
+    try testing.expectEqual(@as(usize, 1), try bindingCount(&r.store));
 }

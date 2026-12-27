@@ -759,6 +759,9 @@ const FailCommitBackend = struct {
             return null;
         }
 
+        /// A fixed empty scan cannot be truncated.
+        pub fn check(_: *Iterator) !void {}
+
         pub fn deinit(_: *Iterator) void {}
     };
 

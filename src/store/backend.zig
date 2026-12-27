@@ -140,7 +140,15 @@ pub const Entry = struct {
 ///
 /// Required on B.Iterator:
 ///   fn next(self: *Iterator) ?Entry
+///   fn check(self: *Iterator) !void
 ///   fn deinit(self: *Iterator) void
+///
+/// next() returns null when the prefix range has no more entries. A backend whose
+/// cursor can fault mid-scan must not end the scan the way an empty range does: it
+/// records the fault and check() returns it. A caller that reads "no rows" as an
+/// answer (a claim probe, an owner audit) calls check() once the loop ends, so a
+/// truncated scan is never taken for a complete one. A backend that cannot fault
+/// mid-scan has check() return without error.
 ///
 /// Required on B.WriteBatch:
 ///   fn get(self: *WriteBatch, allocator: Allocator, ns: []const u8, key: []const u8) !?[]u8
@@ -194,6 +202,8 @@ pub fn assertBackend(comptime B: type) void {
             @compileError("StorageBackend missing: iterator(*B, []const u8, []const u8) !Iterator");
         if (!@hasDecl(B.Iterator, "next"))
             @compileError("StorageBackend.Iterator missing: next(*Iterator) ?Entry");
+        if (!@hasDecl(B.Iterator, "check"))
+            @compileError("StorageBackend.Iterator missing: check(*Iterator) !void");
         if (!@hasDecl(B.Iterator, "deinit"))
             @compileError("StorageBackend.Iterator missing: deinit(*Iterator) void");
 
@@ -338,6 +348,11 @@ pub const MemoryBackend = struct {
             self.pos += 1;
             return .{ .key = e.key, .value = e.value };
         }
+
+        /// iterator() copies the whole matching set into a fixed list, so every
+        /// fault of a Memory scan is an iterator() error and the scan itself
+        /// cannot be truncated.
+        pub fn check(_: *Iterator) !void {}
 
         pub fn deinit(self: *Iterator) void {
             _ = self;
@@ -562,6 +577,9 @@ pub const FailBatchBackend = struct {
             return e;
         }
 
+        /// A fixed entry list cannot be truncated mid-scan.
+        pub fn check(_: *Iterator) !void {}
+
         pub fn deinit(_: *Iterator) void {}
     };
 
@@ -630,6 +648,33 @@ pub const FailBatchBackend = struct {
 
 test "assertBackend accepts conforming type" {
     comptime assertBackend(MemoryBackend);
+}
+
+test "MemoryBackend: a scan that ends reports no fault" {
+    // check() is the contract's fault channel. The reference backend builds a
+    // fixed entry list, so both a scan that yields rows and one that yields
+    // none end clean: an empty namespace stays "no data" rather than a fault.
+    const ns_rosters = comptime registered("rosters");
+    const ns_vcards = comptime registered("vcards");
+    var db = try MemoryBackend.open("", .{});
+    defer db.close();
+    try db.put(ns_rosters, "alice\x00bob", "x");
+
+    var with_rows = try db.iterator(ns_rosters, "alice\x00");
+    defer with_rows.deinit();
+    try std.testing.expect(with_rows.next() != null);
+    try std.testing.expect(with_rows.next() == null);
+    try with_rows.check();
+
+    var absent_ns = try db.iterator(ns_vcards, "alice\x00");
+    defer absent_ns.deinit();
+    try std.testing.expect(absent_ns.next() == null);
+    try absent_ns.check();
+
+    var no_match = try db.iterator(ns_rosters, "zed\x00");
+    defer no_match.deinit();
+    try std.testing.expect(no_match.next() == null);
+    try no_match.check();
 }
 
 test "MemoryBackend: put and get" {

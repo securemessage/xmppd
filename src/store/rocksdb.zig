@@ -709,6 +709,10 @@ pub const RocksDbBackend = struct {
         prefix: [backend.MAX_PREFIX_LEN]u8,
         prefix_len: usize,
         started: bool,
+        /// Set when the iterator stopped being valid because RocksDB reported a
+        /// read fault (a corrupt block, an unreadable table) rather than reaching
+        /// the end of the prefix range. check() reports it.
+        err: ?anyerror = null,
 
         /// A scan that returns no entries, for a namespace this open cannot
         /// create.
@@ -736,11 +740,17 @@ pub const RocksDbBackend = struct {
                 c.rocksdb_iter_next(iter);
             }
 
-            if (c.rocksdb_iter_valid(iter) == 0) return null;
+            if (c.rocksdb_iter_valid(iter) == 0) {
+                self.captureFault();
+                return null;
+            }
 
             var key_len: usize = 0;
             const key_ptr = c.rocksdb_iter_key(iter, &key_len);
-            if (key_ptr == null) return null;
+            if (key_ptr == null) {
+                self.captureFault();
+                return null;
+            }
 
             const key: [*]const u8 = @ptrCast(key_ptr);
 
@@ -759,6 +769,29 @@ pub const RocksDbBackend = struct {
                 .key = key[0..key_len],
                 .value = value[0..val_len],
             };
+        }
+
+        /// Ask RocksDB why the iterator stopped being valid. An invalid iterator
+        /// with no message stopped at the end of the range, which is the answer an
+        /// empty namespace gives; a message is a read fault. Logged below err
+        /// because check() hands the fault to the caller, which decides what a
+        /// fault costs; the message text only exists here.
+        fn captureFault(self: *Iterator) void {
+            if (self.err != null) return;
+            const iter = self.iter orelse return;
+            var err: [*c]u8 = null;
+            c.rocksdb_iter_get_error(iter, &err);
+            if (err == null) return;
+            log.warn("rocksdb_iter_get_error: {s}", .{std.mem.span(err)});
+            c.rocksdb_free(@ptrCast(err));
+            self.err = error.RocksDbReadFailed;
+        }
+
+        /// The read fault that ended the scan, if any. A caller that reads "no
+        /// rows" as evidence (the claim probe reading an archive) must ask, or a
+        /// corrupt table answers exactly like an empty one.
+        pub fn check(self: *Iterator) !void {
+            if (self.err) |err| return err;
         }
 
         pub fn deinit(self: *Iterator) void {
@@ -1305,6 +1338,7 @@ fn expectPrefixScan(db: anytype, ns: []const u8, prefix: []const u8, want: usize
         try std.testing.expect(std.mem.startsWith(u8, e.key, prefix));
         n += 1;
     }
+    try iter.check();
     try std.testing.expectEqual(want, n);
 }
 
@@ -1946,6 +1980,125 @@ test "RocksDbBackend: a failed write open leaves no data files to be damaged by"
         RocksDbBackend.open(path, .{ .read_only = true, .create = false }),
     );
     try std.testing.expectError(error.FileNotFound, RocksDbBackend.openStableReadOnly(path, .{}));
+}
+
+/// A store whose archived messages live in a table file: write the rows, then reopen
+/// writable so recovery moves them out of the WAL. A scan of this store reads a
+/// table, which is what a broken block makes fail.
+///
+/// The corruption test breaks a block in the middle of the file, so the table has to
+/// be several blocks wide: a one-row table packs its index, metaindex and properties
+/// blocks into the same kilobyte as its data, where a break fails the open too. Rows
+/// at this count fill enough blocks that a scan returns some of them and then faults.
+fn seedStoredMessages(path: []const u8) !void {
+    var db = try RocksDbBackend.open(path, .{ .create = true });
+    var i: usize = 0;
+    while (i < 400) : (i += 1) {
+        var key_buf: [64]u8 = undefined;
+        const key = try std.fmt.bufPrint(&key_buf, "alice@us.example\x00m-{d}", .{i});
+        try db.put(ns_messages, key, stored_message_body);
+    }
+    db.close();
+    var again = try RocksDbBackend.open(path, .{ .create = true });
+    again.close();
+}
+
+const stored_message_body =
+    \\<message from='alice@us.example/desktop' to='bob@us.example' id='m'>
+    \\payload payload payload payload payload payload payload payload payload payload
+    \\payload payload payload payload payload payload payload payload payload payload
+    \\payload payload payload payload payload payload payload payload payload</message>
+;
+
+const table_break = enum { head, middle };
+
+/// Damage a data block in every table file: at the head, where a scan faults before it
+/// reads a row, or mid-file, where the blocks ahead of it still read. The footer and
+/// index live at the end of the file and stay intact, so the store still opens.
+fn breakTableBlocks(tmp: *const std.testing.TmpDir, where: table_break) !usize {
+    var dir = try tmp.dir.openDir("db", .{ .iterate = true });
+    defer dir.close();
+    var n: usize = 0;
+    var it = dir.iterate();
+    while (try it.next()) |entry| {
+        if (!std.mem.endsWith(u8, entry.name, ".sst")) continue;
+        var file = try dir.openFile(entry.name, .{ .mode = .read_write });
+        defer file.close();
+        const at: u64 = if (where == .head) 4 else @intCast((try file.stat()).size / 2);
+        try file.pwriteAll("\xff\xff\xff\xff\xff\xff\xff\xff", at);
+        n += 1;
+    }
+    return n;
+}
+
+/// Rows a prefix scan found plus the fault it stopped on: a caller deciding from an
+/// empty result has to read both, or a damaged table answers like an empty namespace.
+fn scanPrefix(db: anytype, ns: []const u8, prefix: []const u8) !struct {
+    rows: usize,
+    fault: ?anyerror,
+} {
+    var it = try db.iterator(ns, prefix);
+    defer it.deinit();
+    var rows: usize = 0;
+    while (it.next() != null) rows += 1;
+    var fault: ?anyerror = null;
+    it.check() catch |err| {
+        fault = err;
+    };
+    return .{ .rows = rows, .fault = fault };
+}
+
+test "RocksDbBackend: a corrupt first block faults a scan that read no rows" {
+    // Goal: a scan that stopped because RocksDB could not read a block must not answer
+    // like a namespace with no rows, because the claim probe reads "no rows" as
+    // "nothing to block the claim". Method: write messages into a table file, break its
+    // first data block, then scan the owner's prefix and ask the iterator why it ended.
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    var path_buf: [160]u8 = undefined;
+    const path = try testStoreDir(&tmp, &path_buf);
+    try seedStoredMessages(path);
+
+    {
+        // Control: the same scan over an unbroken store finds every row and ends clean.
+        var intact = try RocksDbBackend.openStableReadOnly(path, .{});
+        defer intact.close();
+        try expectPrefixScan(&intact, ns_messages, "alice@us.example", 400);
+    }
+
+    const broken = try breakTableBlocks(&tmp, .head);
+    try std.testing.expect(broken > 0);
+
+    var db = try RocksDbBackend.openStableReadOnly(path, .{});
+    defer db.close();
+    const damaged = try scanPrefix(&db, ns_messages, "alice@us.example");
+    try std.testing.expectEqual(@as(usize, 0), damaged.rows);
+    try std.testing.expectEqual(@as(?anyerror, error.RocksDbReadFailed), damaged.fault);
+
+    // A namespace that is genuinely empty still scans clean: the fault channel stays
+    // silent when the range really is exhausted.
+    const absent = try scanPrefix(&db, ns_users, "nobody@us.example");
+    try std.testing.expectEqual(@as(usize, 0), absent.rows);
+    try std.testing.expectEqual(@as(?anyerror, null), absent.fault);
+}
+
+test "RocksDbBackend: a scan that read rows still reports a later block fault" {
+    // The break sits past the blocks the scan reads first, so this case separates a
+    // short read from an exhausted range: the rows before the damage arrive, the fault
+    // is what ends the scan.
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    var path_buf: [160]u8 = undefined;
+    const path = try testStoreDir(&tmp, &path_buf);
+    try seedStoredMessages(path);
+    try std.testing.expect((try breakTableBlocks(&tmp, .middle)) > 0);
+
+    var db = try RocksDbBackend.openStableReadOnly(path, .{});
+    defer db.close();
+    const partial = try scanPrefix(&db, ns_messages, "alice@us.example");
+    try std.testing.expect(partial.rows > 0);
+    try std.testing.expect(partial.rows < 400);
+    try std.testing.expectEqual(@as(?anyerror, error.RocksDbReadFailed), partial.fault);
 }
 
 test "RocksDbBackend: stable open retries a crossed flush and returns the row" {

@@ -576,8 +576,9 @@ fn nextEntry(it: anytype) !?backend_mod.Entry {
 /// `owner_bare_jid`-prefixed rows (rosters, offline, vcards, lastact,
 /// pep, blocklist, pending_sub, messages, by_contact) where the
 /// localpart precedes the first '@', or `room\x00member` rows where the
-/// member bare JID follows the first NUL. Iterator open and next()
-/// errors propagate: a namespace that cannot be scanned is not "empty".
+/// member bare JID follows the first NUL. An iterator that cannot be opened, that
+/// dies mid-scan or that ends on a read fault propagates: a namespace that cannot
+/// be scanned is not "empty".
 fn scanOwners(backend: anytype, ns: []const u8, member_suffix: bool, owners: *OwnerSet, allocator: std.mem.Allocator) !void {
     var it = try backend.iterator(ns, "");
     defer it.deinit();
@@ -589,6 +590,7 @@ fn scanOwners(backend: anytype, ns: []const u8, member_suffix: bool, owners: *Ow
             try addOwner(owners, allocator, entry.key);
         }
     }
+    try it.check();
 }
 
 /// One oidc-unclaimed namespace scan. A namespace that cannot be opened
@@ -1669,18 +1671,30 @@ test "oidc-links lists a binding row wider than any fixed line buffer" {
     try std.testing.expectEqualStrings(want, out.buffered());
 }
 
-/// Test double: iterator() fails when fail_open is set, otherwise next()
-/// serves one row and then fails, modelling a cursor that dies mid-scan.
+/// Test double: iterator() fails when fail_open is set; otherwise next() serves
+/// one row and then fails, modelling a cursor that dies mid-scan. With fail_check
+/// the range ends cleanly and check() reports the fault, which is the shape the
+/// real backends use.
 const FailingIterBackend = struct {
     fail_open: bool = false,
+    fail_check: bool = false,
 
     pub const Iterator = struct {
         served: usize = 0,
+        fail_check: bool = false,
 
         pub fn next(self: *Iterator) !?backend_mod.Entry {
             self.served += 1;
+            if (self.fail_check) {
+                if (self.served > 1) return null;
+                return .{ .key = "alice@us.example", .value = "x" };
+            }
             if (self.served > 1) return error.CursorLost;
             return .{ .key = "alice@us.example", .value = "x" };
+        }
+
+        pub fn check(self: *Iterator) !void {
+            if (self.fail_check) return error.ScanFault;
         }
 
         pub fn deinit(_: *Iterator) void {}
@@ -1688,15 +1702,16 @@ const FailingIterBackend = struct {
 
     pub fn iterator(self: *FailingIterBackend, _: []const u8, _: []const u8) !Iterator {
         if (self.fail_open) return error.NamespaceGone;
-        return .{};
+        return .{ .fail_check = self.fail_check };
     }
 };
 
-test "oidc-unclaimed: scanOwners propagates iterator open and next errors" {
+test "oidc-unclaimed: scanOwners propagates iterator open, next and check errors" {
     // Goal: a namespace that cannot be scanned is never read as "no
     // owners". Method: a backend whose iterator() fails must surface that
-    // error, and a next() that dies mid-iteration must surface the same
-    // way instead of ending the scan early.
+    // error, a next() that dies mid-iteration must surface the same way, and so
+    // must the check() that ends a scan the real backends report faults
+    // through.
     const allocator = std.testing.allocator;
     var owners: OwnerSet = .empty;
     defer {
@@ -1710,6 +1725,9 @@ test "oidc-unclaimed: scanOwners propagates iterator open and next errors" {
 
     var mid_fail: FailingIterBackend = .{};
     try std.testing.expectError(error.CursorLost, scanOwners(&mid_fail, "users", false, &owners, allocator));
+
+    var check_fail: FailingIterBackend = .{ .fail_check = true };
+    try std.testing.expectError(error.ScanFault, scanOwners(&check_fail, "users", false, &owners, allocator));
 }
 
 test "oidc-unclaimed: an unscannable namespace is reported and fails the audit" {

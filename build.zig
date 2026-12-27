@@ -2490,8 +2490,16 @@ pub fn build(b: *std.Build) void {
     const test_sqlite_backend_step = b.step("test-sqlite-backend", "Run only the SQLite backend tests");
     const test_rocksdb_backend_step = b.step("test-rocksdb-backend", "Run only the RocksDB backend tests");
     test_rocksdb_backend_step.dependOn(&run_rocksdb_backend_tests.step);
+    const test_lmdb_backend_step = b.step("test-lmdb-backend", "Run only the LMDB backend tests");
+    test_lmdb_backend_step.dependOn(&run_lmdb_backend_tests.step);
+    const test_backend_contract_step = b.step("test-backend-contract", "Run only the storage backend contract tests");
+    test_backend_contract_step.dependOn(&run_backend_tests.step);
     const test_ctl_step = b.step("test-ctl", "Run only the xmppctl tests");
     test_ctl_step.dependOn(&run_ctl_tests.step);
+    const test_oidc_identity_step = b.step("test-oidc-identity", "Run only the OIDC identity store tests");
+    test_oidc_identity_step.dependOn(&run_oidc_identity_store_tests.step);
+    const test_oidc_probe_step = b.step("test-oidc-probe", "Run only the claim probe real-backend tests");
+    test_oidc_probe_step.dependOn(&run_oidc_probe_real_tests.step);
     const test_auth_lanes_step = b.step("test-auth-lanes", "Run only the auth lane runner tests");
     const test_crypto_pool_step = b.step("test-crypto-pool", "Run only the auth crypto pool tests");
     const test_auth_oidc_step = b.step("test-auth-oidc", "Run only the OIDC auth daemon tests");
