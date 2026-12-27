@@ -13,14 +13,22 @@
 #   core_restart      core restarts (stop + start) while auth keeps running
 #   claim_blocked     a row core writes after auth started must block auto-claim
 #
+# claim_blocked drives a real first login with test/integration/oidc-login-helper.py:
+# a mock OIDC IdP (HTTPS /token password grant, /certs RS256 JWKS) plus a raw
+# OAUTHBEARER client. It logs in a fresh subject so the auto-claim succeeds, sends
+# a chat stanza to lateuser@localhost so core archives it, reads the archived row
+# back through MAM, then attempts lateuser's own first login. That attempt must be
+# refused by the account-data probe, and a third subject with no data must still be
+# claimed. Only the scenario needs python3 and openssl; without them it reports
+# SKIP, otherwise the expected outcome is five passes and no skips.
+#
 # Expected results:
-#   baseline 7e78ada: existing_archive, fresh_install and core_restart FAIL. The
-#   auth probe opens the archive read-write, holds archive/LOCK (or creates the
-#   store on a fresh install) and core exits on RocksDbOpenFailed.
-#   fixed backend: those three PASS. claim_blocked needs a mock IdP OAUTHBEARER
-#   login client (XMPPD_OIDC_LOGIN_HELPER); the claim probe it exercises exists
-#   and is covered by the Resolver suites, so the scenario reports SKIP until a
-#   helper lands.
+#   baseline 7e78ada: existing_archive, fresh_install, core_restart and
+#   claim_blocked FAIL. The auth probe opens the archive read-write, holds
+#   archive/LOCK (or creates the store on a fresh install) and core exits on
+#   RocksDbOpenFailed.
+#   fixed backend: all five PASS, so the summary line is passed=5 failed=0
+#   skipped=0.
 #
 # Usage:
 #   sh test/integration/oidc-archive-coexistence.sh [-b BINDIR] [scenario ...]
@@ -31,6 +39,7 @@
 #                         build's bin dir to reproduce the failure.
 #   XMPP_PORT             first c2s port (default: a random free port). Each
 #                         further scenario takes the next port up.
+#   XMPPD_OIDC_LOGIN_HELPER  override the in-repo mock IdP login helper
 #   KEEP=1                leave the scratch directory in place and print it
 #   TMPDIR                scratch root; never /tmp
 set -eu
@@ -63,6 +72,20 @@ for f in xmppd-core xmppd-auth-oidc; do
         exit 2
     fi
 done
+
+# The claim_blocked scenario needs a mock IdP and an OAUTHBEARER client. Both live
+# in this repository (oidc-login-helper.py); XMPPD_OIDC_LOGIN_HELPER overrides it.
+login_helper=${XMPPD_OIDC_LOGIN_HELPER:-$here/oidc-login-helper.py}
+helper_python=$(command -v python3 || true)
+if [ -f "$login_helper" ] && [ -n "$helper_python" ] && command -v openssl >/dev/null 2>&1; then
+    helper_has_oidc=1
+else
+    helper_has_oidc=
+fi
+
+run_helper() {
+    "$helper_python" "$login_helper" "$@"
+}
 
 # Scratch never lives in /tmp: TMPDIR wins, /var/tmp is the portable fallback.
 tmpbase=${TMPDIR:-/var/tmp}
@@ -141,6 +164,11 @@ new_run() {
     else
         port=$(pick_port)
     fi
+    # The mock IdP of claim_blocked listens on its own loopback port.
+    idp_port=$(pick_port)
+    while [ "$idp_port" = "$port" ]; do
+        idp_port=$(pick_port)
+    done
     auth_log="$run_dir/auth.log"
     core_log="$run_dir/core.log"
     authpid=
@@ -317,6 +345,17 @@ run_core_restart() {
 
 run_claim_blocked() {
     new_run claim_blocked
+    if [ -z "$helper_has_oidc" ]; then
+        skip "claim_blocked: needs python3 and openssl for $login_helper"
+        return
+    fi
+    # The [oidc] endpoints are read once at daemon start, so the mock IdP must be
+    # configured into the file before xmppd-auth-oidc comes up.
+    if ! run_helper configure --state "$run_dir/idp" --config "$run_dir/xmppd.conf" \
+        --port "$idp_port"; then
+        bad "claim_blocked: could not point [oidc] at the mock IdP"
+        return
+    fi
     if ! start_auth; then
         bad "claim_blocked: xmppd-auth-oidc did not come up on a missing archive"
         return
@@ -325,15 +364,8 @@ run_claim_blocked() {
         report_core_failure "claim_blocked"
         return
     fi
-    # The scenario drives a real first login: an OAUTHBEARER client against a
-    # mock IdP, after core archived a message for the suggested localpart. The
-    # claim probe runs the settled read-only opens this checks, so only the
-    # login client is missing; report that rather than silently dropping it.
-    if [ -z "${XMPPD_OIDC_LOGIN_HELPER:-}" ]; then
-        skip "claim_blocked: needs XMPPD_OIDC_LOGIN_HELPER (mock IdP OAUTHBEARER client)"
-        return
-    fi
-    if "$XMPPD_OIDC_LOGIN_HELPER" --db "$db" --port "$port" --config "$run_dir/xmppd.conf" --expect refused; then
+    if run_helper scenario --state "$run_dir/idp" --port "$port" \
+        --idp-port "$idp_port" --auth-log "$auth_log" --core-log "$core_log"; then
         ok "claim_blocked: archive data written after auth started refused the auto-claim"
     else
         bad "claim_blocked: auto-claim was not refused for a localpart holding archive data"

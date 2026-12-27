@@ -189,14 +189,25 @@ sh test/integration/oidc-archive-coexistence.sh -b /path/to/baseline/bin
 Notes:
 
 - `-b`/`XMPPD_BINDIR` points the lane at any build's bin dir, so the same script
-  proves a baseline binary fails: at 7e78ada the first three scenarios report
-  `core exited on archive/LOCK held by the auth probe`, and `fresh_install`
-  instead reports the probe provisioning `{db}/archive`.
-- `claim_blocked` needs a mock IdP OAUTHBEARER login client
-  (`XMPPD_OIDC_LOGIN_HELPER`); the claim probe it checks is implemented and
-  covered by the `Resolver` suites in `src/store/oidc_identity_store.zig`, so the
-  scenario reports SKIP until a helper lands. Set `XMPP_REQUIRE_ALL=1` to make a
-  SKIP fatal once the helper exists.
+  proves a baseline binary fails: at 7e78ada all four scenarios fail, three with
+  `core exited on archive/LOCK held by the auth probe` and `fresh_install` with
+  the probe provisioning `{db}/archive`.
+- `claim_blocked` runs the first login through
+  `test/integration/oidc-login-helper.py`, a mock OIDC IdP (HTTPS `/token`
+  password grant, `/certs` RS256 JWKS) plus a raw OAUTHBEARER and MAM client. It
+  needs `python3` (standard library only) and `openssl`; without them the scenario
+  reports SKIP, so set `XMPP_REQUIRE_ALL=1` where a SKIP must be fatal.
+  `XMPPD_OIDC_LOGIN_HELPER` overrides the helper.
+- The helper rewrites `[tls]` and `[oidc]` in the scenario config before the
+  daemons start. It writes a self-signed pair used twice: as the IdP's HTTPS
+  certificate and as core's c2s certificate, because core binds its own listener
+  in this lane and that path always requires STARTTLS. The client upgrades when
+  the stream advertises `<starttls/>`.
+- The IdP issuer is the loopback literal `127.0.0.1`, not a name: xmppd's HTTP
+  client resolves URL hosts itself and does not read `/etc/hosts`, so a name
+  would put the host resolver and its search list on the lane's critical path.
+- A fixed run of the lane reports `coexistence summary: passed=5 failed=0
+  skipped=0`.
 - Exit code is 0 when no scenario failed; the summary line prints the counts.
 
 ## Interop (SINT)
