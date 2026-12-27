@@ -1,5 +1,32 @@
 # Upgrading
 
+## 0.9.0 -> 0.9.1: backup and rollback
+
+Back up the xmppd data before upgrading to 0.9.1. Stop xmppd and confirm
+that all its processes have exited before copying, or take one atomic
+snapshot that covers the whole db directory: copying a running LMDB or
+RocksDB store can produce an inconsistent copy, and this backup is the
+only way back. At minimum back up `{db}/auth`, `{db}/op` and
+`{db}/archive`, or the whole db directory (default `/var/db/xmppd`), and
+include the configuration file: 0.9.1 rejects files that v0.9.0 accepted,
+so it may need edits during the upgrade.
+
+Once 0.9.1 has opened a RocksDB archive, v0.9.0 cannot open that
+archive. 0.9.1 creates 20 canonical column families plus `default` (21
+total), while v0.9.0 has `MAX_COLUMN_FAMILIES = 16`. Direct testing
+confirms v0.9.0 fails to open it with:
+
+```
+Column families not opened: oidc_identities, room_affiliations, pending_sub, by_contact, messages
+```
+
+Going back to 0.9.0 requires stopping 0.9.1, restoring the pre-upgrade
+backup and starting 0.9.0. Restoring the backup is the way back on every
+archive backend, not only RocksDB: the migrations in this release also
+change stored data, and the direct test above covers RocksDB only.
+Messages, archive rows and other data written since the upgrade are
+lost. A package downgrade alone is not enough.
+
 ## 0.9.0 -> 0.9.1: stateless SCRAM, SM drain and core TLS handshakes
 
 No operator migration is required for these changes, with two exceptions
