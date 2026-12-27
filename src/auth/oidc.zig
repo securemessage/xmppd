@@ -354,6 +354,10 @@ pub const OidcStore = struct {
     /// contexts stay read-only and its DNS totals use atomics.
     http_client: ?http.Client = null,
 
+    /// Test seam: loopback DNS for localhost so auth tests never query the
+    /// host resolver. Null outside tests and after deinit.
+    test_dns: if (builtin.is_test) ?*http.FakeDns else void = if (builtin.is_test) null else {},
+
     /// Guards the JWKS cache below (keys, key_count, jwks_body,
     /// jwks_last_refresh). Workers hold it for cache reads and for the whole
     /// serialized refresh, HTTP GET included.
@@ -409,6 +413,12 @@ pub const OidcStore = struct {
     }
 
     pub fn deinit(self: *OidcStore) void {
+        if (builtin.is_test) {
+            if (self.test_dns) |dns| {
+                http.stopFakeDns(dns);
+                self.test_dns = null;
+            }
+        }
         if (self.http_client) |*cl| cl.deinit();
         self.freeKeyPkeys();
         if (self.jwks_body) |body| {
@@ -423,6 +433,14 @@ pub const OidcStore = struct {
         std.debug.assert(self.http_client == null);
         const client = http.Client.init(self.config.ca_file, self.config.probe_dir);
         self.http_client = client catch return error.TlsInitFailed;
+        if (builtin.is_test) {
+            const dns = http.startFakeDns(.{}) catch |err| {
+                std.debug.print("test fake dns start failed: {s}\n", .{@errorName(err)});
+                return error.TlsInitFailed;
+            };
+            self.test_dns = dns;
+            http.useFakeDns(&self.http_client.?, dns);
+        }
     }
 
     pub fn dumpResolverCounters(self: *OidcStore) void {
