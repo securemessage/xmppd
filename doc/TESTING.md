@@ -192,8 +192,10 @@ Notes:
   proves a baseline binary fails: at 7e78ada the first three scenarios report
   `core exited on archive/LOCK held by the auth probe`, and `fresh_install`
   instead reports the probe provisioning `{db}/archive`.
-- `claim_blocked` needs a mock IdP login client (`XMPPD_OIDC_LOGIN_HELPER`) and
-  the phase-2 claim probe, so it reports SKIP. Set `XMPP_REQUIRE_ALL=1` to make a
+- `claim_blocked` needs a mock IdP OAUTHBEARER login client
+  (`XMPPD_OIDC_LOGIN_HELPER`); the claim probe it checks is implemented and
+  covered by the `Resolver` suites in `src/store/oidc_identity_store.zig`, so the
+  scenario reports SKIP until a helper lands. Set `XMPP_REQUIRE_ALL=1` to make a
   SKIP fatal once the helper exists.
 - Exit code is 0 when no scenario failed; the summary line prints the counts.
 

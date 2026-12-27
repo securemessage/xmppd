@@ -17,8 +17,10 @@
 #   baseline 7e78ada: existing_archive, fresh_install and core_restart FAIL. The
 #   auth probe opens the archive read-write, holds archive/LOCK (or creates the
 #   store on a fresh install) and core exits on RocksDbOpenFailed.
-#   fixed backend: those three PASS. claim_blocked also needs the phase-2 claim
-#   probe plus a mock IdP login helper and reports SKIP until both exist.
+#   fixed backend: those three PASS. claim_blocked needs a mock IdP OAUTHBEARER
+#   login client (XMPPD_OIDC_LOGIN_HELPER); the claim probe it exercises exists
+#   and is covered by the Resolver suites, so the scenario reports SKIP until a
+#   helper lands.
 #
 # Usage:
 #   sh test/integration/oidc-archive-coexistence.sh [-b BINDIR] [scenario ...]
@@ -324,11 +326,11 @@ run_claim_blocked() {
         return
     fi
     # The scenario drives a real first login: an OAUTHBEARER client against a
-    # mock IdP, after core archived a message for the suggested localpart. That
-    # needs the phase-2 claim probe (resolver stable open) and a login helper,
-    # so it is reported as skipped rather than silently dropped.
+    # mock IdP, after core archived a message for the suggested localpart. The
+    # claim probe runs the settled read-only opens this checks, so only the
+    # login client is missing; report that rather than silently dropping it.
     if [ -z "${XMPPD_OIDC_LOGIN_HELPER:-}" ]; then
-        skip "claim_blocked: needs the phase-2 claim probe and XMPPD_OIDC_LOGIN_HELPER (mock IdP client)"
+        skip "claim_blocked: needs XMPPD_OIDC_LOGIN_HELPER (mock IdP OAUTHBEARER client)"
         return
     fi
     if "$XMPPD_OIDC_LOGIN_HELPER" --db "$db" --port "$port" --config "$run_dir/xmppd.conf" --expect refused; then
