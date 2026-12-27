@@ -27,6 +27,22 @@ change stored data, and the direct test above covers RocksDB only.
 Messages, archive rows and other data written since the upgrade are
 lost. A package downgrade alone is not enough.
 
+### A damaged archive refuses startup
+
+A RocksDB archive directory that holds store files but no `CURRENT` is damaged,
+not empty. 0.9.1 will not create a fresh store over it: the core logs
+`failed to open archive DB at {db}/archive: error.RocksDbDamaged` and exits with
+`error.StorageOpenFailed`. Restore `{db}/archive` from the backup above and
+start again. Do not delete the directory first; its table files may still hold
+rows a restore can read, and an empty archive that passes every check is silent
+message loss.
+
+The same state can also mean there was never any archive data. A crash during
+the very first archive creation can leave a `MANIFEST-*` with no `CURRENT`. On a
+fresh install, where no messages were ever archived, clearing that half-created
+directory and starting again is the fix; confirm against the backup that no
+archive existed before removing anything.
+
 ## 0.9.0 -> 0.9.1: stateless SCRAM, SM drain and core TLS handshakes
 
 No operator migration is required for these changes, with two exceptions
