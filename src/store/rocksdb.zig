@@ -1864,17 +1864,21 @@ fn plainOpenSawWatermark(path: []const u8, seq: usize) !?bool {
 }
 
 /// Live writer for the probe test: holds the store read-write on its own thread,
-/// commits rows into `messages`, WAL-flushes every 20 of them so other handles can
-/// replay them, and installs a table flush every 2000 so a version edit lands while
-/// the probe is running. `published` is the highest row number another handle can
-/// already read, so a probe can demand a row that existed before it started. This is
-/// the archive shape a claim probe meets while core is writing.
+/// commits a fixed set of rows into `messages`, WAL-flushes every 20 of them so
+/// other handles can replay them, and flushes tables at row 2000 and 4000 so the
+/// store has version edits and table files a probe must settle against.
+/// `published` is the highest row number another handle can already read, and
+/// `done` is set once the fixed work is complete, including after a fault. The
+/// writer's read-write handle stays open until `finish()`.
 const LiveWriter = struct {
     db: RocksDbBackend,
     thread: std.Thread,
     stop: std.atomic.Value(bool) = .{ .raw = false },
     published: std.atomic.Value(usize) = .{ .raw = 0 },
+    done: std.atomic.Value(bool) = .{ .raw = false },
     faults: std.atomic.Value(usize) = .{ .raw = 0 },
+
+    const total_rows = 4000;
 
     fn start(path: []const u8) !*LiveWriter {
         const self = try std.testing.allocator.create(LiveWriter);
@@ -1900,8 +1904,9 @@ const LiveWriter = struct {
     }
 
     fn run(self: *LiveWriter) void {
+        defer self.done.store(true, .release);
         var seq: usize = 1;
-        while (!self.stop.load(.acquire)) : (seq += 1) {
+        while (seq <= total_rows and !self.stop.load(.acquire)) : (seq += 1) {
             var key_buf: [32]u8 = undefined;
             const key = std.fmt.bufPrint(&key_buf, "late_{d}", .{seq}) catch {
                 self.fault();
@@ -1924,10 +1929,6 @@ const LiveWriter = struct {
                 return;
             };
             self.published.store(seq, .release);
-            // Archive cadence, not a stress loop: a flush every couple of seconds
-            // is what a probe has to settle against, and the pause keeps this
-            // thread off the CPU while the probing thread works.
-            std.Thread.sleep(5 * std.time.ns_per_ms);
         }
     }
 };
@@ -2195,16 +2196,15 @@ test "RocksDbBackend: stable open never loses a committed row to a live writer" 
     const writer = try LiveWriter.start(path);
     defer writer.finish();
 
-    // Wait for the writer's first table flush before probing. Whether a host gets
-    // 2000 rows into the stream inside a time budget is a load question, and this
-    // test is about what a settled open reads, not how fast the machine is.
+    // Wait for the bounded writer to commit and flush its fixed rows. There is no
+    // wall-clock budget here: slow host speed lengthens the wait, it cannot truncate
+    // the probe rounds or leave the store mid-flush. The read-write handle stays
+    // open, and the deterministic hook test above covers a version edit crossing an
+    // open.
+    while (!writer.done.load(.acquire)) std.Thread.sleep(std.time.ns_per_ms);
     const flush_floor = 2000;
-    const stream_deadline = std.time.milliTimestamp() + 20_000;
-    while (writer.published.load(.acquire) < flush_floor and
-        std.time.milliTimestamp() < stream_deadline)
-    {
-        std.Thread.sleep(5 * std.time.ns_per_ms);
-    }
+    try std.testing.expectEqual(@as(usize, 0), writer.faults.load(.acquire));
+    try std.testing.expectEqual(@as(usize, LiveWriter.total_rows), writer.published.load(.acquire));
 
     // Each probe first reads the writer's published watermark, so the row it demands
     // existed before the open started. A stable handle that answers "no data" for
@@ -2215,13 +2215,9 @@ test "RocksDbBackend: stable open never loses a committed row to a live writer" 
     var unstable: usize = 0;
     var plain_misses: usize = 0;
     var stable_misses: usize = 0;
-    // A fixed number of rounds, not a wall-clock budget: what this shows is that no
-    // settled open loses a row, and load decides how many opens a deadline buys.
-    // The deadline is a hang guard, so a stalled store fails loudly instead of
-    // spinning.
     const probe_rounds = 8;
-    const deadline = std.time.milliTimestamp() + 20_000;
-    while (probes < probe_rounds and std.time.milliTimestamp() < deadline) : (probes += 1) {
+    for (0..probe_rounds) |_| {
+        probes += 1;
         const watermark = writer.published.load(.acquire);
         if (try plainOpenSawWatermark(path, watermark)) |saw| {
             if (!saw) plain_misses += 1;
@@ -2250,13 +2246,12 @@ test "RocksDbBackend: stable open never loses a committed row to a live writer" 
         writer.published.load(.acquire),
     });
     const streamed = writer.published.load(.acquire);
-    try std.testing.expectEqual(@as(usize, 0), writer.faults.load(.acquire));
     // Every round ran, so the probes below are not an empty result.
     try std.testing.expectEqual(@as(usize, probe_rounds), probes);
     try std.testing.expect(settled >= 3);
     try std.testing.expectEqual(@as(usize, 0), stable_misses);
     // At least one table flush landed before the first probe, so these probes read
-    // a store whose version was moving under them.
+    // a store whose version had moved.
     try std.testing.expect(streamed >= flush_floor);
 }
 
