@@ -122,6 +122,16 @@ writeBatch() WriteBatch                // put / delete / get / putIfAbsent /
                                        // commit / abort
 ```
 
+`Iterator` answers `next() ?Entry` and `check() !void`. `next()` returns null
+for both the end of the range and a cursor that could not read, so `check()`
+is what tells them apart: no error means the range was exhausted, an error is
+the fault that ended the scan (`rocksdb_iter_get_error`, an LMDB cursor error,
+a SQLite step code that is neither ROW nor DONE). `assertBackend()` requires
+the method. A caller that reads an empty scan as evidence asks it: the claim
+probe's account-data scans and the `xmppctl oidc-unclaimed` owner scan do, so
+a damaged store refuses the claim and fails the audit instead of answering
+"no data".
+
 A backend an account-data claim probe opens by path also answers
 `openStableReadOnly(path, OpenOptions) !Self`, which
 `assertProbeBackend()` requires. It forces read-only and no create, and its
