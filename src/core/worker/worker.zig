@@ -935,7 +935,7 @@ pub const Server = struct {
         var drain_completed = self.sm_drain_completed.swap(null, .acq_rel);
         while (drain_completed) |job| {
             const next = job.next;
-            job.destroy();
+            self.sm_drain_exec.releaseJob(job);
             drain_completed = next;
         }
         self.sm_drain_exec.deinit();

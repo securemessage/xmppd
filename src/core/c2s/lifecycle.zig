@@ -555,11 +555,21 @@ pub const SmDrain = struct {
 /// Per-iteration bound on unacked stanzas drained across all paths
 /// (T-265C5A0E): parked-tick chunks and inline overload drains draw
 /// from the same per-turn credit, reset at the top of each event-loop
-/// iteration. Each drained stanza costs at most one bounded executor
-/// submission plus one bounce, and each retired drain node costs one
-/// credit too, so a mass expiry or a teardown burst never stalls a
-/// whole event batch.
+/// iteration. Store-bound stanzas are collected per chunk and leave as
+/// one executor job, so a chunk of credit costs one submission; every
+/// other stanza costs one inline bounce, and each retired drain node
+/// costs one credit too, so a mass expiry or a teardown burst never
+/// stalls a whole event batch.
 pub const SM_DRAIN_CHUNK: u32 = 32;
+
+/// Entries one chunk collects, which is one executor job. The chunk array and
+/// the job's entry bound are the same number by construction; the assertion
+/// fails the build if the two ever drift apart.
+const CHUNK_ENTRIES: usize = SM_DRAIN_CHUNK;
+
+comptime {
+    std.debug.assert(CHUNK_ENTRIES == sm_drain_exec_mod.MAX_BATCH_ENTRIES);
+}
 
 /// Parked-drain retention bound: freed session slots recycle while
 /// parked queues still hold blobs, so sessions-per-worker times the
@@ -585,11 +595,13 @@ pub const SM_DRAIN_PARK_MAX_BYTES: u64 = 2 * sm_state.DEFAULT_MAX_UNACKED_BYTES;
 /// The queue is parked on the worker's drain list and the per-stanza
 /// work runs in drainSmUnackedTick at the batch tail, SM_DRAIN_CHUNK
 /// credits per iteration, so the drain never monopolizes one kevent
-/// batch. Offline stores are submitted to the bounded off-loop executor
-/// and settled on completion; a park that would exceed the retention
-/// bound, or a drain-node allocation failure, drains through the same
-/// bounded submissions under the shared turn credit, with the
-/// remainder bulk-counted so no stanza escapes a counted outcome.
+/// batch. A chunk of store-bound stanzas is submitted to the bounded
+/// off-loop executor as one batch job and settled on completion, where
+/// the entries the store took count as stored and the rest bounce; a
+/// park that would exceed the retention bound, or a drain-node
+/// allocation failure, drains through the same bounded submissions under
+/// the shared turn credit, with the remainder bulk-counted so no stanza
+/// escapes a counted outcome.
 pub fn parkUnackedDrain(server: *Server, session: *Session) void {
     const queue = session.sm_unacked orelse return;
     session.sm_unacked = null; // the drain node owns it from here
@@ -653,45 +665,21 @@ pub fn parkUnackedDrain(server: *Server, session: *Session) void {
 /// per call (one credit per drained stanza and per retired node) and
 /// leftovers re-drive the loop through the self-wake knote, so the
 /// work lands across ordinary iterations instead of one kevent batch.
+/// Each queue's store-bound chunk leaves as one executor job, so a
+/// parked tail costs one store commit per chunk rather than per stanza.
 /// Executor completions are settled first, bounded by MAX_JOBS. Called
 /// once per event-loop iteration next to reapOutboundOverflow.
 pub fn drainSmUnackedTick(server: *Server) void {
-    var completed = server.sm_drain_completed.swap(null, .acq_rel);
-    while (completed) |job| {
-        const next = job.next;
-        settleDrainJob(server, job);
-        completed = next;
-    }
+    settleDrainCompletions(server);
 
     const now: u64 = @intCast(@max(std.time.timestamp(), 0));
     while (server.sm_drain_turn_credit > 0) {
         const node = server.sm_drain_head orelse break;
         if (node.pos == node.queue.count) {
-            server.sm_drain_head = node.next;
-            if (server.sm_drain_tail == node) server.sm_drain_tail = null;
-            server.sm_drain_parked_bytes -= node.queue.bytes;
-            server.sm_drain_parked_nodes -= 1;
-            node.queue.deinit();
-            server.allocator.destroy(node.queue);
-            server.allocator.destroy(node);
-            // Node cleanup is real work: charge it to the turn's credit
-            // so a flood of empty queues still bounds each iteration.
-            server.sm_drain_turn_credit -= 1;
+            retireDrainNode(server, node);
             continue;
         }
-        const idx = (node.queue.head + node.pos) % sm_state.UNACKED_CAPACITY;
-        node.pos += 1;
-        const blob = node.queue.entries[idx] orelse continue;
-        node.queue.entries[idx] = null;
-        server.sm_drain_turn_credit -= 1;
-        if (node.recipient_len == 0) {
-            _ = delivery_queue_mod.sm_unacked_dropped.fetchAdd(1, .monotonic);
-        } else {
-            drainOneUnacked(server, blob, node.recipient[0..node.recipient_len], now);
-        }
-        node.queue.bytes -= blob.retentionLen();
-        server.sm_drain_parked_bytes -= blob.retentionLen();
-        blob.releaseRetention();
+        drainNodeChunk(server, node, now);
     }
     if (server.sm_drain_head != null) {
         server.loop.selfWake() catch |err| {
@@ -700,26 +688,72 @@ pub fn drainSmUnackedTick(server: *Server) void {
     }
 }
 
-/// Bounded inline drain used when the queue cannot be parked (node
-/// allocation failure or parked-retention pressure): the stanzas the
-/// turn's remaining credit can reach still get a real outcome through
-/// the same bounded executor submissions, and the rest take a counted
-/// bulk drop. There is no deferred capacity left for these entries -
-/// parking is what failed - so deferring the remainder is not an
-/// option and the whole queue must settle this turn.
-fn drainQueueOverload(server: *Server, queue: *sm_state.SmUnackedQueue, recipient: []const u8) void {
-    const now: u64 = @intCast(@max(std.time.timestamp(), 0));
-    var iter = queue.getUnacked();
+fn settleDrainCompletions(server: *Server) void {
+    var completed = server.sm_drain_completed.swap(null, .acq_rel);
+    while (completed) |job| {
+        const next = job.next;
+        settleDrainBatch(server, job);
+        completed = next;
+    }
+}
+
+/// Retire a fully drained node. Node cleanup is real work: charge it to the
+/// turn's credit so a flood of empty queues still bounds each iteration.
+fn retireDrainNode(server: *Server, node: *SmDrain) void {
+    server.sm_drain_head = node.next;
+    if (server.sm_drain_tail == node) server.sm_drain_tail = null;
+    server.sm_drain_parked_bytes -= node.queue.bytes;
+    server.sm_drain_parked_nodes -= 1;
+    node.queue.deinit();
+    server.allocator.destroy(node.queue);
+    server.allocator.destroy(node);
+    server.sm_drain_turn_credit -= 1;
+}
+
+/// Drain one parked queue within the turn's remaining credit. Stanzas bound for
+/// the offline store are collected into a chunk that leaves as one job; every
+/// other stanza takes its counted outcome here. The chunk holds its own
+/// reference for each collected stanza, so the queue's reference goes back as
+/// the cursor passes each entry.
+///
+/// A separate frame so the chunk's entry and head arrays stay out of the
+/// event-loop stack.
+noinline fn drainNodeChunk(server: *Server, node: *SmDrain, now: u64) void {
+    const recipient = node.recipient[0..node.recipient_len];
+    var chunk: DrainChunk = .{};
     while (server.sm_drain_turn_credit > 0) {
-        const blob = iter.next() orelse break;
+        if (node.pos == node.queue.count) break;
+        const idx = (node.queue.head + node.pos) % sm_state.UNACKED_CAPACITY;
+        node.pos += 1;
+        const blob = node.queue.entries[idx] orelse continue;
+        node.queue.entries[idx] = null;
         server.sm_drain_turn_credit -= 1;
         if (recipient.len == 0) {
             _ = delivery_queue_mod.sm_unacked_dropped.fetchAdd(1, .monotonic);
         } else {
-            drainOneUnacked(server, blob, recipient, now);
+            classifyDrainEntry(server, &chunk, blob, recipient, now);
         }
+        node.queue.bytes -= blob.retentionLen();
+        server.sm_drain_parked_bytes -= blob.retentionLen();
+        blob.releaseRetention();
+        // One chunk is one job, so a full chunk ends this run even with credit
+        // left; the next tick drains the remainder.
+        if (chunk.count == CHUNK_ENTRIES) break;
     }
-    const remaining = queue.count - iter.pos;
+    chunk.flush(server, recipient);
+}
+
+/// Bounded inline drain used when the queue cannot be parked (node
+/// allocation failure or parked-retention pressure): the stanzas the
+/// turn's remaining credit can reach still get a real outcome through
+/// the same bounded executor submissions, one job per chunk, and the rest
+/// take a counted bulk drop. There is no deferred capacity left for these
+/// entries - parking is what failed - so the whole queue must settle this
+/// turn.
+fn drainQueueOverload(server: *Server, queue: *sm_state.SmUnackedQueue, recipient: []const u8) void {
+    const now: u64 = @intCast(@max(std.time.timestamp(), 0));
+    const visited = drainQueueInlineChunk(server, queue, recipient, now);
+    const remaining = queue.count - visited;
     if (remaining > 0) {
         // Explicit counted outcome for every stanza the budget did not
         // reach: sm_unacked_dropped keeps the outcome partition and
@@ -730,11 +764,101 @@ fn drainQueueOverload(server: *Server, queue: *sm_state.SmUnackedQueue, recipien
     }
 }
 
+/// Walk an un-parkable queue within the turn's remaining credit and submit the
+/// store-bound stanzas as one chunk. The caller deinits the queue after this
+/// returns, so the walk leaves the queue's references in place; a collected
+/// stanza carries its own reference into the chunk.
+/// A separate frame to keep the chunk's arrays off the caller's stack.
+noinline fn drainQueueInlineChunk(
+    server: *Server,
+    queue: *sm_state.SmUnackedQueue,
+    recipient: []const u8,
+    now: u64,
+) usize {
+    var chunk: DrainChunk = .{};
+    var iter = queue.getUnacked();
+    while (server.sm_drain_turn_credit > 0) {
+        const blob = iter.next() orelse break;
+        server.sm_drain_turn_credit -= 1;
+        if (recipient.len == 0) {
+            _ = delivery_queue_mod.sm_unacked_dropped.fetchAdd(1, .monotonic);
+        } else {
+            classifyDrainEntry(server, &chunk, blob, recipient, now);
+        }
+        if (chunk.count == CHUNK_ENTRIES) break;
+    }
+    chunk.flush(server, recipient);
+    return iter.pos;
+}
+
 /// Header fields the drain's outcome decisions need: the tag name and
 /// the raw attribute text up to the tag's end.
 const UnackedHead = struct {
     head: []const u8,
     tag_name: []const u8,
+};
+
+/// The offline store the drain hands held chunks to.
+const OfflineStore = offline_store_mod.GenericOfflineStore(server_mod.OpBackendType);
+
+/// Stanzas of one drain chunk that reached the offline store, collected so the
+/// chunk leaves as a single executor job instead of one job per stanza. Each
+/// entry owns a blob reference from `add` until the submission adopts them (the
+/// job releases them) or the flush drops them.
+const DrainChunk = struct {
+    entries: [CHUNK_ENTRIES]sm_drain_exec_mod.Entry = undefined,
+    /// Head of each collected stanza, so a refused submission bounces from the
+    /// bytes classification already parsed instead of re-parsing.
+    heads: [CHUNK_ENTRIES]UnackedHead = undefined,
+    /// Store the entries are destined for, valid once `count` is non-zero.
+    store: *OfflineStore = undefined,
+    count: usize = 0,
+
+    fn add(
+        self: *DrainChunk,
+        store: *OfflineStore,
+        blob: *delivery_queue_mod.Blob,
+        head: UnackedHead,
+        now: u64,
+    ) void {
+        std.debug.assert(self.count < self.entries.len);
+        const i = self.count;
+        if (i == 0) self.store = store;
+        self.entries[i] = .{
+            .blob = blob,
+            .from_jid = c2s_session.headAttr(head.head, "from") orelse "",
+            .stanza_id = c2s_session.headAttr(head.head, "id") orelse "offline",
+            .timestamp = now,
+        };
+        self.heads[i] = head;
+        self.count = i + 1;
+    }
+
+    /// Submit the chunk as one batch job. A refusal (ring full, entry bound
+    /// full, allocation failure) settles every entry as a store refusal and
+    /// bounces it, exactly as the per-stanza path did, and drops the chunk's
+    /// references: there is no inline commit fallback.
+    fn flush(self: *DrainChunk, server: *Server, recipient: []const u8) void {
+        const entries = self.entries[0..self.count];
+        self.count = 0;
+        if (entries.len == 0) return;
+        server.sm_drain_exec.submitBatch(.{
+            .completed = &server.sm_drain_completed,
+            .wake = &server.loop,
+            .store_ctx = self.store,
+            .store_fn = offlineStoreHeldBatch,
+            .recipient = recipient,
+            .entries = entries,
+        }) catch {
+            // The submission adopted nothing, so the chunk still owns every
+            // reference and has to drop them here.
+            for (entries, self.heads[0..entries.len]) |entry, head| {
+                _ = delivery_queue_mod.sm_offline_refused.fetchAdd(1, .monotonic);
+                bounceCounted(server, recipient, head.head, head.tag_name);
+                entry.blob.releaseRetention();
+            }
+        };
+    }
 };
 
 fn parseUnackedHead(stanza: []const u8) ?UnackedHead {
@@ -745,21 +869,60 @@ fn parseUnackedHead(stanza: []const u8) ?UnackedHead {
     return .{ .head = head, .tag_name = head[1..tag_end] };
 }
 
-/// Executor adapter for the offline store: folds the `!bool` commit
-/// result into the job's `stored` flag. Runs on the executor thread.
-fn offlineStoreHeld(ctx: *anyopaque, recipient: []const u8, from_jid: []const u8, stanza_id: []const u8, timestamp: u64, stanza_xml: []const u8) bool {
-    const store: *offline_store_mod.GenericOfflineStore(server_mod.OpBackendType) = @ptrCast(@alignCast(ctx));
-    return store.storeHeldPointer(recipient, from_jid, stanza_id, timestamp, stanza_xml) catch |err| {
-        log.warn("unacked drain: offline store failed for {s}: {s}", .{ recipient, @errorName(err) });
-        return false;
+/// Executor adapter for the batched offline store: maps the job's entries to
+/// the store's batch shape and folds the store's error set into "nothing
+/// stored", so a failed commit settles every entry as a refusal. Runs on the
+/// executor thread, and one call is one store lock, quota count and commit.
+fn offlineStoreHeldBatch(
+    ctx: *anyopaque,
+    recipient: []const u8,
+    entries: []const sm_drain_exec_mod.Entry,
+) usize {
+    const store: *OfflineStore = @ptrCast(@alignCast(ctx));
+    std.debug.assert(entries.len <= CHUNK_ENTRIES);
+    var held: [CHUNK_ENTRIES]offline_store_mod.HeldBatchEntry = undefined;
+    for (entries, 0..) |entry, i| {
+        held[i] = .{
+            .from_jid = entry.from_jid,
+            .stanza_id = entry.stanza_id,
+            .timestamp = entry.timestamp,
+            .stanza_xml = entry.blob.bytes(),
+        };
+    }
+    return store.storeHeldBatch(recipient, held[0..entries.len]) catch |err| {
+        log.warn("unacked drain: offline batch store failed for {s}: {s}", .{ recipient, @errorName(err) });
+        return 0;
     };
 }
 
-/// Per-stanza section-5 outcome for the parked unacked drain. Counters
-/// live in delivery_queue (module globals, cold teardown path).
-fn drainOneUnacked(server: *Server, blob: *delivery_queue_mod.Blob, recipient: []const u8, now: u64) void {
-    const stanza = blob.bytes();
-    const parsed = parseUnackedHead(stanza) orelse {
+/// Count a bounce attempt: delivered, or failed to route.
+fn bounceCounted(
+    server: *Server,
+    recipient: []const u8,
+    head: []const u8,
+    tag_name: []const u8,
+) void {
+    if (bounceUnackedStanza(server, recipient, head, tag_name)) {
+        _ = delivery_queue_mod.sm_unacked_bounced.fetchAdd(1, .monotonic);
+    } else {
+        _ = delivery_queue_mod.sm_unacked_bounce_failed.fetchAdd(1, .monotonic);
+    }
+}
+
+/// Per-stanza section-5 outcome for the parked unacked drain, decided exactly as
+/// the pre-batching path decided it: a counted drop, a bounce, or collection into
+/// the chunk that goes to the store. A collected stanza takes its own retention
+/// reference for the chunk, which the submitted job later drops; the caller keeps
+/// the queue's. Counters live in delivery_queue (module globals, cold teardown
+/// path).
+fn classifyDrainEntry(
+    server: *Server,
+    chunk: *DrainChunk,
+    blob: *delivery_queue_mod.Blob,
+    recipient: []const u8,
+    now: u64,
+) void {
+    const parsed = parseUnackedHead(blob.bytes()) orelse {
         _ = delivery_queue_mod.sm_unacked_dropped.fetchAdd(1, .monotonic);
         return;
     };
@@ -785,28 +948,11 @@ fn drainOneUnacked(server: *Server, blob: *delivery_queue_mod.Blob, recipient: [
         }
         if (server.offline) |store| {
             // The commit runs on the drain executor thread and the job's
-            // completion settles the outcome; there is no inline commit
-            // fallback - a full ring or a failed job allocation counts as
-            // a store refusal and the stanza bounces like any refusal.
-            server.sm_drain_exec.submit(.{
-                .completed = &server.sm_drain_completed,
-                .wake = &server.loop,
-                .store_ctx = store,
-                .store_fn = offlineStoreHeld,
-                .blob = blob,
-                .recipient = recipient,
-                .from_jid = c2s_session.headAttr(head, "from") orelse "",
-                .stanza_id = c2s_session.headAttr(head, "id") orelse "offline",
-                .timestamp = now,
-            }) catch {
-                _ = delivery_queue_mod.sm_offline_refused.fetchAdd(1, .monotonic);
-                if (bounceUnackedStanza(server, recipient, head, tag_name)) {
-                    _ = delivery_queue_mod.sm_unacked_bounced.fetchAdd(1, .monotonic);
-                } else {
-                    _ = delivery_queue_mod.sm_unacked_bounce_failed.fetchAdd(1, .monotonic);
-                }
-                return;
-            };
+            // completion settles the outcome; a full ring or a failed job
+            // allocation counts as a store refusal for every entry in the
+            // chunk, which then bounces like any refusal.
+            blob.retain();
+            chunk.add(store, blob, parsed, now);
             return;
         }
         // No store at all: a refusal still reaches the sender as an
@@ -814,35 +960,30 @@ fn drainOneUnacked(server: *Server, blob: *delivery_queue_mod.Blob, recipient: [
         _ = delivery_queue_mod.sm_offline_refused.fetchAdd(1, .monotonic);
     }
 
-    if (bounceUnackedStanza(server, recipient, head, tag_name)) {
-        _ = delivery_queue_mod.sm_unacked_bounced.fetchAdd(1, .monotonic);
-    } else {
-        _ = delivery_queue_mod.sm_unacked_bounce_failed.fetchAdd(1, .monotonic);
-    }
+    bounceCounted(server, recipient, head, tag_name);
 }
 
-/// Settle one executor completion on the loop: a stored stanza counts
-/// and frees the job; a refused one bounces like the synchronous
-/// refusal it replaced. The head parse is redone from the job's
+/// Settle one executor completion on the loop: the entries the store took count
+/// as stored, and each entry it left out (quota, store error, or an
+/// executor-side failure that settled as none stored) bounces like the
+/// synchronous refusal it replaced. The head parse is redone from each entry's
 /// retained blob so the executor thread stays store-only.
-fn settleDrainJob(server: *Server, job: *sm_drain_exec_mod.Job) void {
-    defer job.destroy();
-    if (job.stored) {
-        _ = delivery_queue_mod.sm_unacked_stored.fetchAdd(1, .monotonic);
-        return;
-    }
-    // A refusal (quota, store error, executor-side failure) still
-    // reaches the sender as an error instead of vanishing.
-    _ = delivery_queue_mod.sm_offline_refused.fetchAdd(1, .monotonic);
-    const parsed = parseUnackedHead(job.blob.bytes()) orelse {
-        _ = delivery_queue_mod.sm_unacked_dropped.fetchAdd(1, .monotonic);
-        return;
-    };
+fn settleDrainBatch(server: *Server, job: *sm_drain_exec_mod.Job) void {
+    defer server.sm_drain_exec.releaseJob(job);
     const recipient = job.recipient[0..job.recipient_len];
-    if (bounceUnackedStanza(server, recipient, parsed.head, parsed.tag_name)) {
-        _ = delivery_queue_mod.sm_unacked_bounced.fetchAdd(1, .monotonic);
-    } else {
-        _ = delivery_queue_mod.sm_unacked_bounce_failed.fetchAdd(1, .monotonic);
+    if (job.stored_count > 0) {
+        const stored: u64 = @intCast(job.stored_count);
+        _ = delivery_queue_mod.sm_unacked_stored.fetchAdd(stored, .monotonic);
+    }
+    for (job.entries[job.stored_count..]) |entry| {
+        // A refusal (quota, store error, executor-side failure) still
+        // reaches the sender as an error instead of vanishing.
+        _ = delivery_queue_mod.sm_offline_refused.fetchAdd(1, .monotonic);
+        const parsed = parseUnackedHead(entry.blob.bytes()) orelse {
+            _ = delivery_queue_mod.sm_unacked_dropped.fetchAdd(1, .monotonic);
+            continue;
+        };
+        bounceCounted(server, recipient, parsed.head, parsed.tag_name);
     }
 }
 
@@ -3778,6 +3919,7 @@ test "C11: the drain's offline store commits off the loop via the executor" {
     // The tick submits the store job; nothing commits on this thread.
     drainSmUnackedTick(&server);
     try std.testing.expectEqual(@as(usize, 1), server.sm_drain_exec.pending());
+    try std.testing.expectEqual(@as(usize, 1), server.sm_drain_exec.retainedEntries());
     try std.testing.expectEqual(@as(usize, 0), try offline_store.countMessages("alice@localhost"));
 
     // The executor-side pump commits; the outcome settles on the next
@@ -3789,6 +3931,8 @@ test "C11: the drain's offline store commits off the loop via the executor" {
     try std.testing.expectEqual(@as(u64, 1), delivery_queue_mod.sm_unacked_stored.load(.monotonic) - stored0);
     try std.testing.expect(server.sm_drain_head == null);
     try std.testing.expect(server.sm_drain_completed.load(.monotonic) == null);
+    // Settling releases the job's references, so the bound empties with it.
+    try std.testing.expectEqual(@as(usize, 0), server.sm_drain_exec.retainedEntries());
 }
 
 test "C11: a full drain-store ring refuses and bounces, never commits inline" {
@@ -3820,40 +3964,357 @@ test "C11: a full drain-store ring refuses and bounces, never commits inline" {
     try sm.bind(0, server.sessionToken(3), "bob", "localhost", "res");
     server.free_count -= 1;
 
-    // Two parked queues fill the executor ring: MAX_JOBS submissions
-    // queue, the rest hit the bounded refusal and bounce.
+    // Two parked queues, each a full unacked ring of store-bound stanzas: the
+    // chunks they produce hold far more entries than the executor may retain.
+    const Exec = sm_drain_exec_mod.Executor;
+    const chunk = sm_drain_exec_mod.MAX_BATCH_ENTRIES;
+    const retained_max = sm_drain_exec_mod.MAX_RETAINED_ENTRIES;
+    const full_chunks = retained_max / chunk;
+    std.debug.assert(full_chunks < Exec.MAX_JOBS);
+
+    const chat = "<message from='bob@localhost/res' id='mx' type='chat'><body>hi</body></message>";
     var stanzas: [sm_state.UNACKED_CAPACITY][]const u8 = undefined;
-    for (&stanzas, 0..) |*s, i| {
-        s.* = if (i % 2 == 0)
-            "<message from='bob@localhost/res' to='alice@localhost' id='mx' type='chat'><body>hi</body></message>"
-        else
-            "<presence from='bob@localhost/res' to='alice@localhost'/>";
-    }
-    const d1 = try makeDetachedWithStanzas(&server, 2, "alice", "alice@localhost/res", "44556677889900aabbccddee11223344", &stanzas);
-    const d2 = try makeDetachedWithStanzas(&server, 4, "carol", "carol@localhost/res", "556677889900aabbccddee1122334455", &stanzas);
+    for (&stanzas) |*s| s.* = chat;
+    const alice = "alice@localhost/res";
+    const sm_d1 = "44556677889900aabbccddee11223344";
+    const sm_d2 = "556677889900aabbccddee1122334455";
+    const d1 = try makeDetachedWithStanzas(&server, 2, "alice", alice, sm_d1, &stanzas);
+    const d2 = try makeDetachedWithStanzas(&server, 4, "alice", alice, sm_d2, &stanzas);
 
     destroySession(&server, 2, d1, &changes);
     destroySession(&server, 4, d2, &changes);
 
+    // The executor admits a chunk only while its retained-entry bound has room,
+    // so the bound is reached long before the ring's MAX_JOBS slots fill.
+    const exec = &server.sm_drain_exec;
     const refused0 = delivery_queue_mod.sm_offline_refused.load(.monotonic);
     const bounced0 = delivery_queue_mod.sm_unacked_bounced.load(.monotonic);
-    // Ticks keep submitting until the ring is full; nothing commits on
-    // this thread and the count stays zero.
-    while (server.sm_drain_exec.pending() < sm_drain_exec_mod.Executor.MAX_JOBS and server.sm_drain_head != null) {
-        server.sm_drain_turn_credit = SM_DRAIN_CHUNK; // each tick stands in for a loop iteration
+    // Ticks keep submitting whole chunks until the bound is full; nothing
+    // commits on this thread and nothing has settled, so nothing is refused.
+    while (exec.retainedEntries() + chunk <= retained_max and
+        server.sm_drain_head != null)
+    {
+        server.sm_drain_turn_credit = SM_DRAIN_CHUNK; // stands in for a loop iteration
         drainSmUnackedTick(&server);
     }
-    try std.testing.expectEqual(@as(usize, 0), try offline_store.countMessages("alice@localhost"));
-    try std.testing.expectEqual(@as(usize, sm_drain_exec_mod.Executor.MAX_JOBS), server.sm_drain_exec.pending());
+    const queued = try offline_store.countMessages("alice@localhost");
+    try std.testing.expectEqual(@as(usize, 0), queued);
+    try std.testing.expectEqual(@as(usize, full_chunks), exec.pending());
+    const retained = exec.retainedEntries();
+    try std.testing.expectEqual(@as(usize, retained_max), retained);
+    const refused_held = delivery_queue_mod.sm_offline_refused.load(.monotonic);
+    try std.testing.expectEqual(@as(u64, 0), refused_held - refused0);
 
-    // The rest of the drain now hits the full ring: refused and bounced.
+    // The rest of the drain now hits the full bound: refused and bounced.
     drainParkedFully(&server);
-    try std.testing.expect(delivery_queue_mod.sm_offline_refused.load(.monotonic) - refused0 > 0);
-    try std.testing.expect(delivery_queue_mod.sm_unacked_bounced.load(.monotonic) - bounced0 > 0);
-    try std.testing.expectEqual(@as(usize, 0), server.sm_drain_exec.pending());
+    const refused_end = delivery_queue_mod.sm_offline_refused.load(.monotonic);
+    try std.testing.expect(refused_end - refused0 > 0);
+    const bounced_end = delivery_queue_mod.sm_unacked_bounced.load(.monotonic);
+    try std.testing.expect(bounced_end - bounced0 > 0);
+    try std.testing.expectEqual(@as(usize, 0), exec.pending());
+    try std.testing.expectEqual(@as(usize, 0), exec.retainedEntries());
 
     bob.sm_resume_enabled = false;
     destroySession(&server, 3, bob, &changes);
+}
+
+/// One chat message with a per-position id (`mc1`..), printed by
+/// `fillStanzaChunk` so a test can count each stanza's outcome exactly once.
+const chunk_stanza_fmt = "<message from='bob@localhost/res' id='mc{d}' type='chat'><body>b{d}</body></message>";
+const CHUNK_STANZA_MAX: usize = 128;
+
+/// Fill a drain chunk with `stanzas.len` messages carrying distinct ids.
+fn fillStanzaChunk(stanzas: [][]const u8, bufs: [][CHUNK_STANZA_MAX]u8) !void {
+    std.debug.assert(stanzas.len == bufs.len);
+    for (stanzas, bufs, 0..) |*s, *buf, i| {
+        const n = i + 1;
+        s.* = try std.fmt.bufPrint(buf, chunk_stanza_fmt, .{ n, n });
+    }
+}
+
+/// Read one of the drain's global outcome counters.
+fn drainCounter(counter: *std.atomic.Value(u64)) u64 {
+    return counter.load(.monotonic);
+}
+
+// One parked chunk is one executor job, and the store's rows come back in the
+// order the unacked queue held them: a resumed session must see its tail in the
+// order it sent it.
+test "C11: a chunk leaves as one batch job and stores in queue order" {
+    const allocator = std.testing.allocator;
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    try tmp.dir.makePath("op");
+    const op_path = try tmp.dir.realpathAlloc(allocator, "op");
+    defer allocator.free(op_path);
+    var op_db = try op_backend.Backend.open(op_path, .{});
+    defer op_db.close();
+    var store = offline_store_mod.GenericOfflineStore(op_backend.Backend).init(&op_db, allocator);
+
+    var server: Server = undefined;
+    try server.initWithMaxSessions("localhost", "127.0.0.1", 0, allocator, 16);
+    defer server.deinit();
+    server.offline = &store;
+
+    var change_buf: [16]posix.Kevent = undefined;
+    var changes = ChangeListT.init(&change_buf);
+
+    var bufs: [SM_DRAIN_CHUNK][CHUNK_STANZA_MAX]u8 = undefined;
+    var stanzas: [SM_DRAIN_CHUNK][]const u8 = undefined;
+    try fillStanzaChunk(&stanzas, &bufs);
+    const detached = try makeDetachedWithStanzas(&server, 2, "alice", "alice@localhost/res", "990011223344556677889900aabbccdd", &stanzas);
+    destroySession(&server, 2, detached, &changes);
+
+    // One tick turns the whole chunk into a single submission: 32 stanzas,
+    // one job, 32 retained entries, and no commit on this thread.
+    const exec = &server.sm_drain_exec;
+    const stored0 = drainCounter(&delivery_queue_mod.sm_unacked_stored);
+    drainSmUnackedTick(&server);
+    try std.testing.expectEqual(@as(usize, 1), exec.pending());
+    const retained = exec.retainedEntries();
+    try std.testing.expectEqual(@as(usize, SM_DRAIN_CHUNK), retained);
+    const queued_early = try store.countMessages("alice@localhost");
+    try std.testing.expectEqual(@as(usize, 0), queued_early);
+
+    // The executor-side pump commits; the next loop iteration settles it.
+    _ = exec.pumpStore(1);
+    server.sm_drain_turn_credit = SM_DRAIN_CHUNK; // stands in for a loop iteration
+    drainSmUnackedTick(&server);
+
+    const stored_now = drainCounter(&delivery_queue_mod.sm_unacked_stored);
+    try std.testing.expectEqual(@as(u64, SM_DRAIN_CHUNK), stored_now - stored0);
+    try std.testing.expectEqual(@as(usize, 0), exec.retainedEntries());
+    try std.testing.expect(server.sm_drain_head == null);
+    const queued = try store.countMessages("alice@localhost");
+    try std.testing.expectEqual(@as(usize, SM_DRAIN_CHUNK), queued);
+
+    // Rows return in queue order, one sequence each, with their own payloads.
+    const ptrs = try store.getPointers("alice@localhost");
+    defer store.freePointers(ptrs);
+    try std.testing.expectEqual(@as(usize, SM_DRAIN_CHUNK), ptrs.len);
+    var id_buf: [16]u8 = undefined;
+    for (ptrs, 0..) |ptr, i| {
+        const want_id = try std.fmt.bufPrint(&id_buf, "mc{d}", .{i + 1});
+        try std.testing.expectEqualStrings(want_id, ptr.stanza_id);
+        try std.testing.expectEqual(@as(u64, i + 1), ptr.sequence);
+    }
+}
+
+// A recipient with less room than the chunk gets its leading entries stored and
+// the tail bounced: exactly one counted outcome per stanza, and no double count
+// where the quota ran out.
+test "C11: a partial offline quota stores the prefix and bounces the tail once" {
+    const allocator = std.testing.allocator;
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    try tmp.dir.makePath("op");
+    const op_path = try tmp.dir.realpathAlloc(allocator, "op");
+    defer allocator.free(op_path);
+    var op_db = try op_backend.Backend.open(op_path, .{});
+    defer op_db.close();
+    var store = offline_store_mod.GenericOfflineStore(op_backend.Backend).init(&op_db, allocator);
+
+    var sm = try SessionMap.init(allocator, 1, 0);
+    defer sm.deinit();
+
+    var server: Server = undefined;
+    try server.initWithMaxSessions("localhost", "127.0.0.1", 0, allocator, 16);
+    defer server.deinit();
+    server.offline = &store;
+    try server.configureSessionMap(&sm);
+
+    var change_buf: [16]posix.Kevent = undefined;
+    var changes = ChangeListT.init(&change_buf);
+
+    const bob = try makeAuthenticatedSession(&server, 3, "bob");
+    bob.stream.setBoundJid(xmpp_lib.Jid.parse("bob@localhost/res") catch null);
+    try sm.bind(0, server.sessionToken(3), "bob", "localhost", "res");
+    server.free_count -= 1;
+
+    // Fill alice's queue to the store's cap, then drop two rows so exactly two
+    // of the chunk fit. The cap is a store constant, so the fill loop finds it.
+    const alice = "alice@localhost";
+    const carol = "carol@localhost/res";
+    var filled: usize = 0;
+    while (true) {
+        const ok = try store.storeHeldPointer(alice, carol, "seed", 1000, "<message/>");
+        if (!ok) break;
+        filled += 1;
+    }
+    try std.testing.expect(filled > 2);
+    const seeds = try store.getPointers(alice);
+    defer store.freePointers(seeds);
+    try store.deletePointer(seeds[seeds.len - 1]);
+    try store.deletePointer(seeds[seeds.len - 2]);
+
+    var bufs: [SM_DRAIN_CHUNK][CHUNK_STANZA_MAX]u8 = undefined;
+    var stanzas: [SM_DRAIN_CHUNK][]const u8 = undefined;
+    try fillStanzaChunk(&stanzas, &bufs);
+    const detached = try makeDetachedWithStanzas(&server, 2, "alice", "alice@localhost/res", "aabb0011223344556677889900112233", &stanzas);
+
+    const stored0 = drainCounter(&delivery_queue_mod.sm_unacked_stored);
+    const refused0 = drainCounter(&delivery_queue_mod.sm_offline_refused);
+    const bounced0 = drainCounter(&delivery_queue_mod.sm_unacked_bounced);
+    const dropped0 = drainCounter(&delivery_queue_mod.sm_unacked_dropped);
+    const failed0 = drainCounter(&delivery_queue_mod.sm_unacked_bounce_failed);
+    destroySession(&server, 2, detached, &changes);
+    drainParkedFully(&server);
+
+    // Two stored, the rest bounced: the partition accounts for all 32 and
+    // nothing took a second outcome or dropped silently.
+    const stored_now = drainCounter(&delivery_queue_mod.sm_unacked_stored);
+    try std.testing.expectEqual(@as(u64, 2), stored_now - stored0);
+    const refused_now = drainCounter(&delivery_queue_mod.sm_offline_refused);
+    try std.testing.expectEqual(@as(u64, SM_DRAIN_CHUNK - 2), refused_now - refused0);
+    const bounced_now = drainCounter(&delivery_queue_mod.sm_unacked_bounced);
+    try std.testing.expectEqual(@as(u64, SM_DRAIN_CHUNK - 2), bounced_now - bounced0);
+    const dropped_now = drainCounter(&delivery_queue_mod.sm_unacked_dropped);
+    try std.testing.expectEqual(@as(u64, 0), dropped_now - dropped0);
+    const failed_now = drainCounter(&delivery_queue_mod.sm_unacked_bounce_failed);
+    try std.testing.expectEqual(@as(u64, 0), failed_now - failed0);
+
+    // The stored prefix is the chunk's leading pair, and the queue is back at
+    // its cap: the refused tail wrote no rows and consumed no sequences.
+    const queued = try store.countMessages(alice);
+    try std.testing.expectEqual(filled, queued);
+    const ptrs = try store.getPointers(alice);
+    defer store.freePointers(ptrs);
+    try std.testing.expectEqualStrings("mc1", ptrs[ptrs.len - 2].stanza_id);
+    try std.testing.expectEqualStrings("mc2", ptrs[ptrs.len - 1].stanza_id);
+
+    // Each stanza reached the sender's stream once: the two stored ids never,
+    // the 30 refused ids exactly once each.
+    const wire = bob.conn.pendingOutboxCopy(&outbox_peek_buf);
+    var id_buf: [16]u8 = undefined;
+    for (0..SM_DRAIN_CHUNK) |i| {
+        const needle = try std.fmt.bufPrint(&id_buf, "id='mc{d}'", .{i + 1});
+        const want: usize = if (i < 2) 0 else 1;
+        try std.testing.expectEqual(want, countOccurrences(wire, needle));
+    }
+
+    bob.sm_resume_enabled = false;
+    destroySession(&server, 3, bob, &changes);
+}
+
+// A store error inside the batch settles as "nothing stored": every entry
+// bounces, the recipient gains no rows, and no stanza vanishes uncounted.
+test "C11: a chunk the store cannot commit bounces every entry and stores none" {
+    const allocator = std.testing.allocator;
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    try tmp.dir.makePath("op");
+    const op_path = try tmp.dir.realpathAlloc(allocator, "op");
+    defer allocator.free(op_path);
+    var op_db = try op_backend.Backend.open(op_path, .{});
+    defer op_db.close();
+    var store = offline_store_mod.GenericOfflineStore(op_backend.Backend).init(&op_db, allocator);
+
+    var sm = try SessionMap.init(allocator, 1, 0);
+    defer sm.deinit();
+
+    var server: Server = undefined;
+    try server.initWithMaxSessions("localhost", "127.0.0.1", 0, allocator, 16);
+    defer server.deinit();
+    server.offline = &store;
+    try server.configureSessionMap(&sm);
+
+    var change_buf: [16]posix.Kevent = undefined;
+    var changes = ChangeListT.init(&change_buf);
+
+    const bob = try makeAuthenticatedSession(&server, 3, "bob");
+    bob.stream.setBoundJid(xmpp_lib.Jid.parse("bob@localhost/res") catch null);
+    try sm.bind(0, server.sessionToken(3), "bob", "localhost", "res");
+    server.free_count -= 1;
+
+    var bufs: [SM_DRAIN_CHUNK][CHUNK_STANZA_MAX]u8 = undefined;
+    var stanzas: [SM_DRAIN_CHUNK][]const u8 = undefined;
+    try fillStanzaChunk(&stanzas, &bufs);
+    const detached = try makeDetachedWithStanzas(&server, 2, "alice", "alice@localhost/res", "bbcc1122334455667788990011223344", &stanzas);
+    destroySession(&server, 2, detached, &changes);
+
+    const exec = &server.sm_drain_exec;
+    drainSmUnackedTick(&server);
+    try std.testing.expectEqual(@as(usize, 1), exec.pending());
+
+    // The quota read fails, so the batch never opens and reports none stored.
+    store.test_fail_counts = 1;
+    _ = exec.pumpStore(1);
+
+    const stored0 = drainCounter(&delivery_queue_mod.sm_unacked_stored);
+    const refused0 = drainCounter(&delivery_queue_mod.sm_offline_refused);
+    const bounced0 = drainCounter(&delivery_queue_mod.sm_unacked_bounced);
+    const dropped0 = drainCounter(&delivery_queue_mod.sm_unacked_dropped);
+    server.sm_drain_turn_credit = SM_DRAIN_CHUNK; // stands in for a loop iteration
+    drainSmUnackedTick(&server);
+
+    const stored_now = drainCounter(&delivery_queue_mod.sm_unacked_stored);
+    try std.testing.expectEqual(@as(u64, 0), stored_now - stored0);
+    const refused_now = drainCounter(&delivery_queue_mod.sm_offline_refused);
+    try std.testing.expectEqual(@as(u64, SM_DRAIN_CHUNK), refused_now - refused0);
+    const bounced_now = drainCounter(&delivery_queue_mod.sm_unacked_bounced);
+    try std.testing.expectEqual(@as(u64, SM_DRAIN_CHUNK), bounced_now - bounced0);
+    const dropped_now = drainCounter(&delivery_queue_mod.sm_unacked_dropped);
+    try std.testing.expectEqual(@as(u64, 0), dropped_now - dropped0);
+    const queued = try store.countMessages("alice@localhost");
+    try std.testing.expectEqual(@as(usize, 0), queued);
+    try std.testing.expectEqual(@as(usize, 0), exec.retainedEntries());
+
+    // Every id reached the sender exactly once: a failed commit is a counted
+    // bounce, never a silent loss.
+    const wire = bob.conn.pendingOutboxCopy(&outbox_peek_buf);
+    var id_buf: [16]u8 = undefined;
+    for (0..SM_DRAIN_CHUNK) |i| {
+        const needle = try std.fmt.bufPrint(&id_buf, "id='mc{d}'", .{i + 1});
+        try std.testing.expectEqual(@as(usize, 1), countOccurrences(wire, needle));
+    }
+
+    bob.sm_resume_enabled = false;
+    destroySession(&server, 3, bob, &changes);
+}
+
+// A submitted chunk outlives its parked node: retirement frees the queue while
+// the job holds the only reference to each stanza. Worker teardown must drop
+// every one of them, which the leak-checking test allocator verifies by failing
+// this test if a reference survives.
+test "C11: teardown with a chunk still in flight releases every entry" {
+    const allocator = std.testing.allocator;
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    try tmp.dir.makePath("op");
+    const op_path = try tmp.dir.realpathAlloc(allocator, "op");
+    defer allocator.free(op_path);
+    var op_db = try op_backend.Backend.open(op_path, .{});
+    defer op_db.close();
+    var store = offline_store_mod.GenericOfflineStore(op_backend.Backend).init(&op_db, allocator);
+
+    var server: Server = undefined;
+    try server.initWithMaxSessions("localhost", "127.0.0.1", 0, allocator, 16);
+    server.offline = &store;
+
+    var change_buf: [16]posix.Kevent = undefined;
+    var changes = ChangeListT.init(&change_buf);
+
+    var bufs: [SM_DRAIN_CHUNK][CHUNK_STANZA_MAX]u8 = undefined;
+    var stanzas: [SM_DRAIN_CHUNK][]const u8 = undefined;
+    try fillStanzaChunk(&stanzas, &bufs);
+    const detached = try makeDetachedWithStanzas(&server, 2, "alice", "alice@localhost/res", "ccdd2233445566778899001122334455", &stanzas);
+    destroySession(&server, 2, detached, &changes);
+
+    const exec = &server.sm_drain_exec;
+    drainSmUnackedTick(&server);
+    try std.testing.expectEqual(@as(usize, 1), exec.pending());
+    const retained = exec.retainedEntries();
+    try std.testing.expectEqual(@as(usize, SM_DRAIN_CHUNK), retained);
+    // The turn's credit is spent, so the node is still parked on an empty
+    // queue: the chunk holds the last reference to all 32 stanzas.
+    try std.testing.expect(server.sm_drain_head != null);
+    try std.testing.expectEqual(@as(u64, 0), server.sm_drain_parked_bytes);
+
+    // No pump: the job is still queued when the worker tears the server down,
+    // and nothing was committed on the way out.
+    server.deinit();
+    const queued = try store.countMessages("alice@localhost");
+    try std.testing.expectEqual(@as(usize, 0), queued);
 }
 
 test "C11: parked drains bound nodes and bytes; overflow drains inline counted" {
