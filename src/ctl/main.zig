@@ -528,13 +528,16 @@ pub fn main() !void {
 
 /// `xmppctl oidc-links` row printer: one tab-separated line per binding,
 /// streamed straight to `out`. No fixed line buffer, so a stored row wider
-/// than any staging buffer is still listed instead of silently dropped.
+/// than any staging buffer is still listed instead of silently dropped. A
+/// cursor that died mid-listing fails the command rather than presenting a
+/// truncated audit listing as the whole truth.
 fn printOidcBindings(it: anytype, out: *std.Io.Writer) !void {
     while (try it.next()) |b| {
         try out.print("{s}\t{s}\t{s}\t{s}\t{d}\n", .{
             b.localpart, b.iss, b.sub, @tagName(b.source), b.bound_at,
         });
     }
+    try it.check();
 }
 
 /// Owner set for oidc-unclaimed: deduped localparts drawn from account
@@ -1669,6 +1672,43 @@ test "oidc-links lists a binding row wider than any fixed line buffer" {
     try printOidcBindings(&it, &out);
     const want = lp ++ "\t" ++ iss ++ "\t" ++ sub ++ "\toperator\t1763000000\n";
     try std.testing.expectEqualStrings(want, out.buffered());
+}
+
+/// Iterator stand-in for the bindings listing: serves one row and then ends the way a
+/// dead cursor does, null at next() with the fault waiting at check(). That is the
+/// shape a corrupt block gives a real backend.
+const FaultingBindings = struct {
+    served: usize = 0,
+    const Row = oidc_ids.Store(backend_mod.MemoryBackend).Binding;
+
+    pub fn next(self: *FaultingBindings) !?Row {
+        self.served += 1;
+        if (self.served > 1) return null;
+        return .{
+            .iss = "https://idp.example",
+            .sub = "sub-1",
+            .localpart = "alice",
+            .source = .operator,
+            .bound_at = 1_763_000_000,
+        };
+    }
+
+    pub fn check(_: *FaultingBindings) !void {
+        return error.ScanFault;
+    }
+
+    pub fn deinit(_: *FaultingBindings) void {}
+};
+
+test "oidc-links fails the listing when the scan ended on a fault" {
+    // Goal: the audit listing is evidence, so a truncated one must not exit 0.
+    // Method: an iterator that stops after one row and reports the fault at check();
+    // the rows it did read are still printed, and the fault is what fails the command.
+    var it = FaultingBindings{};
+    var out_buf: [4096]u8 = undefined;
+    var out: std.Io.Writer = .fixed(&out_buf);
+    try std.testing.expectError(error.ScanFault, printOidcBindings(&it, &out));
+    try std.testing.expectEqualStrings("alice\thttps://idp.example\tsub-1\toperator\t1763000000\n", out.buffered());
 }
 
 /// Test double: iterator() fails when fail_open is set; otherwise next() serves
