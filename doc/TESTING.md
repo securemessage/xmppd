@@ -169,6 +169,34 @@ e2e-chat all pass, e2e-mam 7/7, e2e-subscription 29/29. Post-T177:
 e2e-sm-resume 29/29 (4 consecutive runs, cross-worker handoffs of 1–5
 stanzas observed in all directions across workers).
 
+### Archive coexistence lane
+
+The auth daemon and the core are separate processes over one db tree, and the
+auth startup probe must read `{db}/archive` without taking its write lock or
+creating it. If it does, `xmppd-core` exits on `error.StorageOpenFailed` and the
+supervisor restart-loops it. `test/integration/oidc-archive-coexistence.sh`
+starts the two daemons against a throwaway db in a mktemp dir (never `/tmp`;
+`TMPDIR` selects the scratch root) and runs four scenarios: `existing_archive`,
+`fresh_install`, `core_restart`, `claim_blocked`.
+
+```sh
+zig build
+sh test/integration/oidc-archive-coexistence.sh                 # all scenarios
+sh test/integration/oidc-archive-coexistence.sh fresh_install    # one scenario
+sh test/integration/oidc-archive-coexistence.sh -b /path/to/baseline/bin
+```
+
+Notes:
+
+- `-b`/`XMPPD_BINDIR` points the lane at any build's bin dir, so the same script
+  proves a baseline binary fails: at 7e78ada the first three scenarios report
+  `core exited on archive/LOCK held by the auth probe`, and `fresh_install`
+  instead reports the probe provisioning `{db}/archive`.
+- `claim_blocked` needs a mock IdP login client (`XMPPD_OIDC_LOGIN_HELPER`) and
+  the phase-2 claim probe, so it reports SKIP. Set `XMPP_REQUIRE_ALL=1` to make a
+  SKIP fatal once the helper exists.
+- Exit code is 0 when no scenario failed; the summary line prints the counts.
+
 ## Interop (SINT)
 
 `smack-sint-server-extensions` follows DNS SRV records (`dnsResolver=javax`).
