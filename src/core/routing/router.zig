@@ -516,7 +516,7 @@ pub fn dispatchStanza(server: *Server, session: *Session, changes: *ChangeList) 
                 if (target_session.conn.isClosed()) {
                     noteDrop("connection {d} could not queue stanza for {s}: ConnectionClosed", .{ tid, ctx.to_str });
                 } else if (sent_data.len <= target_session.conn.outbox.spill_limit) {
-                    target_session.sm_overflow = true;
+                    target_session.markOverflow();
                     noteDrop("connection {d} outbound buffer full for {s}; marking the session for overflow teardown", .{ tid, ctx.to_str });
                 } else {
                     _ = delivery_queue_mod.oversize_queue_drops.fetchAdd(1, .monotonic);
