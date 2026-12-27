@@ -78,7 +78,10 @@ pub const RocksDbBackend = struct {
     ///   off, so a missing store is `error.FileNotFound` and a namespace that
     ///   was never created stays absent.
     /// - writable with `create = true`: creates the database and the canonical
-    ///   column families.
+    ///   column families. Store files with no CURRENT are refused here as they are
+    ///   for a no-create open: writing a fresh store over them would replace a
+    ///   damaged archive with an empty one and drop the table files a restore can
+    ///   still read.
     ///
     /// `max_namespaces` and `map_size` are LMDB knobs and unused here;
     /// MAX_COLUMN_FAMILIES bounds the column families this backend can hold.
@@ -92,18 +95,19 @@ pub const RocksDbBackend = struct {
 
         const read_only = opts.read_only;
         const can_create_cfs = opts.create and !read_only;
-        // Requiring the store before the first RocksDB call is what keeps a
+        // Classifying the path before the first RocksDB call is what keeps a
         // no-create open from creating the directory, the database, a column
-        // family or a LOCK file.
-        if (!can_create_cfs) {
-            switch (try storeState(path_z[0..path.len])) {
-                .present => {},
-                .missing => return error.FileNotFound,
-                // Files without CURRENT mean a store that was half restored;
-                // reading it as empty would answer "no data" for an account
-                // whose archive rows are on disk.
-                .damaged => return error.RocksDbDamaged,
-            }
+        // family or a LOCK file, and what keeps a create open from writing a fresh
+        // store over a half-restored one.
+        switch (try storeState(path_z[0..path.len])) {
+            .present => {},
+            .missing => {
+                if (!can_create_cfs) return error.FileNotFound;
+            },
+            // Files without CURRENT mean a store that was half restored; reading it
+            // as empty would answer "no data" for an account whose archive rows are
+            // on disk, and creating over it loses those files.
+            .damaged => return error.RocksDbDamaged,
         }
 
         const options = try makeOptions(can_create_cfs, read_only);
@@ -2010,6 +2014,15 @@ const stored_message_body =
     \\payload payload payload payload payload payload payload payload payload</message>
 ;
 
+fn countSst(dir: *std.fs.Dir) !usize {
+    var it = dir.iterate();
+    var n: usize = 0;
+    while (try it.next()) |entry| {
+        if (std.mem.endsWith(u8, entry.name, ".sst")) n += 1;
+    }
+    return n;
+}
+
 const table_break = enum { head, middle };
 
 /// Damage a data block in every table file: at the head, where a scan faults before it
@@ -2099,6 +2112,39 @@ test "RocksDbBackend: a scan that read rows still reports a later block fault" {
     try std.testing.expect(partial.rows > 0);
     try std.testing.expect(partial.rows < 400);
     try std.testing.expectEqual(@as(?anyerror, error.RocksDbReadFailed), partial.fault);
+}
+
+test "RocksDbBackend: a create open refuses a damaged store and keeps its table files" {
+    // Goal: the core opens its archive with create = true, so that open must not
+    // turn a half-restored store into an empty database. Left to itself RocksDB
+    // writes a fresh CURRENT and drops the table files it no longer references,
+    // which is message data a restore could still recover. Method: seed a store
+    // whose rows live in a table file, delete CURRENT and the WAL, then open it
+    // with create = true.
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    var path_buf: [160]u8 = undefined;
+    const path = try testStoreDir(&tmp, &path_buf);
+    try seedStoredMessages(path);
+
+    var dir = try tmp.dir.openDir("db", .{ .iterate = true });
+    defer dir.close();
+    const tables = try countSst(&dir);
+    try std.testing.expect(tables > 0);
+    try dir.deleteFile("CURRENT");
+    // The WAL goes too: with it present RocksDB recovers the store on its own. The
+    // case here is a restore that lost CURRENT and left the table behind.
+    var it = dir.iterate();
+    while (try it.next()) |entry| {
+        if (std.mem.endsWith(u8, entry.name, ".log")) try dir.deleteFile(entry.name);
+    }
+
+    try std.testing.expectError(error.RocksDbDamaged, RocksDbBackend.open(path, .{ .create = true }));
+
+    // The refused open wrote nothing: the table files a restore needs are all there
+    // and no new CURRENT appeared.
+    try std.testing.expectEqual(tables, try countSst(&dir));
+    try std.testing.expectError(error.FileNotFound, dir.access("CURRENT", .{}));
 }
 
 test "RocksDbBackend: stable open retries a crossed flush and returns the row" {
