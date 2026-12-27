@@ -2469,6 +2469,10 @@ pub fn build(b: *std.Build) void {
     const test_user_store_step = b.step("test-user-store", "Run only the generic user store tests");
     const test_invite_store_step = b.step("test-invite-store", "Run only the invite store tests");
     const test_sqlite_backend_step = b.step("test-sqlite-backend", "Run only the SQLite backend tests");
+    const test_rocksdb_backend_step = b.step("test-rocksdb-backend", "Run only the RocksDB backend tests");
+    test_rocksdb_backend_step.dependOn(&run_rocksdb_backend_tests.step);
+    const test_ctl_step = b.step("test-ctl", "Run only the xmppctl tests");
+    test_ctl_step.dependOn(&run_ctl_tests.step);
     const test_auth_lanes_step = b.step("test-auth-lanes", "Run only the auth lane runner tests");
     const test_crypto_pool_step = b.step("test-crypto-pool", "Run only the auth crypto pool tests");
     const test_auth_oidc_step = b.step("test-auth-oidc", "Run only the OIDC auth daemon tests");

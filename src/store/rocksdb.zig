@@ -24,7 +24,16 @@ pub const RocksDbBackend = struct {
     db: *c.rocksdb_t,
     options: *c.rocksdb_options_t,
     read_opts: *c.rocksdb_readoptions_t,
-    write_opts: *c.rocksdb_writeoptions_t,
+    /// Write options exist only for a writable open. Null means every write
+    /// path must refuse, and close() must not destroy a handle never made.
+    write_opts: ?*c.rocksdb_writeoptions_t,
+    /// Set from OpenOptions.read_only. A read-only open takes no LOCK file,
+    /// so it coexists with the daemon that holds the store writable.
+    read_only: bool,
+    /// Set from OpenOptions.create on a writable open. It gates canonical
+    /// column family creation at open() and lazy creation on first use; a
+    /// false value means this open never adds a column family.
+    can_create_cfs: bool,
     cf_cache: [MAX_COLUMN_FAMILIES]CfCacheEntry,
     cf_count: u32,
     path_buf: [4096]u8,
@@ -50,15 +59,50 @@ pub const RocksDbBackend = struct {
         backend.assertBackend(RocksDbBackend);
     }
 
+    /// Open a store, honoring `opts.read_only` and `opts.create`.
+    ///
+    /// - read-only: RocksDB takes no LOCK file and replays the live WAL, so
+    ///   writes the holding process has not flushed into a table are visible.
+    ///   Nothing is created; a store that is not there is `error.FileNotFound`.
+    /// - writable with `create = false`: read-write, but the create flags stay
+    ///   off, so a missing store is `error.FileNotFound` and a namespace that
+    ///   was never created stays absent.
+    /// - writable with `create = true`: creates the database and the canonical
+    ///   column families.
+    ///
+    /// `max_namespaces` and `map_size` are LMDB knobs and unused here;
+    /// MAX_COLUMN_FAMILIES bounds the column families this backend can hold.
     pub fn open(path: []const u8, opts: backend.OpenOptions) !RocksDbBackend {
-        _ = opts;
-
         if (path.len >= 4096) return error.NameTooLong;
 
+        var path_z: [4096]u8 = undefined;
+        @memcpy(path_z[0..path.len], path);
+        path_z[path.len] = 0;
+        const path_c: [*:0]const u8 = @ptrCast(path_z[0..path.len :0]);
+
+        const read_only = opts.read_only;
+        const can_create_cfs = opts.create and !read_only;
+        // Requiring the store before the first RocksDB call is what keeps a
+        // no-create open from creating the directory, the database, a column
+        // family or a LOCK file.
+        if (!can_create_cfs) {
+            if (!try storeExists(path_z[0..path.len])) return error.FileNotFound;
+        }
+
+        const options = try makeOptions(can_create_cfs, read_only);
+        if (can_create_cfs) return openCreate(path, path_c, options);
+        return openExisting(path, path_c, options, read_only);
+    }
+
+    /// Options for one open. The create flags stay off unless this open may add
+    /// column families, and the write tuning only applies to a writer.
+    fn makeOptions(can_create_cfs: bool, read_only: bool) !*c.rocksdb_options_t {
         const options = c.rocksdb_options_create() orelse return error.OutOfMemory;
-        c.rocksdb_options_set_create_if_missing(options, 1);
-        c.rocksdb_options_set_create_missing_column_families(options, 1);
+        const create: u8 = @intFromBool(can_create_cfs);
+        c.rocksdb_options_set_create_if_missing(options, create);
+        c.rocksdb_options_set_create_missing_column_families(options, create);
         c.rocksdb_options_set_compression(options, c.rocksdb_lz4_compression);
+        if (read_only) return options;
 
         // Write performance tuning: reduce compaction stall impact on the event loop.
         // - 4 write buffers (default 2): more runway before L0 flush is forced
@@ -71,165 +115,299 @@ pub const RocksDbBackend = struct {
         c.rocksdb_options_set_write_buffer_size(options, 128 * 1024 * 1024);
         c.rocksdb_options_set_max_background_jobs(options, 4);
         c.rocksdb_options_set_bytes_per_sync(options, 1024 * 1024);
+        return options;
+    }
 
-        var path_z: [4096]u8 = undefined;
-        @memcpy(path_z[0..path.len], path);
-        path_z[path.len] = 0;
+    /// True when `dir_path` already holds an initialized RocksDB store: the
+    /// directory is there and CURRENT names a manifest. A missing path or a
+    /// path that is not a directory means no store; any other fault propagates,
+    /// because a fault is not emptiness.
+    fn storeExists(dir_path: []const u8) !bool {
+        var dir = std.fs.cwd().openDir(dir_path, .{}) catch |err| switch (err) {
+            error.FileNotFound, error.NotDir => return false,
+            else => return err,
+        };
+        defer dir.close();
+        dir.access("CURRENT", .{}) catch |err| switch (err) {
+            error.FileNotFound => return false,
+            else => return err,
+        };
+        return true;
+    }
 
-        // Try to list existing column families
-        var cf_count: usize = 0;
+    /// Column families RocksDB reported for a store. The name list belongs to
+    /// the C layer until destroy() runs.
+    const CfList = struct {
+        ptr: [*c][*c]u8,
+        len: usize,
+
+        fn names(self: CfList) []const [*c]u8 {
+            return self.ptr[0..self.len];
+        }
+
+        fn destroy(self: CfList) void {
+            c.rocksdb_list_column_families_destroy(self.ptr, @intCast(self.len));
+        }
+    };
+
+    /// Existing column family names, or null when the path cannot be listed.
+    /// A no-create open only asks after CURRENT proved the store exists, so a
+    /// null result there is a real fault rather than a fresh path.
+    fn listCfs(options: *c.rocksdb_options_t, path_c: [*:0]const u8) ?CfList {
+        var count: usize = 0;
         var err: [*c]u8 = null;
-
-        const cf_names = c.rocksdb_list_column_families(
-            options,
-            @ptrCast(path_z[0..path.len :0]),
-            &cf_count,
-            &err,
-        );
-
-        // If DB doesn't exist yet, open with just default CF
-        if (err != null or cf_names == null) {
+        const ptr = c.rocksdb_list_column_families(options, path_c, &count, &err) orelse {
             if (err != null) c.rocksdb_free(@ptrCast(err));
-            err = null;
-
-            const db = c.rocksdb_open(
-                options,
-                @ptrCast(path_z[0..path.len :0]),
-                &err,
-            ) orelse {
-                if (err != null) {
-                    log.err("rocksdb_open: {s}", .{std.mem.span(err)});
-                    c.rocksdb_free(@ptrCast(err));
-                }
-                c.rocksdb_options_destroy(options);
-                return error.RocksDbOpenFailed;
-            };
-
-            var self = RocksDbBackend{
-                .db = db,
-                .options = options,
-                .read_opts = c.rocksdb_readoptions_create() orelse {
-                    c.rocksdb_close(db);
-                    c.rocksdb_options_destroy(options);
-                    return error.OutOfMemory;
-                },
-                .write_opts = c.rocksdb_writeoptions_create() orelse {
-                    c.rocksdb_close(db);
-                    c.rocksdb_options_destroy(options);
-                    return error.OutOfMemory;
-                },
-                .cf_cache = undefined,
-                .cf_count = 0,
-                .path_buf = undefined,
-                .path_len = path.len,
-            };
-            @memcpy(self.path_buf[0..path.len], path);
-            try self.ensureCanonicalCfs();
-            return self;
+            return null;
+        };
+        if (err != null) {
+            c.rocksdb_free(@ptrCast(err));
+            c.rocksdb_list_column_families_destroy(ptr, @intCast(count));
+            return null;
         }
+        return .{ .ptr = ptr, .len = count };
+    }
 
-        // Open with all existing column families
-        const num_cfs = @min(cf_count, MAX_COLUMN_FAMILIES);
-        var cf_opts_arr: [MAX_COLUMN_FAMILIES]*c.rocksdb_options_t = undefined;
-        var cf_handles_arr: [MAX_COLUMN_FAMILIES]?*c.rocksdb_column_family_handle_t = undefined;
-        var cf_names_z: [MAX_COLUMN_FAMILIES][*c]const u8 = undefined;
-
-        for (0..num_cfs) |i| {
-            cf_opts_arr[i] = options;
-            cf_names_z[i] = @ptrCast(cf_names[i]);
+    /// Open a store that already exists, read-only or read-write with creation
+    /// refused. RocksDB needs every existing family listed, so all of them are
+    /// opened and cached and no canonical family is created.
+    fn openExisting(
+        path: []const u8,
+        path_c: [*:0]const u8,
+        options: *c.rocksdb_options_t,
+        read_only: bool,
+    ) !RocksDbBackend {
+        const listed = listCfs(options, path_c) orelse {
+            c.rocksdb_options_destroy(options);
+            return error.RocksDbOpenFailed;
+        };
+        defer listed.destroy();
+        if (listed.len > MAX_COLUMN_FAMILIES) {
+            c.rocksdb_options_destroy(options);
+            return error.TooManyColumnFamilies;
         }
+        return openAllCfs(path, path_c, options, listed, read_only, false);
+    }
 
-        const db = c.rocksdb_open_column_families(
-            options,
-            @ptrCast(path_z[0..path.len :0]),
-            @intCast(num_cfs),
-            @ptrCast(&cf_names_z),
-            @ptrCast(&cf_opts_arr),
-            @ptrCast(&cf_handles_arr),
-            &err,
-        ) orelse {
+    /// Writable create open. An existing store opens with the families it
+    /// already has; a path that is not a store yet is created with the default
+    /// family. Both then get the canonical families.
+    fn openCreate(
+        path: []const u8,
+        path_c: [*:0]const u8,
+        options: *c.rocksdb_options_t,
+    ) !RocksDbBackend {
+        const listed = listCfs(options, path_c) orelse return openFresh(path, path_c, options);
+        defer listed.destroy();
+        if (listed.len > MAX_COLUMN_FAMILIES) {
+            c.rocksdb_options_destroy(options);
+            return error.TooManyColumnFamilies;
+        }
+        var self = try openAllCfs(path, path_c, options, listed, false, true);
+        errdefer self.close();
+        try self.ensureCanonicalCfs();
+        return self;
+    }
+
+    /// First open of a path that is not a store yet: create the database with
+    /// only the default family, then add the canonical families.
+    fn openFresh(
+        path: []const u8,
+        path_c: [*:0]const u8,
+        options: *c.rocksdb_options_t,
+    ) !RocksDbBackend {
+        const io = try IoOptions.create(false, options);
+
+        var err: [*c]u8 = null;
+        const db = c.rocksdb_open(options, path_c, &err) orelse {
             if (err != null) {
-                log.err("rocksdb_open_column_families: {s}", .{std.mem.span(err)});
+                log.err("rocksdb_open: {s}", .{std.mem.span(err)});
                 c.rocksdb_free(@ptrCast(err));
             }
-            c.rocksdb_options_destroy(options);
-            c.rocksdb_list_column_families_destroy(cf_names, cf_count);
+            // The backend does not own the option objects yet, so this call
+            // still cleans them up itself.
+            io.destroy(options);
             return error.RocksDbOpenFailed;
         };
 
         var self = RocksDbBackend{
             .db = db,
             .options = options,
-            .read_opts = c.rocksdb_readoptions_create() orelse {
-                c.rocksdb_close(db);
-                c.rocksdb_options_destroy(options);
-                c.rocksdb_list_column_families_destroy(cf_names, cf_count);
-                return error.OutOfMemory;
-            },
-            .write_opts = c.rocksdb_writeoptions_create() orelse {
-                c.rocksdb_close(db);
-                c.rocksdb_options_destroy(options);
-                c.rocksdb_list_column_families_destroy(cf_names, cf_count);
-                return error.OutOfMemory;
-            },
+            .read_opts = io.read,
+            .write_opts = io.write,
+            .read_only = false,
+            .can_create_cfs = true,
             .cf_cache = undefined,
             .cf_count = 0,
             .path_buf = undefined,
             .path_len = path.len,
         };
         @memcpy(self.path_buf[0..path.len], path);
-
-        // Cache non-default column family handles
-        for (0..num_cfs) |i| {
-            const name_ptr: [*:0]const u8 = @ptrCast(cf_names[i]);
-            const name_len = std.mem.len(name_ptr);
-            const name = name_ptr[0..name_len];
-
-            // Skip "default" CF — we don't use it for namespaced data
-            if (std.mem.eql(u8, name, "default")) {
-                if (cf_handles_arr[i]) |h| {
-                    c.rocksdb_column_family_handle_destroy(h);
-                }
-                continue;
-            }
-
-            if (self.cf_count < MAX_COLUMN_FAMILIES) {
-                var entry = &self.cf_cache[self.cf_count];
-                const copy_len = @min(name_len, 64);
-                @memcpy(entry.name_buf[0..copy_len], name[0..copy_len]);
-                entry.name_len = @intCast(copy_len);
-                entry.handle = cf_handles_arr[i].?;
-                self.cf_count += 1;
-            } else {
-                if (cf_handles_arr[i]) |h| {
-                    c.rocksdb_column_family_handle_destroy(h);
-                }
-            }
-        }
-
-        c.rocksdb_list_column_families_destroy(cf_names, cf_count);
+        errdefer self.close();
         try self.ensureCanonicalCfs();
         return self;
     }
 
+    /// The per-operation option objects a backend holds: reads always, writes
+    /// only when the open is writable.
+    const IoOptions = struct {
+        read: *c.rocksdb_readoptions_t,
+        write: ?*c.rocksdb_writeoptions_t,
+
+        /// Create the read options, plus write options for a writable open. The
+        /// database options are released here on failure, so a caller that has
+        /// not taken ownership yet has nothing left to clean up.
+        fn create(read_only: bool, db_options: *c.rocksdb_options_t) !IoOptions {
+            const read = c.rocksdb_readoptions_create() orelse {
+                c.rocksdb_options_destroy(db_options);
+                return error.OutOfMemory;
+            };
+            if (read_only) return .{ .read = read, .write = null };
+            const write = c.rocksdb_writeoptions_create() orelse {
+                c.rocksdb_readoptions_destroy(read);
+                c.rocksdb_options_destroy(db_options);
+                return error.OutOfMemory;
+            };
+            return .{ .read = read, .write = write };
+        }
+
+        /// Release both option sets and the database options the open handed out.
+        fn destroy(self: IoOptions, db_options: *c.rocksdb_options_t) void {
+            c.rocksdb_readoptions_destroy(self.read);
+            if (self.write) |wo| c.rocksdb_writeoptions_destroy(wo);
+            c.rocksdb_options_destroy(db_options);
+        }
+    };
+
+    /// Open every existing column family in one call and cache the non-default
+    /// handles. `read_only` selects the entry point that takes no LOCK file and
+    /// replays the live WAL; `can_create_cfs` records whether this backend may
+    /// add a family later.
+    fn openAllCfs(
+        path: []const u8,
+        path_c: [*:0]const u8,
+        options: *c.rocksdb_options_t,
+        listed: CfList,
+        read_only: bool,
+        can_create_cfs: bool,
+    ) !RocksDbBackend {
+        const io = try IoOptions.create(read_only, options);
+        errdefer io.destroy(options);
+
+        var cf_opts: [MAX_COLUMN_FAMILIES]*c.rocksdb_options_t = undefined;
+        var cf_ptrs: [MAX_COLUMN_FAMILIES][*c]const u8 = undefined;
+        var cf_handles: [MAX_COLUMN_FAMILIES]?*c.rocksdb_column_family_handle_t = undefined;
+        for (listed.names(), 0..) |name_ptr, i| {
+            cf_opts[i] = options;
+            cf_ptrs[i] = @ptrCast(name_ptr);
+        }
+
+        var err: [*c]u8 = null;
+        const db = if (read_only)
+            c.rocksdb_open_for_read_only_column_families(
+                options,
+                path_c,
+                @intCast(listed.len),
+                @ptrCast(&cf_ptrs),
+                @ptrCast(&cf_opts),
+                @ptrCast(&cf_handles),
+                0,
+                &err,
+            )
+        else
+            c.rocksdb_open_column_families(
+                options,
+                path_c,
+                @intCast(listed.len),
+                @ptrCast(&cf_ptrs),
+                @ptrCast(&cf_opts),
+                @ptrCast(&cf_handles),
+                &err,
+            );
+        const opened = db orelse {
+            const tag = if (read_only)
+                "rocksdb_open_for_read_only_column_families"
+            else
+                "rocksdb_open_column_families";
+            if (err != null) {
+                log.err("{s}: {s}", .{ tag, std.mem.span(err) });
+                c.rocksdb_free(@ptrCast(err));
+            }
+            return error.RocksDbOpenFailed;
+        };
+
+        var self = RocksDbBackend{
+            .db = opened,
+            .options = options,
+            .read_opts = io.read,
+            .write_opts = io.write,
+            .read_only = read_only,
+            .can_create_cfs = can_create_cfs,
+            .cf_cache = undefined,
+            .cf_count = 0,
+            .path_buf = undefined,
+            .path_len = path.len,
+        };
+        @memcpy(self.path_buf[0..path.len], path);
+        self.cacheCfs(listed.names(), cf_handles[0..listed.len]);
+        return self;
+    }
+
+    /// Cache the non-default family handles the open returned. The default
+    /// family holds no namespaced data and its handle belongs to the DB, so it
+    /// is left alone; any other handle that cannot be cached is released rather
+    /// than leaked.
+    fn cacheCfs(
+        self: *RocksDbBackend,
+        names: []const [*c]u8,
+        handles: []?*c.rocksdb_column_family_handle_t,
+    ) void {
+        for (names, handles) |name_ptr, maybe_handle| {
+            const name: [*:0]const u8 = @ptrCast(name_ptr);
+            const span = std.mem.span(name);
+            if (std.mem.eql(u8, span, "default")) continue;
+            if (maybe_handle == null or self.cf_count >= MAX_COLUMN_FAMILIES) {
+                if (maybe_handle) |h| c.rocksdb_column_family_handle_destroy(h);
+                continue;
+            }
+            const entry = &self.cf_cache[self.cf_count];
+            const copy_len = @min(span.len, entry.name_buf.len);
+            @memcpy(entry.name_buf[0..copy_len], span[0..copy_len]);
+            entry.name_len = @intCast(copy_len);
+            entry.handle = maybe_handle.?;
+            self.cf_count += 1;
+        }
+    }
+
     /// Canonical namespaces exist as column families from day one (S9), so
-    /// workers never race lazy creation on the cf cache.
+    /// workers never race lazy creation on the cf cache. Only a create open
+    /// calls this: a no-create open leaves an absent family absent, and reads
+    /// of it report no data.
     fn ensureCanonicalCfs(self: *RocksDbBackend) !void {
-        for (backend.canonical_namespaces) |ns| _ = try self.getOrCreateCf(ns);
+        for (backend.canonical_namespaces) |ns| _ = try self.cfForWrite(ns);
     }
 
     pub fn close(self: *RocksDbBackend) void {
         for (self.cf_cache[0..self.cf_count]) |entry| {
             c.rocksdb_column_family_handle_destroy(entry.handle);
         }
+        self.cf_count = 0;
         c.rocksdb_readoptions_destroy(self.read_opts);
-        c.rocksdb_writeoptions_destroy(self.write_opts);
+        if (self.write_opts) |wo| c.rocksdb_writeoptions_destroy(wo);
         c.rocksdb_close(self.db);
         c.rocksdb_options_destroy(self.options);
     }
 
+    /// Write options, or `error.RocksDbReadOnly`. A read-only open allocates no
+    /// write options, so this is the single gate every write path passes.
+    fn writeOptions(self: *RocksDbBackend) !*c.rocksdb_writeoptions_t {
+        return self.write_opts orelse error.RocksDbReadOnly;
+    }
+
     pub fn get(self: *RocksDbBackend, allocator: std.mem.Allocator, ns: []const u8, key: []const u8) !?[]u8 {
-        const cf = try self.getOrCreateCf(ns);
+        // A namespace this open may not create reads as no data, not as a
+        // fault: a fresh install simply has nothing stored yet.
+        const cf = try self.cfForRead(ns) orelse return null;
         var val_len: usize = 0;
         var err: [*c]u8 = null;
 
@@ -258,12 +436,13 @@ pub const RocksDbBackend = struct {
     }
 
     pub fn put(self: *RocksDbBackend, ns: []const u8, key: []const u8, value: []const u8) !void {
-        const cf = try self.getOrCreateCf(ns);
+        const wo = try self.writeOptions();
+        const cf = try self.cfForWrite(ns);
         var err: [*c]u8 = null;
 
         c.rocksdb_put_cf(
             self.db,
-            self.write_opts,
+            wo,
             cf,
             key.ptr,
             key.len,
@@ -280,12 +459,13 @@ pub const RocksDbBackend = struct {
     }
 
     pub fn delete(self: *RocksDbBackend, ns: []const u8, key: []const u8) !void {
-        const cf = try self.getOrCreateCf(ns);
+        const wo = try self.writeOptions();
+        const cf = try self.cfForWrite(ns);
         var err: [*c]u8 = null;
 
         c.rocksdb_delete_cf(
             self.db,
-            self.write_opts,
+            wo,
             cf,
             key.ptr,
             key.len,
@@ -301,7 +481,8 @@ pub const RocksDbBackend = struct {
 
     pub fn iterator(self: *RocksDbBackend, ns: []const u8, prefix: []const u8) !Iterator {
         if (prefix.len > backend.MAX_PREFIX_LEN) return error.PrefixTooLong;
-        const cf = try self.getOrCreateCf(ns);
+        // A namespace this open may not create has no rows to scan.
+        const cf = try self.cfForRead(ns) orelse return Iterator.empty;
 
         const iter = c.rocksdb_create_iterator_cf(
             self.db,
@@ -320,6 +501,8 @@ pub const RocksDbBackend = struct {
     }
 
     pub fn writeBatch(self: *RocksDbBackend) !WriteBatch {
+        // A read-only handle cannot commit, so it hands out no batch at all.
+        if (self.write_opts == null) return error.RocksDbReadOnly;
         const batch = c.rocksdb_writebatch_create() orelse return error.OutOfMemory;
         return .{
             .batch = batch,
@@ -330,31 +513,43 @@ pub const RocksDbBackend = struct {
     // -- Iterator --
 
     pub const Iterator = struct {
-        iter: *c.rocksdb_iterator_t,
+        /// Null for a namespace a no-create open could not resolve: the scan
+        /// yields nothing and there is no RocksDB iterator to destroy.
+        iter: ?*c.rocksdb_iterator_t,
         prefix: [backend.MAX_PREFIX_LEN]u8,
         prefix_len: usize,
         started: bool,
 
+        /// A scan that returns no entries, for a namespace this open cannot
+        /// create.
+        pub const empty = Iterator{
+            .iter = null,
+            .prefix = undefined,
+            .prefix_len = 0,
+            .started = true,
+        };
+
         pub fn next(self: *Iterator) ?backend.Entry {
+            const iter = self.iter orelse return null;
             if (!self.started) {
                 self.started = true;
                 if (self.prefix_len == 0) {
-                    c.rocksdb_iter_seek_to_first(self.iter);
+                    c.rocksdb_iter_seek_to_first(iter);
                 } else {
                     c.rocksdb_iter_seek(
-                        self.iter,
+                        iter,
                         &self.prefix,
                         self.prefix_len,
                     );
                 }
             } else {
-                c.rocksdb_iter_next(self.iter);
+                c.rocksdb_iter_next(iter);
             }
 
-            if (c.rocksdb_iter_valid(self.iter) == 0) return null;
+            if (c.rocksdb_iter_valid(iter) == 0) return null;
 
             var key_len: usize = 0;
-            const key_ptr = c.rocksdb_iter_key(self.iter, &key_len);
+            const key_ptr = c.rocksdb_iter_key(iter, &key_len);
             if (key_ptr == null) return null;
 
             const key: [*]const u8 = @ptrCast(key_ptr);
@@ -367,7 +562,7 @@ pub const RocksDbBackend = struct {
             }
 
             var val_len: usize = 0;
-            const val_ptr = c.rocksdb_iter_value(self.iter, &val_len);
+            const val_ptr = c.rocksdb_iter_value(iter, &val_len);
             const value: [*]const u8 = if (val_ptr) |v| @ptrCast(v) else "";
 
             return .{
@@ -377,7 +572,10 @@ pub const RocksDbBackend = struct {
         }
 
         pub fn deinit(self: *Iterator) void {
-            c.rocksdb_iter_destroy(self.iter);
+            if (self.iter) |iter| {
+                c.rocksdb_iter_destroy(iter);
+                self.iter = null;
+            }
         }
     };
 
@@ -448,7 +646,7 @@ pub const RocksDbBackend = struct {
         }
 
         pub fn put(self: *WriteBatch, ns: []const u8, key: []const u8, value: []const u8) !void {
-            const cf = try self.backend.getOrCreateCf(ns);
+            const cf = try self.backend.cfForWrite(ns);
             c.rocksdb_writebatch_put_cf(
                 self.batch,
                 cf,
@@ -460,7 +658,7 @@ pub const RocksDbBackend = struct {
         }
 
         pub fn delete(self: *WriteBatch, ns: []const u8, key: []const u8) !void {
-            const cf = try self.backend.getOrCreateCf(ns);
+            const cf = try self.backend.cfForWrite(ns);
             c.rocksdb_writebatch_delete_cf(
                 self.batch,
                 cf,
@@ -477,10 +675,14 @@ pub const RocksDbBackend = struct {
                 self.destroyBatch();
                 return error.RocksDbWriteFailed;
             }
+            const wo = self.backend.writeOptions() catch |err| {
+                self.destroyBatch();
+                return err;
+            };
             var err: [*c]u8 = null;
             c.rocksdb_write(
                 self.backend.db,
-                self.backend.write_opts,
+                wo,
                 self.batch,
                 &err,
             );
@@ -523,16 +725,40 @@ pub const RocksDbBackend = struct {
 
     // -- Internal --
 
-    fn getOrCreateCf(self: *RocksDbBackend, ns: []const u8) !*c.rocksdb_column_family_handle_t {
+    /// Namespace handle for a read. A no-create open never adds a column
+    /// family, so a namespace that is absent resolves to null and the caller
+    /// reads it as no data.
+    fn cfForRead(self: *RocksDbBackend, ns: []const u8) !?*c.rocksdb_column_family_handle_t {
         // S9: cache lookup and lazy creation share this lock.
         self.cf_lock.lock();
         defer self.cf_lock.unlock();
-        // Check cache
-        for (self.cf_cache[0..self.cf_count]) |entry| {
-            if (std.mem.eql(u8, entry.name_buf[0..entry.name_len], ns))
-                return entry.handle;
-        }
+        if (self.lookupCfLocked(ns)) |handle| return handle;
+        if (!self.can_create_cfs) return null;
+        return try self.createCfLocked(ns);
+    }
 
+    /// Namespace handle for a write. A create=false open holds no handle for a
+    /// namespace that was never created and must not make one, so the write
+    /// fails instead of silently provisioning a store.
+    fn cfForWrite(self: *RocksDbBackend, ns: []const u8) !*c.rocksdb_column_family_handle_t {
+        // S9: cache lookup and lazy creation share this lock.
+        self.cf_lock.lock();
+        defer self.cf_lock.unlock();
+        if (self.lookupCfLocked(ns)) |handle| return handle;
+        if (!self.can_create_cfs) return error.MissingColumnFamily;
+        return try self.createCfLocked(ns);
+    }
+
+    fn lookupCfLocked(self: *RocksDbBackend, ns: []const u8) ?*c.rocksdb_column_family_handle_t {
+        for (self.cf_cache[0..self.cf_count]) |entry| {
+            if (std.mem.eql(u8, entry.name_buf[0..entry.name_len], ns)) return entry.handle;
+        }
+        return null;
+    }
+
+    /// Create and cache one column family. Callers hold cf_lock and have
+    /// established that this open may create (can_create_cfs).
+    fn createCfLocked(self: *RocksDbBackend, ns: []const u8) !*c.rocksdb_column_family_handle_t {
         if (self.cf_count >= MAX_COLUMN_FAMILIES) return error.TooManyColumnFamilies;
         if (ns.len > 64) return error.NameTooLong;
 
@@ -558,7 +784,7 @@ pub const RocksDbBackend = struct {
             return error.RocksDbCfCreateFailed;
         };
 
-        var entry = &self.cf_cache[self.cf_count];
+        const entry = &self.cf_cache[self.cf_count];
         @memcpy(entry.name_buf[0..ns.len], ns);
         entry.name_len = @intCast(ns.len);
         entry.handle = handle;
@@ -921,4 +1147,353 @@ test "RocksDbBackend: iterator scan over 0xFF tails, empty prefix, a shared-head
     try db.put(ns, cap, "c");
     try expectPrefixScan(&db, ns, cap, 1);
     try expectPrefixScan(&db, ns, cap[0 .. backend.MAX_PREFIX_LEN - 1], 1);
+}
+
+// -- open() contract: read_only and create --
+
+const max_raw_cfs = 32;
+
+/// Column family names present in a store, read straight through the C API so a
+/// test can see exactly what an open() did to the database.
+const RawCfs = struct {
+    buf: [max_raw_cfs][64]u8 = undefined,
+    names: [max_raw_cfs][]const u8 = undefined,
+    len: usize = 0,
+
+    fn contains(self: RawCfs, name: []const u8) bool {
+        for (self.names[0..self.len]) |item| {
+            if (std.mem.eql(u8, item, name)) return true;
+        }
+        return false;
+    }
+
+    fn expectSet(self: RawCfs, want: []const []const u8) !void {
+        try std.testing.expectEqual(want.len, self.len);
+        for (want) |name| try std.testing.expect(self.contains(name));
+    }
+};
+
+/// NUL-terminate a namespace name in caller storage for a C call.
+fn cStr(s: []const u8, buf: *[64]u8) ![*c]const u8 {
+    if (s.len >= buf.len) return error.NameTooLong;
+    @memcpy(buf[0..s.len], s);
+    buf[s.len] = 0;
+    return @ptrCast(buf[0..s.len :0]);
+}
+
+/// NUL-terminate a store path in caller storage for a C call.
+fn cPath(path: []const u8, buf: *[4096]u8) ![*c]const u8 {
+    if (path.len >= buf.len) return error.NameTooLong;
+    @memcpy(buf[0..path.len], path);
+    buf[path.len] = 0;
+    return @ptrCast(buf[0..path.len :0]);
+}
+
+fn listRawCfs(path: []const u8) !RawCfs {
+    var out = RawCfs{};
+    var path_buf: [4096]u8 = undefined;
+    const path_c = try cPath(path, &path_buf);
+    const options = c.rocksdb_options_create() orelse return error.OutOfMemory;
+    defer c.rocksdb_options_destroy(options);
+
+    var count: usize = 0;
+    var err: [*c]u8 = null;
+    const list = c.rocksdb_list_column_families(options, path_c, &count, &err) orelse {
+        if (err != null) c.rocksdb_free(@ptrCast(err));
+        return error.RocksDbOpenFailed;
+    };
+    defer c.rocksdb_list_column_families_destroy(list, count);
+    if (count > out.names.len) return error.TooManyColumnFamilies;
+    for (list[0..count], 0..) |raw, i| {
+        const span = std.mem.span(@as([*:0]const u8, @ptrCast(raw)));
+        @memcpy(out.buf[i][0..span.len], span);
+        out.names[i] = out.buf[i][0..span.len];
+    }
+    out.len = count;
+    return out;
+}
+
+/// Build a store through the C API so a fixture holds a column family set the
+/// backend would never produce on its own (a lone extra family, or more
+/// families than the cache bound).
+fn makeRawStore(path: []const u8, cf_names: []const []const u8) !void {
+    if (cf_names.len + 1 > max_raw_cfs) return error.TooManyColumnFamilies;
+    var path_buf: [4096]u8 = undefined;
+    var name_bufs: [max_raw_cfs][64]u8 = undefined;
+    var name_ptrs: [max_raw_cfs][*c]const u8 = undefined;
+    var cf_opts: [max_raw_cfs]*c.rocksdb_options_t = undefined;
+    var handles: [max_raw_cfs]?*c.rocksdb_column_family_handle_t = undefined;
+
+    const options = c.rocksdb_options_create() orelse return error.OutOfMemory;
+    defer c.rocksdb_options_destroy(options);
+    c.rocksdb_options_set_create_if_missing(options, 1);
+    c.rocksdb_options_set_create_missing_column_families(options, 1);
+
+    // default always leads; families after it are created by this open.
+    const total = cf_names.len + 1;
+    name_ptrs[0] = @ptrCast("default");
+    cf_opts[0] = options;
+    for (cf_names, 1..) |ns, i| {
+        name_ptrs[i] = try cStr(ns, &name_bufs[i]);
+        cf_opts[i] = options;
+    }
+
+    var err: [*c]u8 = null;
+    const db = c.rocksdb_open_column_families(
+        options,
+        try cPath(path, &path_buf),
+        @intCast(total),
+        @ptrCast(&name_ptrs),
+        @ptrCast(&cf_opts),
+        @ptrCast(&handles),
+        &err,
+    ) orelse {
+        if (err != null) c.rocksdb_free(@ptrCast(err));
+        return error.RocksDbOpenFailed;
+    };
+    // The default handle belongs to the DB; only the families this call created
+    // are released here.
+    for (handles[1..total]) |maybe_handle| {
+        if (maybe_handle) |handle| c.rocksdb_column_family_handle_destroy(handle);
+    }
+    c.rocksdb_close(db);
+}
+
+/// True when a path is present. Absence is false; any other access fault
+/// propagates, so a test cannot read an I/O error as "not there".
+fn pathExists(path: []const u8) !bool {
+    std.fs.cwd().access(path, .{}) catch |err| switch (err) {
+        error.FileNotFound => return false,
+        else => return err,
+    };
+    return true;
+}
+
+fn dirEntryCount(path: []const u8) !usize {
+    var dir = try std.fs.cwd().openDir(path, .{ .iterate = true });
+    defer dir.close();
+    var it = dir.iterate();
+    var n: usize = 0;
+    while (try it.next()) |_| n += 1;
+    return n;
+}
+
+fn hasLockFile(db_path: []const u8, buf: *[4096]u8) !bool {
+    return try pathExists(try std.fmt.bufPrint(buf, "{s}/LOCK", .{db_path}));
+}
+
+/// Child body for the writer-coexistence test. It holds the store read-write and
+/// leaves a committed row in the WAL (flush_wal, no table flush), so the parent's
+/// read-only open has to replay the WAL to see it. The handle is never closed:
+/// the child must still hold LOCK while the parent probes.
+fn holdStoreWritable(path: []const u8, ready_w: std.posix.fd_t) noreturn {
+    var db = RocksDbBackend.open(path, .{ .create = true }) catch std.posix.exit(1);
+    db.put("users", "writer_key", "writer_row") catch std.posix.exit(2);
+    var wal_err: [*c]u8 = null;
+    c.rocksdb_flush_wal(db.db, 1, &wal_err);
+    if (wal_err != null) {
+        c.rocksdb_free(@ptrCast(wal_err));
+        std.posix.exit(3);
+    }
+    _ = std.posix.write(ready_w, "k") catch std.posix.exit(4);
+    std.posix.close(ready_w);
+    std.Thread.sleep(30 * std.time.ns_per_s);
+    std.posix.exit(0);
+}
+
+test "RocksDbBackend: read-only create=false open of a missing store reports FileNotFound" {
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    var path_buf: [160]u8 = undefined;
+    const path = try testStoreDir(&tmp, &path_buf);
+
+    try std.testing.expectError(
+        error.FileNotFound,
+        RocksDbBackend.open(path, .{ .read_only = true, .create = false }),
+    );
+    // Nothing was created: no database directory, so no store, LOCK or family.
+    try std.testing.expect(!(try pathExists(path)));
+    var root_buf: [160]u8 = undefined;
+    const root = try std.fmt.bufPrint(&root_buf, ".zig-cache/tmp/{s}", .{&tmp.sub_path});
+    try std.testing.expectEqual(@as(usize, 0), try dirEntryCount(root));
+}
+
+test "RocksDbBackend: read-write create=false open of a missing store reports FileNotFound" {
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    var path_buf: [160]u8 = undefined;
+    const path = try testStoreDir(&tmp, &path_buf);
+
+    try std.testing.expectError(
+        error.FileNotFound,
+        RocksDbBackend.open(path, .{ .create = false }),
+    );
+    try std.testing.expect(!(try pathExists(path)));
+}
+
+test "RocksDbBackend: create=false open of an empty directory reports FileNotFound" {
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    var path_buf: [160]u8 = undefined;
+    const path = try testStoreDir(&tmp, &path_buf);
+    try tmp.dir.makePath("db");
+
+    // A directory with no CURRENT is not a store. Neither mode may write one in.
+    try std.testing.expectError(
+        error.FileNotFound,
+        RocksDbBackend.open(path, .{ .read_only = true, .create = false }),
+    );
+    try std.testing.expectError(
+        error.FileNotFound,
+        RocksDbBackend.open(path, .{ .create = false }),
+    );
+    try std.testing.expectEqual(@as(usize, 0), try dirEntryCount(path));
+}
+
+test "RocksDbBackend: read-only open adds no files and refuses every write path" {
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    var path_buf: [160]u8 = undefined;
+    const path = try testStoreDir(&tmp, &path_buf);
+    var seed = try RocksDbBackend.open(path, .{});
+    try seed.put("users", "alice", "v");
+    seed.close();
+
+    // A read-only instance opens the store's files read-only and never creates
+    // any of its own, so a correct open leaves the directory untouched.
+    const before = try dirEntryCount(path);
+    var ro = try RocksDbBackend.open(path, .{ .read_only = true, .create = false });
+    defer ro.close();
+    try std.testing.expectEqual(before, try dirEntryCount(path));
+
+    const got = try ro.get(std.testing.allocator, "users", "alice");
+    defer if (got) |v| std.testing.allocator.free(v);
+    try std.testing.expectEqualStrings("v", got.?);
+
+    try std.testing.expectError(error.RocksDbReadOnly, ro.put("users", "bob", "v"));
+    try std.testing.expectError(error.RocksDbReadOnly, ro.delete("users", "alice"));
+    try std.testing.expectError(error.RocksDbReadOnly, ro.writeBatch());
+}
+
+test "RocksDbBackend: read-only open coexists with a writer process holding LOCK" {
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    var path_buf: [160]u8 = undefined;
+    const path = try testStoreDir(&tmp, &path_buf);
+    var seed = try RocksDbBackend.open(path, .{});
+    seed.close();
+
+    const pipe_fds = try std.posix.pipe();
+    const pid = try std.posix.fork();
+    if (pid == 0) {
+        std.posix.close(pipe_fds[0]);
+        holdStoreWritable(path, pipe_fds[1]);
+    }
+    std.posix.close(pipe_fds[1]);
+    var child_alive = true;
+    defer if (child_alive) {
+        _ = std.c.kill(pid, std.c.SIG.TERM);
+        _ = std.posix.waitpid(pid, 0);
+    };
+
+    var ready: [1]u8 = undefined;
+    if (try std.posix.read(pipe_fds[0], &ready) != 1 or ready[0] != 'k') {
+        return error.TestUnexpectedResult;
+    }
+    std.posix.close(pipe_fds[0]);
+
+    // The writer holds the lock file; a read-only open must still succeed.
+    var lock_buf: [4096]u8 = undefined;
+    try std.testing.expect(try hasLockFile(path, &lock_buf));
+
+    var ro = try RocksDbBackend.open(path, .{ .read_only = true, .create = false });
+    defer ro.close();
+
+    // The row is committed but never flushed to a table, so only a WAL replay
+    // can find it. This is what makes an archive claim probe correct.
+    const got = try ro.get(std.testing.allocator, "users", "writer_key");
+    defer if (got) |v| std.testing.allocator.free(v);
+    try std.testing.expectEqualStrings("writer_row", got.?);
+    try std.testing.expectError(error.RocksDbReadOnly, ro.put("users", "late", "v"));
+
+    _ = std.c.kill(pid, std.c.SIG.TERM);
+    _ = std.posix.waitpid(pid, 0);
+    child_alive = false;
+}
+
+test "RocksDbBackend: create=false open does not create missing canonical families" {
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    var path_buf: [160]u8 = undefined;
+    const path = try testStoreDir(&tmp, &path_buf);
+    const extra = [_][]const u8{"fixture_only"};
+    try makeRawStore(path, &extra);
+
+    var db = try RocksDbBackend.open(path, .{ .create = false });
+    var db_open = true;
+    defer if (db_open) db.close();
+
+    // A family this open may not create reads as no data and refuses a write.
+    const got = try db.get(std.testing.allocator, "users", "alice");
+    try std.testing.expect(got == null);
+    try expectPrefixScan(&db, "users", "", 0);
+    try std.testing.expectError(error.MissingColumnFamily, db.put("users", "alice", "v"));
+    try std.testing.expectError(error.MissingColumnFamily, db.delete("users", "alice"));
+
+    // The families the store already has stay readable.
+    const known = try db.get(std.testing.allocator, "fixture_only", "k");
+    try std.testing.expect(known == null);
+    db.close();
+    db_open = false;
+
+    var ro = try RocksDbBackend.open(path, .{ .read_only = true, .create = false });
+    defer ro.close();
+    try std.testing.expectError(error.RocksDbReadOnly, ro.put("users", "alice", "v"));
+
+    const listed = try listRawCfs(path);
+    try listed.expectSet(&.{ "default", "fixture_only" });
+}
+
+test "RocksDbBackend: create=true writable open still creates the canonical families" {
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    var path_buf: [160]u8 = undefined;
+    const path = try testStoreDir(&tmp, &path_buf);
+    var db = try RocksDbBackend.open(path, .{ .create = true });
+    defer db.close();
+
+    const listed = try listRawCfs(path);
+    try std.testing.expectEqual(backend.canonical_namespaces.len + 1, listed.len);
+    try std.testing.expect(listed.contains("default"));
+    for (backend.canonical_namespaces) |ns| try std.testing.expect(listed.contains(ns));
+}
+
+test "RocksDbBackend: open rejects a store over the family bound without truncating" {
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    var path_buf: [160]u8 = undefined;
+    const path = try testStoreDir(&tmp, &path_buf);
+
+    var name_pool: [25][8]u8 = undefined;
+    var names: [25][]const u8 = undefined;
+    for (0..25) |i| names[i] = try std.fmt.bufPrint(&name_pool[i], "cf{}", .{i});
+    try makeRawStore(path, &names);
+
+    try std.testing.expectError(
+        error.TooManyColumnFamilies,
+        RocksDbBackend.open(path, .{ .create = false }),
+    );
+    try std.testing.expectError(
+        error.TooManyColumnFamilies,
+        RocksDbBackend.open(path, .{ .read_only = true, .create = false }),
+    );
+    try std.testing.expectError(
+        error.TooManyColumnFamilies,
+        RocksDbBackend.open(path, .{ .create = true }),
+    );
+
+    // The store is untouched: every family is still there, none silently dropped.
+    const listed = try listRawCfs(path);
+    try std.testing.expectEqual(@as(usize, 26), listed.len);
+    try std.testing.expect(listed.contains("cf24"));
 }
