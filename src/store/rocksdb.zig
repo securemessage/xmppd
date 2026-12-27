@@ -12,6 +12,14 @@ const log = std.log.scoped(.rocksdb_store);
 
 const MAX_COLUMN_FAMILIES = 24;
 
+/// Attempts `openStableReadOnly` makes before it gives up on a settling store.
+const stable_open_attempts = 8;
+
+/// Test-only seam: runs right after a read-only RocksDB open returns, before the
+/// caller can check the store version. A test uses it to land a real writer
+/// flush inside the window that open just crossed.
+var read_only_open_hook: ?*const fn () void = null;
+
 const CfCacheEntry = struct {
     name_buf: [64]u8,
     name_len: u8,
@@ -63,7 +71,9 @@ pub const RocksDbBackend = struct {
     ///
     /// - read-only: RocksDB takes no LOCK file and replays the live WAL, so
     ///   writes the holding process has not flushed into a table are visible.
-    ///   Nothing is created; a store that is not there is `error.FileNotFound`.
+    ///   Nothing is created; a store that is not there is `error.FileNotFound`
+    ///   and a directory holding data files without CURRENT is
+    ///   `error.RocksDbDamaged`.
     /// - writable with `create = false`: read-write, but the create flags stay
     ///   off, so a missing store is `error.FileNotFound` and a namespace that
     ///   was never created stays absent.
@@ -86,7 +96,14 @@ pub const RocksDbBackend = struct {
         // no-create open from creating the directory, the database, a column
         // family or a LOCK file.
         if (!can_create_cfs) {
-            if (!try storeExists(path_z[0..path.len])) return error.FileNotFound;
+            switch (try storeState(path_z[0..path.len])) {
+                .present => {},
+                .missing => return error.FileNotFound,
+                // Files without CURRENT mean a store that was half restored;
+                // reading it as empty would answer "no data" for an account
+                // whose archive rows are on disk.
+                .damaged => return error.RocksDbDamaged,
+            }
         }
 
         const options = try makeOptions(can_create_cfs, read_only);
@@ -115,24 +132,178 @@ pub const RocksDbBackend = struct {
         c.rocksdb_options_set_write_buffer_size(options, 128 * 1024 * 1024);
         c.rocksdb_options_set_max_background_jobs(options, 4);
         c.rocksdb_options_set_bytes_per_sync(options, 1024 * 1024);
+        // Bound the WAL so a reader's replay stays inside the auth exchange
+        // deadline: a read-only open replays the live WAL, and replay time
+        // follows its size (a 1 GiB WAL measured 4.8 to 5.9 s to open on
+        // RocksDB 11.1.2). 256 MiB costs more frequent flushes on writes.
+        c.rocksdb_options_set_max_total_wal_size(options, 256 * 1024 * 1024);
         return options;
     }
 
-    /// True when `dir_path` already holds an initialized RocksDB store: the
-    /// directory is there and CURRENT names a manifest. A missing path or a
-    /// path that is not a directory means no store; any other fault propagates,
-    /// because a fault is not emptiness.
-    fn storeExists(dir_path: []const u8) !bool {
-        var dir = std.fs.cwd().openDir(dir_path, .{}) catch |err| switch (err) {
-            error.FileNotFound, error.NotDir => return false,
+    /// What a probe path holds before any RocksDB call: a store, nothing, or a
+    /// directory of store files with no CURRENT (damaged or half restored).
+    const StoreState = enum { present, missing, damaged };
+
+    /// Classify a probe path. A missing path or a path that is not a directory
+    /// means no store; any other fault propagates, because a fault is not
+    /// emptiness. CURRENT missing counts as no store only while the directory
+    /// holds no manifest, table or WAL file: those files without CURRENT are a
+    /// damaged archive, and reading one as empty would let a new login claim an
+    /// account whose data is already on disk.
+    fn storeState(dir_path: []const u8) !StoreState {
+        var dir = std.fs.cwd().openDir(dir_path, .{ .iterate = true }) catch |err| switch (err) {
+            error.FileNotFound, error.NotDir => return .missing,
             else => return err,
         };
         defer dir.close();
         dir.access("CURRENT", .{}) catch |err| switch (err) {
-            error.FileNotFound => return false,
+            error.FileNotFound => return if (try hasStoreData(&dir)) .damaged else .missing,
             else => return err,
         };
-        return true;
+        return .present;
+    }
+
+    /// True when a directory holds RocksDB data files: a manifest, a table or a
+    /// WAL. LOCK, LOG and OPTIONS-* do not count; a write open that failed early
+    /// leaves exactly those behind without ever having stored a row.
+    fn hasStoreData(dir: *std.fs.Dir) !bool {
+        var it = dir.iterate();
+        while (try it.next()) |entry| {
+            if (isStateFile(entry.name)) return true;
+        }
+        return false;
+    }
+
+    /// The store version as far as a reader can tell from the directory: the
+    /// CURRENT line plus the identity (size, mtime, inode) of the manifest it
+    /// names. A flush or a recovery appends a version edit to that manifest and a
+    /// restore rewrites CURRENT, so any change that can hide a committed row from a
+    /// fresh read-only open moves this marker.
+    ///
+    /// A plain manifest size is not enough: RocksDB preallocates the MANIFEST, so an
+    /// append can leave `st_size` alone and only the mtime shows it. A WAL append is
+    /// deliberately not part of the marker. A committed row lives in the WAL until a
+    /// flush moves it into a table, and a read-only open replays the live WAL, so an
+    /// append cannot hide a row; demanding a marker that moves on every commit would
+    /// never settle against an archive with a writer on it and would refuse logins
+    /// that have nothing wrong with them.
+    const ProbeMarker = struct {
+        current: [64]u8 = undefined,
+        current_len: u8 = 0,
+        manifest_size: u64 = 0,
+        manifest_mtime: i128 = 0,
+        manifest_ino: std.fs.File.INode = 0,
+
+        fn same(self: ProbeMarker, other: ProbeMarker) bool {
+            if (self.current_len != other.current_len) return false;
+            if (self.manifest_size != other.manifest_size) return false;
+            if (self.manifest_mtime != other.manifest_mtime) return false;
+            if (self.manifest_ino != other.manifest_ino) return false;
+            const mine = self.current[0..self.current_len];
+            const theirs = other.current[0..other.current_len];
+            return std.mem.eql(u8, mine, theirs);
+        }
+    };
+
+    /// True for the names that carry store state: a manifest, a table, a live log
+    /// or a retired one. LOCK, LOG, OPTIONS-* and preallocation temps stay out, so a
+    /// write open that failed early is not mistaken for data.
+    fn isStateFile(name: []const u8) bool {
+        if (std.mem.startsWith(u8, name, "MANIFEST-")) return true;
+        if (std.mem.endsWith(u8, name, ".sst")) return true;
+        return std.mem.endsWith(u8, name, ".log") or std.mem.endsWith(u8, name, ".log.archived");
+    }
+
+    /// Read the version marker. Null means the path holds no store, which a
+    /// caller reads as no data; `error.RocksDbDamaged` means data files with no
+    /// CURRENT; `error.RocksDbUnstable` means the store moved while it was being
+    /// read, which is a reason to try again.
+    fn captureMarker(path: []const u8) !?ProbeMarker {
+        var dir = std.fs.cwd().openDir(path, .{ .iterate = true }) catch |err| switch (err) {
+            error.FileNotFound, error.NotDir => return null,
+            else => return err,
+        };
+        defer dir.close();
+
+        var name_buf: [64]u8 = undefined;
+        var file = dir.openFile("CURRENT", .{}) catch |err| switch (err) {
+            error.FileNotFound => return if (try hasStoreData(&dir)) error.RocksDbDamaged else null,
+            else => return err,
+        };
+        defer file.close();
+        const read = try file.readAll(&name_buf);
+        const name = std.mem.trim(u8, name_buf[0..read], " \t\r\n");
+        if (name.len == 0 or name.len == name_buf.len) return error.RocksDbUnstable;
+
+        // The manifest CURRENT names carries this version's edits, so its identity
+        // is the version. A missing or unreadable one means the store moved while
+        // it was being read.
+        const stat = dir.statFile(name) catch return error.RocksDbUnstable;
+        var marker = ProbeMarker{};
+        @memcpy(marker.current[0..name.len], name);
+        marker.current_len = @intCast(name.len);
+        marker.manifest_size = stat.size;
+        marker.manifest_mtime = stat.mtime;
+        marker.manifest_ino = stat.inode;
+        return marker;
+    }
+
+    /// Read-only open that returns only a handle whose view of the store is
+    /// provably complete, for callers that treat "no data" as a decision.
+    ///
+    /// A fresh read-only open reads the MANIFEST and then lists the live WAL. A
+    /// flush that lands between those two reads leaves a committed row in
+    /// neither, so the row is invisible and the handle cannot tell. A reader can
+    /// tolerate that; a claim probe cannot, because the answer it is missing is
+    /// the one that would have refused the claim.
+    ///
+    /// Each attempt captures the version marker before the open and again after
+    /// it. A marker that moved means the open crossed a version change, so the
+    /// handle is closed and the attempt repeated, up to `stable_open_attempts`
+    /// times. Outcomes:
+    ///
+    /// - stable handle: the open crossed no version change.
+    /// - `error.FileNotFound`: no store, which is no data.
+    /// - `error.RocksDbDamaged`: data files with no CURRENT.
+    /// - `error.RocksDbUnstable`: the marker never settled.
+    ///
+    /// `opts` supplies the open knobs only; read-only and no-create are forced.
+    pub fn openStableReadOnly(path: []const u8, opts: backend.OpenOptions) !RocksDbBackend {
+        var probe_opts = opts;
+        probe_opts.read_only = true;
+        probe_opts.create = false;
+
+        var attempt: usize = 0;
+        while (attempt < stable_open_attempts) : (attempt += 1) {
+            const before = (captureMarker(path) catch |err| {
+                // A CURRENT caught mid-rewrite is a reason to try again, not a
+                // verdict. Damaged and every other fault are verdicts.
+                if (err == error.RocksDbUnstable) continue;
+                return err;
+            }) orelse return error.FileNotFound;
+            var db = open(path, probe_opts) catch |err| switch (err) {
+                // The store can appear, vanish or be replaced between the marker
+                // read and the open, so neither answer stands; re-read it.
+                error.FileNotFound, error.RocksDbDamaged, error.RocksDbOpenFailed => continue,
+                else => return err,
+            };
+            const after = captureMarker(path) catch |err| {
+                db.close();
+                if (err == error.RocksDbUnstable) continue;
+                return err;
+            };
+            if (after) |marker| {
+                if (marker.same(before)) return db;
+            }
+            // CURRENT is gone or moved: the snapshot this handle holds is not
+            // the one the marker described.
+            db.close();
+        }
+        log.warn("stable read-only open of {s} did not settle in {d} attempts", .{
+            path,
+            stable_open_attempts,
+        });
+        return error.RocksDbUnstable;
     }
 
     /// Column families RocksDB reported for a store. The name list belongs to
@@ -330,11 +501,23 @@ pub const RocksDbBackend = struct {
             else
                 "rocksdb_open_column_families";
             if (err != null) {
-                log.err("{s}: {s}", .{ tag, std.mem.span(err) });
+                // A read-only open of a store another process holds can fail
+                // because that process deleted a table file this open was
+                // reading. It is retryable, so a probe logs it below the error
+                // a daemon's own open failure gets.
+                if (read_only) {
+                    log.warn("{s}: {s}", .{ tag, std.mem.span(err) });
+                } else {
+                    log.err("{s}: {s}", .{ tag, std.mem.span(err) });
+                }
                 c.rocksdb_free(@ptrCast(err));
             }
             return error.RocksDbOpenFailed;
         };
+
+        // Seam for a test that needs to land a write in the window this open
+        // just crossed, before its caller can check the store version.
+        if (read_only) if (read_only_open_hook) |hook| hook();
 
         var self = RocksDbBackend{
             .db = opened,
@@ -1496,4 +1679,369 @@ test "RocksDbBackend: open rejects a store over the family bound without truncat
     const listed = try listRawCfs(path);
     try std.testing.expectEqual(@as(usize, 26), listed.len);
     try std.testing.expect(listed.contains("cf24"));
+}
+
+// -- openStableReadOnly: a settled snapshot for an archive claim probe --
+
+/// Seam state for the forced-flush test. The open seam takes no arguments, so the
+/// hook reaches the writer handle and its counters through these; a test sets them
+/// up before installing the hook and clears the hook afterwards.
+var seam_writer: ?*RocksDbBackend = null;
+var seam_error: ?anyerror = null;
+var open_window_hits: usize = 0;
+var hook_flush_limit: usize = 0;
+
+/// `read_only_open_hook` body: counts read-only opens and, for the first
+/// `hook_flush_limit` of them, commits row `late_<n>` through the writer handle and
+/// flushes it into a table. That is a real version edit landing after this open
+/// returned, so the marker the caller compares has moved and the handle it just got
+/// cannot show the row.
+fn forceWriterFlushAfterOpen() void {
+    open_window_hits += 1;
+    if (open_window_hits > hook_flush_limit) return;
+    const writer = seam_writer orelse {
+        seam_error = error.NotOpenForWriting;
+        return;
+    };
+    var key_buf: [32]u8 = undefined;
+    const key = std.fmt.bufPrint(&key_buf, "late_{d}", .{open_window_hits}) catch {
+        seam_error = error.NameTooLong;
+        return;
+    };
+    writer.put("messages", key, "row") catch |err| {
+        seam_error = err;
+        return;
+    };
+    flushTables(writer) catch |err| {
+        seam_error = err;
+    };
+}
+
+/// Make this handle's committed rows readable by another handle: the write-ahead log
+/// goes to the OS, unsynced, because the probe needs cross-handle visibility and not
+/// power-loss durability. Syncing here would cap the writer at a few hundred rows per
+/// second and the test would say nothing about a busy archive.
+fn flushWal(db: *RocksDbBackend) !void {
+    var err: [*c]u8 = null;
+    c.rocksdb_flush_wal(db.db, 0, &err);
+    if (err != null) {
+        c.rocksdb_free(@ptrCast(err));
+        return error.RocksDbWriteFailed;
+    }
+}
+
+/// Install this handle's memtable rows as tables. `rocksdb_flush` only reaches the
+/// column families the C wrapper flushed for a plain open, which left a row in
+/// `messages` unflushed and the manifest untouched, so every cached family is
+/// listed here. Each flush is a version edit appended to the manifest, which is the
+/// store change a marker read can see and an open that crossed it cannot.
+fn flushTables(db: *RocksDbBackend) !void {
+    const opts = c.rocksdb_flushoptions_create() orelse return error.OutOfMemory;
+    defer c.rocksdb_flushoptions_destroy(opts);
+    var handles: [MAX_COLUMN_FAMILIES]?*c.rocksdb_column_family_handle_t = undefined;
+    const count: c_int = @intCast(db.cf_count);
+    for (handles[0..@intCast(count)], db.cf_cache[0..@intCast(count)]) |*slot, entry| {
+        slot.* = entry.handle;
+    }
+    var err: [*c]u8 = null;
+    c.rocksdb_flush_cfs(db.db, opts, &handles, count, &err);
+    if (err != null) {
+        c.rocksdb_free(@ptrCast(err));
+        return error.RocksDbWriteFailed;
+    }
+}
+
+/// True when this handle sees row `late_<seq>` in the messages family.
+fn rowVisible(db: *RocksDbBackend, seq: usize) !bool {
+    var key_buf: [32]u8 = undefined;
+    const key = try std.fmt.bufPrint(&key_buf, "late_{d}", .{seq});
+    const got = try db.get(std.testing.allocator, "messages", key);
+    defer if (got) |v| std.testing.allocator.free(v);
+    return got != null;
+}
+
+/// One plain read-only open inside the writer's window. Null when the store could
+/// not be probed at all, otherwise whether that handle saw the watermark row: the
+/// answer an unsettled open gives a caller that reads "no data" as a decision.
+fn plainOpenSawWatermark(path: []const u8, seq: usize) !?bool {
+    if (seq == 0) return null;
+    var db = RocksDbBackend.open(path, .{ .read_only = true, .create = false }) catch |err| switch (err) {
+        error.FileNotFound, error.RocksDbDamaged, error.RocksDbOpenFailed => return null,
+        else => return err,
+    };
+    defer db.close();
+    return try rowVisible(&db, seq);
+}
+
+/// Live writer for the probe test: holds the store read-write on its own thread,
+/// commits rows into `messages`, WAL-flushes every 20 of them so other handles can
+/// replay them, and installs a table flush every 2000 so a version edit lands while
+/// the probe is running. `published` is the highest row number another handle can
+/// already read, so a probe can demand a row that existed before it started. This is
+/// the archive shape a claim probe meets while core is writing.
+const LiveWriter = struct {
+    db: RocksDbBackend,
+    thread: std.Thread,
+    stop: std.atomic.Value(bool) = .{ .raw = false },
+    published: std.atomic.Value(usize) = .{ .raw = 0 },
+    faults: std.atomic.Value(usize) = .{ .raw = 0 },
+
+    fn start(path: []const u8) !*LiveWriter {
+        const self = try std.testing.allocator.create(LiveWriter);
+        errdefer std.testing.allocator.destroy(self);
+        var db = try RocksDbBackend.open(path, .{ .create = true });
+        errdefer db.close();
+        self.* = .{ .db = db, .thread = undefined };
+        self.thread = try std.Thread.spawn(.{}, LiveWriter.run, .{self});
+        return self;
+    }
+
+    fn finish(self: *LiveWriter) void {
+        self.stop.store(true, .release);
+        self.thread.join();
+        self.db.close();
+        std.testing.allocator.destroy(self);
+    }
+
+    /// A write that failed on this thread ends the stream, and the test asserts the
+    /// count is zero rather than reading the run as a quiet writer.
+    fn fault(self: *LiveWriter) void {
+        _ = self.faults.fetchAdd(1, .monotonic);
+    }
+
+    fn run(self: *LiveWriter) void {
+        var seq: usize = 1;
+        while (!self.stop.load(.acquire)) : (seq += 1) {
+            var key_buf: [32]u8 = undefined;
+            const key = std.fmt.bufPrint(&key_buf, "late_{d}", .{seq}) catch {
+                self.fault();
+                return;
+            };
+            self.db.put("messages", key, "row") catch {
+                self.fault();
+                return;
+            };
+            if (seq % 20 != 0) continue;
+            // The table flush goes first: after either flush the row is in a file
+            // another handle can read, and publishing after both means the probe
+            // never demands a row that was not committed before it started.
+            if (seq % 2000 == 0) flushTables(&self.db) catch {
+                self.fault();
+                return;
+            };
+            flushWal(&self.db) catch {
+                self.fault();
+                return;
+            };
+            self.published.store(seq, .release);
+            // Archive cadence, not a stress loop: a flush every couple of seconds
+            // is what a probe has to settle against, and the pause keeps this
+            // thread off the CPU while the probing thread works.
+            std.Thread.sleep(5 * std.time.ns_per_ms);
+        }
+    }
+};
+
+test "RocksDbBackend: stable read-only open of a missing store reports FileNotFound" {
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    var path_buf: [160]u8 = undefined;
+    const path = try testStoreDir(&tmp, &path_buf);
+
+    try std.testing.expectError(error.FileNotFound, RocksDbBackend.openStableReadOnly(path, .{}));
+    try std.testing.expect(!(try pathExists(path)));
+}
+
+test "RocksDbBackend: data files without CURRENT are a damaged archive, not no data" {
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    var path_buf: [160]u8 = undefined;
+    const path = try testStoreDir(&tmp, &path_buf);
+    try tmp.dir.makePath("db");
+    for ([_][]const u8{ "db/MANIFEST-000001", "db/000005.sst", "db/000007.log" }) |name| {
+        var file = try tmp.dir.createFile(name, .{});
+        file.close();
+    }
+
+    // A store with no CURRENT cannot be opened, and answering "no data" for it
+    // would let a first login claim an account whose archive rows are on disk.
+    const probe = [_]backend.OpenOptions{
+        .{ .read_only = true, .create = false },
+        .{ .create = false },
+    };
+    for (probe) |opts| {
+        try std.testing.expectError(error.RocksDbDamaged, RocksDbBackend.open(path, opts));
+    }
+    try std.testing.expectError(error.RocksDbDamaged, RocksDbBackend.openStableReadOnly(path, .{}));
+    try std.testing.expectEqual(@as(usize, 3), try dirEntryCount(path));
+}
+
+test "RocksDbBackend: a failed write open leaves no data files to be damaged by" {
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    var path_buf: [160]u8 = undefined;
+    const path = try testStoreDir(&tmp, &path_buf);
+    try tmp.dir.makePath("db");
+
+    // What an aborted provisioning attempt actually leaves behind. None of these
+    // hold a row, so the path is still a missing store rather than a damaged one.
+    for ([_][]const u8{ "db/LOCK", "db/LOG", "db/OPTIONS-000005", "db/IDENTITY" }) |name| {
+        var file = try tmp.dir.createFile(name, .{});
+        file.close();
+    }
+    try std.testing.expectError(
+        error.FileNotFound,
+        RocksDbBackend.open(path, .{ .read_only = true, .create = false }),
+    );
+    try std.testing.expectError(error.FileNotFound, RocksDbBackend.openStableReadOnly(path, .{}));
+}
+
+test "RocksDbBackend: stable open retries a crossed flush and returns the row" {
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    var path_buf: [160]u8 = undefined;
+    const path = try testStoreDir(&tmp, &path_buf);
+    // The writer is a handle in this process. A read-only open takes no LOCK, so
+    // both ends of the race are real RocksDB handles without a fork.
+    var writer = try RocksDbBackend.open(path, .{ .create = true });
+    defer writer.close();
+    seam_writer = &writer;
+    defer seam_writer = null;
+    read_only_open_hook = &forceWriterFlushAfterOpen;
+    defer read_only_open_hook = null;
+
+    // A plain read-only open whose snapshot predates a flush answers "no data" for
+    // the row the writer committed after the open returned. That answer is what a
+    // claim probe must never act on.
+    open_window_hits = 0;
+    hook_flush_limit = 1;
+    var plain = try RocksDbBackend.open(path, .{ .read_only = true, .create = false });
+    defer plain.close();
+    try std.testing.expectEqual(@as(usize, 1), open_window_hits);
+    try std.testing.expectEqual(@as(?anyerror, null), seam_error);
+    try std.testing.expect(!(try rowVisible(&plain, 1)));
+
+    // The stable open notices the marker it crossed, closes that handle and tries
+    // again until the version it read is the version the open settled on. Every
+    // row committed before it settles is inside the handle it returns. Background
+    // compaction can add attempts, so the count is a floor.
+    open_window_hits = 0;
+    hook_flush_limit = 2;
+    var stable = try RocksDbBackend.openStableReadOnly(path, .{});
+    defer stable.close();
+    try std.testing.expectEqual(@as(?anyerror, null), seam_error);
+    try std.testing.expect(open_window_hits >= 3);
+    for ([_]usize{ 1, 2 }) |seq| {
+        try std.testing.expect(try rowVisible(&stable, seq));
+    }
+}
+
+test "RocksDbBackend: stable open never loses a committed row to a live writer" {
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    var path_buf: [160]u8 = undefined;
+    const path = try testStoreDir(&tmp, &path_buf);
+    const writer = try LiveWriter.start(path);
+    defer writer.finish();
+
+    // Each probe first reads the writer's published watermark, so the row it demands
+    // existed before the open started. A stable handle that answers "no data" for
+    // it is the bug; the plain-open count next to it is what an unsettled handle
+    // would have answered in the same window.
+    var probes: usize = 0;
+    var settled: usize = 0;
+    var unstable: usize = 0;
+    var plain_misses: usize = 0;
+    var stable_misses: usize = 0;
+    const deadline = std.time.milliTimestamp() + 2000;
+    while (std.time.milliTimestamp() < deadline and probes < 40) : (probes += 1) {
+        const watermark = writer.published.load(.acquire);
+        if (try plainOpenSawWatermark(path, watermark)) |saw| {
+            if (!saw) plain_misses += 1;
+        }
+        var stable = RocksDbBackend.openStableReadOnly(path, .{}) catch |err| {
+            if (err == error.RocksDbUnstable) {
+                unstable += 1;
+                continue;
+            }
+            return err;
+        };
+        defer stable.close();
+        settled += 1;
+        if (watermark == 0) continue;
+        if (!(try rowVisible(&stable, watermark))) stable_misses += 1;
+    }
+
+    // Recorded so the run shows what a live archive costs a probe, not just that
+    // the assertions held. stderr, because the test runner owns stdout.
+    std.debug.print("stable open against a live writer: probes={d} settled={d} unstable={d} " ++
+        "plain_misses={d} streamed={d}\n", .{
+        probes,
+        settled,
+        unstable,
+        plain_misses,
+        writer.published.load(.acquire),
+    });
+    const streamed = writer.published.load(.acquire);
+    try std.testing.expectEqual(@as(usize, 0), writer.faults.load(.acquire));
+    try std.testing.expect(probes >= 5);
+    try std.testing.expect(settled >= 3);
+    try std.testing.expectEqual(@as(usize, 0), stable_misses);
+    // Past one table flush, or the probes above said nothing about a store whose
+    // version was moving under them.
+    try std.testing.expect(streamed > 2000);
+}
+
+test "RocksDbBackend: version marker follows the manifest CURRENT names" {
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    var path_buf: [160]u8 = undefined;
+    const path = try testStoreDir(&tmp, &path_buf);
+    try tmp.dir.makePath("db");
+    // The smallest shape a restored store has: CURRENT naming a manifest.
+    try tmp.dir.writeFile(.{ .sub_path = "db/CURRENT", .data = "MANIFEST-000001\n" });
+    try tmp.dir.writeFile(.{ .sub_path = "db/MANIFEST-000001", .data = "edit_a" });
+
+    const base = (try RocksDbBackend.captureMarker(path)).?;
+    try std.testing.expect(base.same(base));
+
+    // A version edit appended past the written region shows up as a longer file.
+    try tmp.dir.writeFile(.{ .sub_path = "db/MANIFEST-000001", .data = "edit_a_and_b" });
+    const grew = (try RocksDbBackend.captureMarker(path)).?;
+    try std.testing.expect(!grew.same(base));
+
+    // A real manifest is preallocated, so an edit can land with the size unchanged.
+    // Rewriting the same byte count in place is that case: only the mtime moves,
+    // and a marker that read st_size alone would settle on a stale handle.
+    var in_place = try tmp.dir.openFile("db/MANIFEST-000001", .{ .mode = .write_only });
+    defer in_place.close();
+    try in_place.writeAll("edit_x_and_y");
+    const rewritten = (try RocksDbBackend.captureMarker(path)).?;
+    try std.testing.expectEqual(grew.manifest_size, rewritten.manifest_size);
+    try std.testing.expect(!rewritten.same(grew));
+
+    // Pointing CURRENT at another manifest moves it with nothing written at all.
+    try tmp.dir.writeFile(.{ .sub_path = "db/MANIFEST-000100", .data = "edit" });
+    try tmp.dir.writeFile(.{ .sub_path = "db/CURRENT", .data = "MANIFEST-000100\n" });
+    const switched = (try RocksDbBackend.captureMarker(path)).?;
+    try std.testing.expect(!switched.same(rewritten));
+    try std.testing.expectEqualStrings("MANIFEST-000100", switched.current[0..switched.current_len]);
+
+    // Files that carry no version edit must not move it, or a probe would retry
+    // forever against a store whose writer is only committing to its log.
+    const bookkeeping = [_][]const u8{
+        "db/LOCK",
+        "db/LOG",
+        "db/OPTIONS-000005",
+        "db/IDENTITY",
+        "db/000123.tmp",
+        "db/000040.sst",
+        "db/000041.log",
+        "db/000042.log.archived",
+    };
+    for (bookkeeping) |name| {
+        (try tmp.dir.createFile(name, .{})).close();
+        const tidied = (try RocksDbBackend.captureMarker(path)).?;
+        try std.testing.expect(tidied.same(switched));
+    }
 }
