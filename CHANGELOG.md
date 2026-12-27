@@ -87,6 +87,14 @@
   its login window, right passwords given through an alias count as failures;
   with the defaults, 10 lock the alias and 20 lock the client address for 300
   seconds, including others behind the same address (PR #139).
+- **SCRAM login immediately after an auth or service restart.** A login in
+  the restarted `xmppd-auth` daemon's boot wall second can receive
+  `temporary-auth-failure`; it is not a password failure, is never counted
+  toward lockout, and a retry succeeds. Other pre-proof deferrals (replay
+  cache full, credential store error, password-change parameter mismatch,
+  stale or undecodable server nonce) are likewise temporary and uncounted.
+  The boot-second cutoff lasts only for the first
+  `scram_nonce_window_seconds + scram_nonce_skew_seconds` of auth uptime.
 - **Oversized authenticated stanzas are refused without closing the
   session** (PR #141). v0.9.0 silently dropped the part of a stanza that did
   not fit in 16384 bytes, so a message could arrive without its text. 0.9.1

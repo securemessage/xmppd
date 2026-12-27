@@ -34,6 +34,10 @@ pub const DEFAULT_REPLAY_CAPACITY = 16384;
 /// A server nonce is consumable for this long after core mints it. The
 /// handler's configured window replaces this at runtime.
 pub const DEFAULT_NONCE_WINDOW_SECONDS: i64 = 60;
+
+fn monotonicSeconds() i64 {
+    return (std.posix.clock_gettime(.MONOTONIC) catch unreachable).sec;
+}
 /// Forward tolerance for a nonce timestamped a little ahead of the auth
 /// daemon's clock.
 pub const DEFAULT_NONCE_SKEW_SECONDS: i64 = 15;
@@ -370,6 +374,39 @@ fn paramsReply(conn_id: u32, creds: *const sasl.scram.StoredCredentials) protoco
     } };
 }
 
+/// Validate the server nonce's freshness and boot cutoff; null means defer
+/// with temporary-auth-failure without counting a password failure.
+fn nonceIssuedOrDefer(
+    comptime Store: type,
+    self: *handler_mod.AuthHandler(Store),
+    conn_id: u32,
+    server_nonce: []const u8,
+    now: i64,
+) ?i64 {
+    const issued = sasl.scram.serverNonceIssuedInWindow(
+        server_nonce,
+        now,
+        self.replay_window_seconds,
+        self.nonce_skew_seconds,
+    ) orelse {
+        log.info(
+            "SCRAM auth deferred: server nonce stale or undecodable conn={d}",
+            .{conn_id},
+        );
+        return null;
+    };
+    const uptime_seconds = monotonicSeconds() - self.boot_monotonic_seconds;
+    const cutoff_span = self.replay_window_seconds + self.nonce_skew_seconds;
+    if (uptime_seconds <= cutoff_span and issued <= self.replay_floor_seconds) {
+        log.info(
+            "SCRAM auth deferred: server nonce predates this boot conn={d}",
+            .{conn_id},
+        );
+        return null;
+    }
+    return issued;
+}
+
 /// Core->Auth scram_verify: the one-round-trip stateless verify (ADR-6).
 /// Order of checks mirrors the v1 two-step path so outcome reasons stay
 /// identical.
@@ -404,7 +441,7 @@ pub fn handleScramVerify(comptime Store: type, self: *handler_mod.AuthHandler(St
 
     const creds = lookupCredentials(Store, self, account_username) catch |err| switch (err) {
         error.StoreFailed => {
-            self.policy.recordOutcome(account_username, req.client_ip, .failure);
+            log.info("SCRAM auth deferred: credential store failed conn={d}", .{req.conn_id});
             return authFailure(req.conn_id, .temporary_auth_failure);
         },
     } orelse fakeCredentials(&self.scram_secret, account_username);
@@ -426,7 +463,6 @@ pub fn handleScramVerify(comptime Store: type, self: *handler_mod.AuthHandler(St
         // entry and the next attempt re-fetches instead of failing until
         // the cache TTL expires.
         error.ParameterMismatch => {
-            self.policy.recordOutcome(account_username, req.client_ip, .failure);
             metrics.scramStale();
             return protocol.Message{ .scram_stale = .{
                 .conn_id = req.conn_id,
@@ -441,25 +477,11 @@ pub fn handleScramVerify(comptime Store: type, self: *handler_mod.AuthHandler(St
 
     // Freshness covered by the proof: the core embeds its issue time in the
     // server nonce, which the client signs inside server-first. A nonce
-    // outside [now - window, now + skew] is refused; so is one that does
-    // not decode to the timed layout at all.
+    // outside [now - window, now + skew] or undecodable, or one issued at
+    // or before the boot second while the boot cutoff is active, defers.
     const now = std.time.timestamp();
-    const issued = sasl.scram.serverNonceIssuedInWindow(parsed.server_nonce, now, self.replay_window_seconds, self.nonce_skew_seconds) orelse {
-        log.info("SCRAM auth failed: stale or undecodable server nonce conn={d}", .{req.conn_id});
-        self.policy.recordOutcome(account_username, req.client_ip, .failure);
-        return authFailure(req.conn_id, .not_authorized);
-    };
-    // A nonce minted before this daemon booted predates the replay table.
-    // The startup second itself is ambiguous, and a pre-restart nonce may
-    // carry up to skew seconds of future-dating while still passing
-    // freshness, so the empty-table cutoff is floor + skew inclusive. The
-    // client restarts for a challenge outside that cutoff.
-    const restart_cutoff = self.replay_floor_seconds +| self.nonce_skew_seconds;
-    if (issued <= restart_cutoff) {
-        log.info("SCRAM auth failed: server nonce predates this boot conn={d}", .{req.conn_id});
-        self.policy.recordOutcome(account_username, req.client_ip, .failure);
-        return authFailure(req.conn_id, .not_authorized);
-    }
+    _ = nonceIssuedOrDefer(Store, self, req.conn_id, parsed.server_nonce, now) orelse
+        return authFailure(req.conn_id, .temporary_auth_failure);
 
     // The exchange is well-formed and fresh now: atomically consume the
     // server nonce before the proof runs, so concurrent lanes cannot both
@@ -472,9 +494,11 @@ pub fn handleScramVerify(comptime Store: type, self: *handler_mod.AuthHandler(St
         },
         error.CacheFull => {
             // A live-tag eviction would reopen that tag to replay; refuse the
-            // verify instead (counted by authFailure + metrics.replayRefused).
-            log.info("SCRAM auth failed: replay cache probe window full conn={d}", .{req.conn_id});
-            self.policy.recordOutcome(account_username, req.client_ip, .failure);
+            // verify instead and leave the failure counters alone.
+            log.info(
+                "SCRAM auth deferred: replay cache probe window full conn={d}",
+                .{req.conn_id},
+            );
             return authFailure(req.conn_id, .temporary_auth_failure);
         },
     };
@@ -525,15 +549,51 @@ fn testSnonce(buf: *[testkit.SNONCE_B64_LEN]u8) []const u8 {
     return testkit.mintSnonce(buf, std.time.timestamp());
 }
 
-/// Drive one correct alice/pw exchange whose server nonce carries `issued`.
-fn verifyAliceAt(handler: *TestHandler, conn_id: u32, client_ip: []const u8, issued: i64) !?protocol.Message {
+fn testLimiter(allocator: std.mem.Allocator, account_lockout: u16, ip_lockout: u16) !RateLimiter {
+    return RateLimiter.init(allocator, .{
+        .max_per_account = 1000,
+        .max_per_ip = 1000,
+        .window_seconds = 120,
+        .lockout_duration = 300,
+        .lockout_threshold = account_lockout,
+        .ip_lockout_threshold = ip_lockout,
+    });
+}
+
+/// Drive one correct-password exchange whose server nonce carries `issued`.
+fn verifyUserAt(
+    handler: *TestHandler,
+    username: []const u8,
+    password: []const u8,
+    conn_id: u32,
+    client_ip: []const u8,
+    issued: i64,
+) !?protocol.Message {
     const allocator = std.testing.allocator;
-    var client = sasl.ScramClient.init(allocator, "alice", "pw");
+    var client = sasl.ScramClient.init(allocator, username, password);
     defer client.deinit();
     var sf: [512]u8 = undefined;
     var nb: [testkit.SNONCE_B64_LEN]u8 = undefined;
-    const ex = try testkit.scramV2Exchange(handler, &client, conn_id, client_ip, "pw", testkit.mintSnonce(&nb, issued), &sf);
+    const ex = try testkit.scramV2Exchange(
+        handler,
+        &client,
+        conn_id,
+        client_ip,
+        password,
+        testkit.mintSnonce(&nb, issued),
+        &sf,
+    );
     return ex.verify_msg;
+}
+
+/// Drive one correct alice/pw exchange whose server nonce carries `issued`.
+fn verifyAliceAt(
+    handler: *TestHandler,
+    conn_id: u32,
+    client_ip: []const u8,
+    issued: i64,
+) !?protocol.Message {
+    return verifyUserAt(handler, "alice", "pw", conn_id, client_ip, issued);
 }
 
 test "SCRAM v2: full login verifies a proof computed independently of the library" {
@@ -1016,7 +1076,7 @@ test "SCRAM v2: a server nonce older than the freshness window is refused" {
     const stale = std.time.timestamp() - handler.replay_window_seconds - 1;
     const ex = try testkit.scramV2Exchange(&handler, &client, 11, "10.0.0.11", "pw", testkit.mintSnonce(&nb, stale), &sf);
     try std.testing.expect(ex.verify_msg.? == .auth_failure);
-    try std.testing.expectEqualStrings("not-authorized", ex.verify_msg.?.auth_failure.reason);
+    try std.testing.expectEqualStrings("temporary-auth-failure", ex.verify_msg.?.auth_failure.reason);
 }
 
 test "SCRAM v2: a future-dated server nonce beyond skew is refused" {
@@ -1036,7 +1096,7 @@ test "SCRAM v2: a future-dated server nonce beyond skew is refused" {
     const future = std.time.timestamp() + handler.nonce_skew_seconds + 60;
     const ex = try testkit.scramV2Exchange(&handler, &client, 12, "10.0.0.12", "pw", testkit.mintSnonce(&nb, future), &sf);
     try std.testing.expect(ex.verify_msg.? == .auth_failure);
-    try std.testing.expectEqualStrings("not-authorized", ex.verify_msg.?.auth_failure.reason);
+    try std.testing.expectEqualStrings("temporary-auth-failure", ex.verify_msg.?.auth_failure.reason);
 }
 
 test "SCRAM v2: a full probe window refuses the verify rather than evicting a live tag" {
@@ -1065,7 +1125,11 @@ test "SCRAM v2: a full probe window refuses the verify rather than evicting a li
     try std.testing.expectError(error.CacheFull, replayInsert(TestUserStore, &handler, ninth, now));
     try std.testing.expect(replaySeen(TestUserStore, &handler, "live-0", now));
 
-    // At the verify level the refusal is temporary-auth-failure, counted.
+    // At the verify level the refusal is temporary-auth-failure and does
+    // not count toward a lockout.
+    var limiter = try testLimiter(allocator, 1, 1);
+    defer limiter.deinit();
+    handler.setRateLimiter(&limiter);
     metrics.reset();
     var client = sasl.ScramClient.init(allocator, "alice", "pw");
     defer client.deinit();
@@ -1075,6 +1139,7 @@ test "SCRAM v2: a full probe window refuses the verify rather than evicting a li
     try std.testing.expect(ex.verify_msg.? == .auth_failure);
     try std.testing.expectEqualStrings("temporary-auth-failure", ex.verify_msg.?.auth_failure.reason);
     try std.testing.expectEqual(@as(u64, 1), metrics.counters.replay_refusals.load(.monotonic));
+    try std.testing.expect(handler.policy.check("alice", "10.0.0.13") == null);
 }
 
 test "SCRAM: persisted fake secret is created once and stable across loads" {
@@ -1238,7 +1303,7 @@ test "SCRAM v2: a server nonce minted before this boot is refused" {
     var nb: [testkit.SNONCE_B64_LEN]u8 = undefined;
     const ex = try testkit.scramV2Exchange(&handler, &client, 17, "10.0.0.17", "pw", testSnonce(&nb), &sf);
     try std.testing.expect(ex.verify_msg.? == .auth_failure);
-    try std.testing.expectEqualStrings("not-authorized", ex.verify_msg.?.auth_failure.reason);
+    try std.testing.expectEqualStrings("temporary-auth-failure", ex.verify_msg.?.auth_failure.reason);
 }
 
 test "SCRAM v2: a server nonce stamped in the boot second is refused" {
@@ -1258,32 +1323,139 @@ test "SCRAM v2: a server nonce stamped in the boot second is refused" {
 
     const boundary = try verifyAliceAt(&handler, 18, "10.0.0.18", boot);
     try std.testing.expect(boundary.? == .auth_failure);
-    try std.testing.expectEqualStrings("not-authorized", boundary.?.auth_failure.reason);
+    try std.testing.expectEqualStrings("temporary-auth-failure", boundary.?.auth_failure.reason);
 
-    const control = try verifyAliceAt(&handler, 19, "10.0.0.19", boot + handler.nonce_skew_seconds + 1);
+    const control = try verifyAliceAt(&handler, 19, "10.0.0.19", boot + 1);
     try std.testing.expect(control.? == .auth_success);
 }
 
-test "SCRAM v2: a pre-restart nonce at the forward-skew boundary is refused" {
+test "SCRAM v2: the boot cutoff stops after the window plus skew of uptime" {
     const allocator = std.testing.allocator;
     var db = try MemoryBackend.open("", .{});
     defer db.close();
     var store = TestUserStore.init(&db);
     try store.addUser(allocator, "alice", "pw");
-    // boot + skew is the most future-dated stamp a pre-restart challenge
-    // can carry while remaining inside the freshness check at startup.
-    const boot = std.time.timestamp() - 1;
-    var handler = try TestHandler.init(allocator, &store, .{
-        .nonce_floor_seconds = boot,
-    });
+    // Floor in the future models a clock set back after boot; a correct
+    // password must succeed once uptime passes window + skew.
+    const floor = std.time.timestamp() + 3600;
+    var handler = try TestHandler.init(allocator, &store, .{ .nonce_floor_seconds = floor });
     defer handler.deinit();
+    var limiter = try testLimiter(allocator, 1, 1);
+    defer limiter.deinit();
+    handler.setRateLimiter(&limiter);
 
-    const boundary = try verifyAliceAt(&handler, 20, "10.0.0.20", boot + handler.nonce_skew_seconds);
-    try std.testing.expect(boundary.? == .auth_failure);
-    try std.testing.expectEqualStrings("not-authorized", boundary.?.auth_failure.reason);
+    const inside = try verifyAliceAt(&handler, 20, "10.0.0.20", std.time.timestamp());
+    try std.testing.expect(inside.? == .auth_failure);
+    try std.testing.expectEqualStrings("temporary-auth-failure", inside.?.auth_failure.reason);
+    try std.testing.expect(handler.policy.check("alice", "10.0.0.20") == null);
 
-    const control = try verifyAliceAt(&handler, 21, "10.0.0.21", boot + handler.nonce_skew_seconds + 1);
-    try std.testing.expect(control.? == .auth_success);
+    handler.boot_monotonic_seconds = monotonicSeconds() -
+        (handler.replay_window_seconds + handler.nonce_skew_seconds) - 1;
+    const past = try verifyAliceAt(&handler, 21, "10.0.0.20", std.time.timestamp());
+    try std.testing.expect(past.? == .auth_success);
+}
+
+test "SCRAM v2: stale, future-dated and undecodable server nonces defer without counting" {
+    const allocator = std.testing.allocator;
+    var db = try MemoryBackend.open("", .{});
+    defer db.close();
+    var store = TestUserStore.init(&db);
+    try store.addUser(allocator, "alice", "pw");
+    var handler = try TestHandler.init(allocator, &store, testkit.test_handler_opts);
+    defer handler.deinit();
+    var limiter = try testLimiter(allocator, 1, 1);
+    defer limiter.deinit();
+    handler.setRateLimiter(&limiter);
+
+    const ip = "10.0.0.14";
+    const now = std.time.timestamp();
+    var sf: [512]u8 = undefined;
+    var nb: [testkit.SNONCE_B64_LEN]u8 = undefined;
+    var nb_future: [testkit.SNONCE_B64_LEN]u8 = undefined;
+    const cases = [_][]const u8{
+        testkit.mintSnonce(&nb, now - handler.replay_window_seconds - 1),
+        "AAAA",
+        testkit.mintSnonce(&nb_future, now + handler.nonce_skew_seconds + 60),
+    };
+    for (cases, 0..) |nonce, idx| {
+        var client = sasl.ScramClient.init(allocator, "alice", "pw");
+        defer client.deinit();
+        const ex = try testkit.scramV2Exchange(
+            &handler,
+            &client,
+            @intCast(30 + idx),
+            ip,
+            "pw",
+            nonce,
+            &sf,
+        );
+        try std.testing.expectEqualStrings(
+            "temporary-auth-failure",
+            ex.verify_msg.?.auth_failure.reason,
+        );
+        try std.testing.expect(handler.policy.check("alice", ip) == null);
+    }
+    // Fresh login still succeeds; the deferred refusals left no lock.
+    const fresh = try verifyAliceAt(&handler, 32, ip, std.time.timestamp());
+    try std.testing.expect(fresh.? == .auth_success);
+}
+
+test "SCRAM v2: boot-window refusals never lock the account or address" {
+    const allocator = std.testing.allocator;
+    var db = try MemoryBackend.open("", .{});
+    defer db.close();
+    var store = TestUserStore.init(&db);
+    try store.addUser(allocator, "alice", "pw");
+    try store.addUser(allocator, "bob", "pw");
+    const boot = std.time.timestamp() - 1;
+    var handler = try TestHandler.init(allocator, &store, .{ .nonce_floor_seconds = boot });
+    defer handler.deinit();
+    var limiter = try testLimiter(allocator, 10, 20);
+    defer limiter.deinit();
+    handler.setRateLimiter(&limiter);
+
+    const ip = "10.0.0.40";
+    for (0..12) |i| {
+        const a = try verifyUserAt(&handler, "alice", "pw", @intCast(40 + i), ip, boot);
+        try std.testing.expectEqualStrings("temporary-auth-failure", a.?.auth_failure.reason);
+        const b = try verifyUserAt(&handler, "bob", "pw", @intCast(60 + i), ip, boot);
+        try std.testing.expectEqualStrings("temporary-auth-failure", b.?.auth_failure.reason);
+    }
+    try std.testing.expect(handler.policy.check("alice", ip) == null);
+    try std.testing.expect(handler.policy.check("bob", ip) == null);
+    try std.testing.expect(handler.policy.check("", ip) == null);
+    const fresh = try verifyUserAt(&handler, "alice", "pw", 90, ip, std.time.timestamp());
+    try std.testing.expect(fresh.? == .auth_success);
+}
+
+test "SCRAM v2: a wrong password after the window still counts and locks" {
+    const allocator = std.testing.allocator;
+    var db = try MemoryBackend.open("", .{});
+    defer db.close();
+    var store = TestUserStore.init(&db);
+    try store.addUser(allocator, "alice", "pw");
+    var handler = try TestHandler.init(allocator, &store, testkit.test_handler_opts);
+    defer handler.deinit();
+    var limiter = try testLimiter(allocator, 10, 20);
+    defer limiter.deinit();
+    handler.setRateLimiter(&limiter);
+
+    const ip = "10.0.0.50";
+    for (0..10) |i| {
+        const wrong = try verifyUserAt(
+            &handler,
+            "alice",
+            "wrong",
+            @intCast(100 + i),
+            ip,
+            std.time.timestamp(),
+        );
+        try std.testing.expectEqualStrings("not-authorized", wrong.?.auth_failure.reason);
+    }
+    const chk = handler.policy.check("alice", ip);
+    try std.testing.expect(chk != null and chk.? == .account_disabled);
+    const locked = try verifyUserAt(&handler, "alice", "pw", 111, ip, std.time.timestamp());
+    try std.testing.expectEqualStrings("account-disabled", locked.?.auth_failure.reason);
 }
 
 test "SCRAM v2: handler init fails when the replay table cannot be allocated" {
@@ -1332,6 +1504,9 @@ test "SCRAM v2: params stale after a password change answer scram_stale; next at
     try store.addUser(allocator, "alice", "pw1");
     var handler = try TestHandler.init(allocator, &store, testkit.test_handler_opts);
     defer handler.deinit();
+    var limiter = try testLimiter(allocator, 1, 1);
+    defer limiter.deinit();
+    handler.setRateLimiter(&limiter);
     var pool = testkit.TestCryptoPool{ .allocator = allocator };
     try pool.start(1);
     defer pool.stop();
@@ -1385,6 +1560,10 @@ test "SCRAM v2: params stale after a password change answer scram_stale; next at
     try std.testing.expect(stale == .scram_stale);
     try std.testing.expectEqualStrings("alice", stale.scram_stale.username);
 
+    // The stale-params signal is not a password failure and does not move
+    // lockout counters.
+    try std.testing.expect(handler.policy.check("alice", "10.0.0.1") == null);
+
     // Next attempt, params re-fetched after the eviction: the new password
     // verifies in one round trip.
     var nb2: [testkit.SNONCE_B64_LEN]u8 = undefined;
@@ -1393,6 +1572,78 @@ test "SCRAM v2: params stale after a password change answer scram_stale; next at
     defer client2.deinit();
     const ex = try testkit.scramV2Exchange(&handler, &client2, 2, "10.0.0.1", "pw2", testSnonce(&nb2), &sf2);
     try std.testing.expect(ex.verify_msg.? == .auth_success);
+}
+
+test "SCRAM v2: credential store failures defer without counting" {
+    const allocator = std.testing.allocator;
+    const FlakyStore = struct {
+        backing: *TestUserStore,
+        fail: bool = false,
+        pub const capabilities = .{ .lookup = true };
+        pub fn lookup(
+            self: *@This(),
+            alloc: std.mem.Allocator,
+            username: []const u8,
+        ) !?sasl.scram.StoredCredentials {
+            if (self.fail) return error.StoreFailed;
+            return self.backing.lookup(alloc, username);
+        }
+    };
+    var db = try MemoryBackend.open("", .{});
+    defer db.close();
+    var store = TestUserStore.init(&db);
+    try store.addUser(allocator, "alice", "pw");
+    var flaky = FlakyStore{ .backing = &store };
+    var handler = try handler_mod.AuthHandler(FlakyStore).init(
+        allocator,
+        &flaky,
+        testkit.test_handler_opts,
+    );
+    defer handler.deinit();
+    var limiter = try testLimiter(allocator, 1, 1);
+    defer limiter.deinit();
+    handler.setRateLimiter(&limiter);
+
+    const creds = (try store.lookup(allocator, "alice")) orelse return error.NoCredentials;
+    var salt: [64]u8 = undefined;
+    @memcpy(salt[0..creds.salt.len], &creds.salt);
+    const iters = creds.iteration_count;
+
+    var client = sasl.ScramClient.init(allocator, "alice", "pw");
+    defer client.deinit();
+    const first = try sasl.scram.parseClientFirst(try client.clientFirst());
+    var nb: [testkit.SNONCE_B64_LEN]u8 = undefined;
+    var sf: [512]u8 = undefined;
+    const sfirst = testkit.serverFirst(
+        &sf,
+        first.client_nonce,
+        testSnonce(&nb),
+        salt[0..creds.salt.len],
+        iters,
+    );
+    try client.parseServerFirst(sfirst);
+    var salted: [32]u8 = undefined;
+    sasl.scram.pbkdf2(
+        "pw",
+        client.salt_raw[0..client.salt_raw_len],
+        client.iteration_count,
+        &salted,
+    );
+    const final = try client.clientFinal(salted);
+
+    flaky.fail = true;
+    const reply = handleSync(&handler, .{ .scram_verify = .{
+        .conn_id = 1,
+        .client_ip = "10.0.0.15",
+        .cb_type = 0,
+        .cb_data = "",
+        .gs2_flag = first.gs2_flag,
+        .client_first_bare = first.bare,
+        .server_first = sfirst,
+        .client_final = final,
+    } }) orelse return error.NoResponse;
+    try std.testing.expectEqualStrings("temporary-auth-failure", reply.auth_failure.reason);
+    try std.testing.expect(handler.policy.check("alice", "10.0.0.15") == null);
 }
 
 test "a credential cache hit needs the account name, not only its hash" {

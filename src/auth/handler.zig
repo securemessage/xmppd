@@ -210,12 +210,17 @@ pub fn AuthHandler(comptime Store: type) type {
         /// tolerance (auth.scram_nonce_skew_seconds).
         replay_window_seconds: i64 = scram_mech.DEFAULT_NONCE_WINDOW_SECONDS,
         nonce_skew_seconds: i64 = scram_mech.DEFAULT_NONCE_SKEW_SECONDS,
-        /// Verifier startup wall second. Timed server nonces through
-        /// floor + nonce_skew_seconds inclusive are refused: the startup
-        /// second is ambiguous, future-dated pre-restart nonces can reach
-        /// that bound, and an empty replay table cannot prove either kind
-        /// was never consumed.
+        /// Verifier startup wall second. While the daemon's monotonic uptime
+        /// is at most replay_window_seconds + nonce_skew_seconds, timed
+        /// server nonces issued at or before this boot second are deferred
+        /// (temporary-auth-failure, not counted): core and auth share one
+        /// host clock, so this rejects pre-restart nonces and the ambiguous
+        /// boot second without a skew-length wait, and the uptime bound stops
+        /// a backward clock step from blocking logins indefinitely.
         replay_floor_seconds: i64 = 0,
+        /// Monotonic second when the verifier booted; bounds the boot cutoff
+        /// to replay_window_seconds + nonce_skew_seconds of uptime.
+        boot_monotonic_seconds: i64 = 0,
         /// Admission policy: permanent locks and the rate limiter.
         policy: policy_mod.Policy = .{},
         /// Registration configuration.
@@ -284,6 +289,7 @@ pub fn AuthHandler(comptime Store: type) type {
         /// nonzero: failing its allocation fails init, so the daemon
         /// cannot start up silently refusing every verify.
         pub fn init(allocator: std.mem.Allocator, store: *Store, opts: InitOpts) !Self {
+            const boot_monotonic = (std.posix.clock_gettime(.MONOTONIC) catch unreachable).sec;
             var handler = Self{
                 .store = store,
                 .allocator = allocator,
@@ -291,6 +297,7 @@ pub fn AuthHandler(comptime Store: type) type {
                 .replay_window_seconds = opts.nonce_window_seconds,
                 .nonce_skew_seconds = opts.nonce_skew_seconds,
                 .replay_floor_seconds = opts.nonce_floor_seconds orelse std.time.timestamp(),
+                .boot_monotonic_seconds = boot_monotonic,
             };
             if (opts.replay_capacity > 0) {
                 handler.replay_entries = try allocator.alloc(scram_mech.ReplayEntry, opts.replay_capacity);
