@@ -278,6 +278,161 @@ pub const MamCollecting = enum {
     rsm_before,
 };
 
+/// Intrusive per-worker overflow-pending list over `*Session` (FIFO, O(1)
+/// link/unlink/pop), the reap sibling of connection.zig's DirtyList.
+/// Session.markOverflow links a session whose outbound delivery overflowed,
+/// and the batch-end reapOutboundOverflow pops each link once. Link is
+/// idempotent, so repeated marks queue one node and one reap, and
+/// Session.deinit can detach from any chain position.
+pub const OverflowList = struct {
+    head: ?*Session = null,
+    tail: ?*Session = null,
+    /// Linked-session count; a reap walk bounded by the count at its start
+    /// leaves mid-walk marks for the next batch instead of popping twice.
+    count: usize = 0,
+
+    /// Append `s` if it is not linked already (idempotent).
+    pub fn link(l: *OverflowList, s: *Session) void {
+        if (s.on_overflow) return;
+        s.on_overflow = true;
+        s.overflow_prev = l.tail;
+        s.overflow_next = null;
+        if (l.tail) |t| t.overflow_next = s else l.head = s;
+        l.tail = s;
+        l.count += 1;
+    }
+
+    /// Detach `s` without disturbing the order of the rest.
+    pub fn unlink(l: *OverflowList, s: *Session) void {
+        if (!s.on_overflow) return;
+        if (s.overflow_prev) |p| p.overflow_next = s.overflow_next else l.head = s.overflow_next;
+        if (s.overflow_next) |n| n.overflow_prev = s.overflow_prev else l.tail = s.overflow_prev;
+        s.overflow_next = null;
+        s.overflow_prev = null;
+        s.on_overflow = false;
+        l.count -= 1;
+    }
+
+    /// Remove and return the head, or null.
+    pub fn pop(l: *OverflowList) ?*Session {
+        const s = l.head orelse return null;
+        l.unlink(s);
+        return s;
+    }
+
+    pub fn empty(l: *const OverflowList) bool {
+        return l.head == null;
+    }
+};
+
+/// The worker's overflow-pending reap lists; kept in a global table so the
+/// Server struct stays the size it had before this list existed.
+pub var worker_overflow_lists: [metrics.MAX_WORKERS]OverflowList = @splat(.{});
+
+/// Overflow list for a Session never bound to a worker (unit tests, the
+/// window before bindOverflow); threadlocal matches the dirty fallback.
+threadlocal var fallback_overflow_list: OverflowList = .{};
+
+/// The overflow list a session on `worker_id` binds at accept
+/// (Session.bindOverflow). Ids past the table share the threadlocal
+/// fallback so a misconfigured worker can never index out of bounds.
+pub fn overflowForWorker(worker_id: u16) *OverflowList {
+    if (worker_id < metrics.MAX_WORKERS) return &worker_overflow_lists[worker_id];
+    return &fallback_overflow_list;
+}
+
+test "OverflowList: duplicate links keep one node; pop and unlink are idempotent" {
+    var l: OverflowList = .{};
+    var a: Session = undefined;
+    var b: Session = undefined;
+    a.init(-1, 1, "localhost", false, std.testing.allocator);
+    defer a.deinit();
+    b.init(-1, 2, "localhost", false, std.testing.allocator);
+    defer b.deinit();
+
+    l.link(&a);
+    l.link(&a);
+    l.link(&b);
+    l.link(&b);
+    try std.testing.expectEqual(@as(usize, 2), l.count);
+
+    // FIFO: first linked pops first; an empty pop is null.
+    try std.testing.expectEqual(&a, l.pop().?);
+    try std.testing.expect(!a.on_overflow);
+    try std.testing.expectEqual(&b, l.pop().?);
+    try std.testing.expectEqual(@as(?*Session, null), l.pop());
+    try std.testing.expect(l.empty());
+
+    // unlink is safe on unlinked sessions; a mid-chain unlink keeps the rest.
+    l.unlink(&a);
+    l.link(&a);
+    l.link(&b);
+    l.unlink(&a);
+    try std.testing.expectEqual(@as(usize, 1), l.count);
+    try std.testing.expectEqual(&b, l.head);
+    try std.testing.expect(!a.on_overflow);
+}
+
+test "markOverflow: flags once, links once on the bound list, unlinks at deinit" {
+    var l: OverflowList = .{};
+    var s: Session = undefined;
+    s.init(-1, 1, "localhost", false, std.testing.allocator);
+    s.bindOverflow(&l);
+    s.markOverflow();
+    s.markOverflow(); // duplicate marks queue one entry
+    try std.testing.expect(s.sm_overflow);
+    try std.testing.expectEqual(@as(usize, 1), l.count);
+
+    // Teardown frees the memory: nothing may stay linked.
+    s.deinit();
+    try std.testing.expect(!s.on_overflow);
+    try std.testing.expect(l.empty());
+
+    // An unbound session (unit tests) sets the flag and links nowhere.
+    var u: Session = undefined;
+    u.init(-1, 2, "localhost", false, std.testing.allocator);
+    defer u.deinit();
+    u.markOverflow();
+    try std.testing.expect(u.sm_overflow);
+    try std.testing.expect(!u.on_overflow);
+    try std.testing.expect(l.empty());
+}
+
+test "OverflowList: a snapshot-bounded walk leaves mid-walk links for the next pass" {
+    var l: OverflowList = .{};
+    var a: Session = undefined;
+    var b: Session = undefined;
+    var mid: Session = undefined;
+    a.init(-1, 1, "localhost", false, std.testing.allocator);
+    defer a.deinit();
+    b.init(-1, 2, "localhost", false, std.testing.allocator);
+    defer b.deinit();
+    mid.init(-1, 3, "localhost", false, std.testing.allocator);
+    defer mid.deinit();
+
+    l.link(&a);
+    l.link(&b);
+    var todo = l.count;
+    var visited: usize = 0;
+    while (todo > 0) : (todo -= 1) {
+        const s = l.pop() orelse break;
+        visited += 1;
+        if (visited == 1) l.link(&mid); // a mark raised while the walk runs
+        _ = s;
+    }
+    try std.testing.expectEqual(@as(usize, 2), visited);
+    try std.testing.expectEqual(&mid, l.head);
+    try std.testing.expectEqual(@as(usize, 1), l.count);
+}
+
+test "overflowForWorker: slot ids index the table, past-table ids use the fallback" {
+    try std.testing.expectEqual(&worker_overflow_lists[0], overflowForWorker(0));
+    try std.testing.expectEqual(
+        &fallback_overflow_list,
+        overflowForWorker(@intCast(metrics.MAX_WORKERS)),
+    );
+}
+
 /// Per-connection session state. Bundles a Connection with its XML parser,
 /// XMPP stream FSM, and SASL state.
 pub const Session = struct {
@@ -534,6 +689,16 @@ pub const Session = struct {
     /// at batch end: live sessions get resource-constraint; detached sessions
     /// are destroyed because they cannot be resumed safely.
     sm_overflow: bool = false,
+    /// Intrusive links for the overflow list bound by bindOverflow:
+    /// markOverflow appends, the batch-end reapOutboundOverflow pops, and
+    /// deinit detaches so the chain never outlives the session. conn.close()
+    /// leaves them: a detached session stays pending its reap.
+    overflow_next: ?*Session = null,
+    overflow_prev: ?*Session = null,
+    on_overflow: bool = false,
+    /// The worker's overflow list, or null before bindOverflow; an unbound
+    /// markOverflow sets the flag without linking.
+    overflow_list: ?*OverflowList = null,
     /// T178: an <r/> ack request is in flight (sent when the unacked queue
     /// crossed the threshold, cleared on <a/>). Prevents <r/> spam while
     /// waiting for the client — and guarantees that a queue reaching full
@@ -574,6 +739,9 @@ pub const Session = struct {
     }
 
     pub fn deinit(self: *Session) void {
+        // The pending overflow chain must not outlive the session: unlink
+        // from any list position before anything else is released.
+        if (self.overflow_list) |list| list.unlink(self);
         std.debug.assert(self.tls_deferred_until_ms == 0);
         if (self.sm_unacked) |queue| {
             queue.deinit();
@@ -721,15 +889,21 @@ pub const Session = struct {
         };
     }
 
-    /// Flag this session's outbound overflow and link its connection on
-    /// the worker's overflow-pending list; the batch-end
-    /// reapOutboundOverflow visits only linked sessions instead of
-    /// scanning every slot. The early return keeps repeated marks (one
+    /// Point this session's overflow links at the worker's reap list,
+    /// beside conn.bindOutbox at accept. Unbound sessions still get the
+    /// flag from markOverflow but are never visited by the reaper.
+    pub fn bindOverflow(self: *Session, list: *OverflowList) void {
+        self.overflow_list = list;
+    }
+
+    /// Flag this session's outbound overflow and link it on the bound
+    /// worker's overflow-pending list for the batch-end
+    /// reapOutboundOverflow. The early return keeps repeated marks (one
     /// slow reader failing many deliveries) at one list node and one reap.
     pub fn markOverflow(self: *Session) void {
         if (self.sm_overflow) return;
         self.sm_overflow = true;
-        self.conn.linkOverflow();
+        if (self.overflow_list) |list| list.link(self);
     }
 
     /// Track an outbound stanza for SM purposes.
