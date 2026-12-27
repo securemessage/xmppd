@@ -438,6 +438,12 @@ pub const OidcStore = struct {
     /// (S3/T-FB6FD8B2): an existing mapping wins permanently; the
     /// suggestion claim is only a first-login localpart hint and never
     /// binds identity.
+    ///
+    /// Call only from an IdpPool worker, never from the event loop: a first login
+    /// runs the account-data probe, which opens the op and archive stores and can
+    /// block. A replay of a completed exchange renders from the Answer and never
+    /// reaches this, so it does not probe; and a resolve for a subject that is
+    /// already bound reads one forward row and opens no archive either.
     fn bindIdentity(self: *OidcStore, allocator: Allocator, iss: []const u8, sub: []const u8, suggestion: []const u8, out: *Identity) BindVerdict {
         const ops = self.bindings orelse {
             log.warn("OIDC: no identity binding store configured", .{});
@@ -2417,6 +2423,44 @@ test "OidcStore: replay returns identity, rejection and temporary failure" {
         store.validatePassword(allocator, "alice", "pw"),
     );
     store.answer = null;
+}
+
+test "OidcStore: a replayed exchange never resolves a binding" {
+    const allocator = std.testing.allocator;
+    const Counting = struct {
+        calls: usize = 0,
+        fn resolve(
+            ctx: *anyopaque,
+            _: Allocator,
+            _: []const u8,
+            _: []const u8,
+            _: []const u8,
+            lp_out: *[oidc_ids.max_localpart_len]u8,
+        ) anyerror!oidc_ids.Resolution {
+            const self: *@This() = @ptrCast(@alignCast(ctx));
+            self.calls += 1;
+            @memcpy(lp_out[0..5], "alice");
+            return .{ .bound = 5 };
+        }
+    };
+    var store = testStore(allocator, .{});
+    defer store.deinit();
+    var counter = Counting{};
+    store.bindings = .{ .ctx = &counter, .resolve_fn = Counting.resolve };
+
+    const cred = Credential{ .password = .{ .username = "alice", .password = "pw" } };
+    var id: Identity = .{};
+    @memcpy(id.username_buf[0..5], "alice");
+    id.username_len = 5;
+    const digest = credentialDigest(cred);
+    store.answer = &Answer{ .verdict = .verified, .identity = id, .input_digest = digest };
+    defer store.answer = null;
+
+    const name = (try store.validatePassword(allocator, "alice", "pw")).?;
+    try std.testing.expectEqualStrings("alice", name);
+    // The claim probe runs inside resolve, so a credential replayed on the loop
+    // opens no op or archive handle and blocks the loop on no store I/O.
+    try std.testing.expectEqual(@as(usize, 0), counter.calls);
 }
 
 /// Write a fresh self-signed cert+key for "localhost" into `dir` via the

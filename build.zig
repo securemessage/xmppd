@@ -2402,6 +2402,25 @@ pub fn build(b: *std.Build) void {
     });
     const run_archive_store_real_tests = b.addRunArtifact(archive_store_real_tests);
 
+    // Claim probe against the real archive backend: the Resolver suites run on
+    // LMDB and doubles, so this proves the settled open, the missing-store
+    // verdict and the damaged-archive verdict on RocksDB.
+    const oidc_probe_real_test_mod = b.createModule(.{
+        .root_source_file = b.path("src/store/oidc_probe_real_backend_tests.zig"),
+        .target = target,
+        .optimize = optimize,
+        .link_libc = true,
+    });
+    oidc_probe_real_test_mod.addImport("backend", backend_test_mod);
+    oidc_probe_real_test_mod.addImport("oidc_identity_store", oidc_identity_store_test_mod);
+    oidc_probe_real_test_mod.addImport("lmdb_backend", lmdb_backend_test_mod);
+    oidc_probe_real_test_mod.addImport("rocksdb_backend", rocksdb_backend_test_mod);
+    const oidc_probe_real_tests = b.addTest(.{
+        .name = "oidc-probe-real-backend-tests",
+        .root_module = oidc_probe_real_test_mod,
+    });
+    const run_oidc_probe_real_tests = b.addRunArtifact(oidc_probe_real_tests);
+
     const migrate_precis_backend_test_mod = b.createModule(.{
         .root_source_file = b.path("src/ctl/migrate_precis_backends_test.zig"),
         .target = target,
@@ -2647,6 +2666,7 @@ pub fn build(b: *std.Build) void {
     test_step.dependOn(&run_migrate_precis_backend_tests.step);
     test_step.dependOn(&run_migrate_archive_tests.step);
     test_step.dependOn(&run_archive_store_real_tests.step);
+    test_step.dependOn(&run_oidc_probe_real_tests.step);
     test_step.dependOn(&run_auth_main_tests.step);
     test_step.dependOn(&run_auth_lane_runner_tests.step);
     test_step.dependOn(&precis_frame_check.step);
