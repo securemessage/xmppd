@@ -1645,7 +1645,437 @@ test "migrate-precis separates two source spellings folding to one target" {
                     if (std.mem.indexOf(u8, value, "NAPLES") != null) saw_naples = true;
                 }
             }
+            try by_contact.check();
             try std.testing.expect(saw_upper and saw_naples);
         }
     }
+}
+
+/// The migrate-precis completion-marker namespace. It is deliberately unregistered
+/// in the backend contract, so a test names it by its bytes, as the tool does.
+const ns_migration_state: []const u8 = &[_]u8{
+    'm', 'i', 'g', 'r', 'a', 't', 'e', '-', 's', 't', 'a', 't', 'e',
+};
+
+/// Test double: a scan of one namespace ends the way a corrupt block ends one. next()
+/// stops and check() reports the fault, which is the shape the real backends use.
+/// `fault_nth` picks which open of that namespace breaks, so a plan that reads the
+/// same namespace twice can be aimed at a single pass.
+const FaultScanBackend = struct {
+    inner: backend_mod.MemoryBackend,
+    compound_mutex: std.Thread.Mutex = .{},
+    fault_ns: []const u8 = "",
+    fault_nth: usize = 1,
+    opens: usize = 0,
+
+    pub const Iterator = struct {
+        inner: backend_mod.MemoryBackend.Iterator,
+        left: usize,
+        truncated: bool = false,
+
+        pub fn next(self: *Iterator) ?backend_mod.Entry {
+            if (self.left == 0) {
+                self.truncated = true;
+                return null;
+            }
+            self.left -= 1;
+            return self.inner.next();
+        }
+
+        pub fn check(self: *Iterator) !void {
+            if (self.truncated) return error.ScanFault;
+            try self.inner.check();
+        }
+
+        pub fn deinit(self: *Iterator) void {
+            self.inner.deinit();
+        }
+    };
+
+    pub fn open(path: []const u8, opts: backend_mod.OpenOptions) !FaultScanBackend {
+        return .{ .inner = try backend_mod.MemoryBackend.open(path, opts) };
+    }
+
+    pub fn close(self: *FaultScanBackend) void {
+        self.inner.close();
+    }
+
+    pub fn get(
+        self: *FaultScanBackend,
+        allocator: std.mem.Allocator,
+        ns: []const u8,
+        key: []const u8,
+    ) !?[]u8 {
+        return self.inner.get(allocator, ns, key);
+    }
+
+    pub fn put(self: *FaultScanBackend, ns: []const u8, key: []const u8, value: []const u8) !void {
+        try self.inner.put(ns, key, value);
+    }
+
+    pub fn delete(self: *FaultScanBackend, ns: []const u8, key: []const u8) !void {
+        try self.inner.delete(ns, key);
+    }
+
+    pub fn iterator(self: *FaultScanBackend, ns: []const u8, prefix: []const u8) !Iterator {
+        const inner = try self.inner.iterator(ns, prefix);
+        const whole: usize = std.math.maxInt(usize);
+        if (!std.mem.eql(u8, ns, self.fault_ns)) return .{ .inner = inner, .left = whole };
+        self.opens += 1;
+        // Only the chosen open truncates; every other read of the namespace is
+        // complete, so the test proves which scan the caller failed to interrogate.
+        if (self.opens == self.fault_nth) return .{ .inner = inner, .left = 0 };
+        return .{ .inner = inner, .left = whole };
+    }
+
+    pub const WriteBatch = struct {
+        inner: backend_mod.MemoryBackend.WriteBatch,
+
+        pub fn put(self: *WriteBatch, ns: []const u8, key: []const u8, value: []const u8) !void {
+            try self.inner.put(ns, key, value);
+        }
+
+        pub fn putIfAbsent(
+            self: *WriteBatch,
+            ns: []const u8,
+            key: []const u8,
+            value: []const u8,
+        ) !void {
+            try self.inner.putIfAbsent(ns, key, value);
+        }
+
+        pub fn get(
+            self: *WriteBatch,
+            allocator: std.mem.Allocator,
+            ns: []const u8,
+            key: []const u8,
+        ) !?[]u8 {
+            return self.inner.get(allocator, ns, key);
+        }
+
+        pub fn delete(self: *WriteBatch, ns: []const u8, key: []const u8) !void {
+            try self.inner.delete(ns, key);
+        }
+
+        pub fn commit(self: *WriteBatch) !void {
+            try self.inner.commit();
+        }
+
+        pub fn abort(self: *WriteBatch) void {
+            self.inner.abort();
+        }
+    };
+
+    pub fn writeBatch(self: *FaultScanBackend) !WriteBatch {
+        return .{ .inner = try self.inner.writeBatch() };
+    }
+};
+
+const ts8_one = "\x00\x00\x00\x00\x00\x00\x00\x01";
+
+/// One account spelled the unprepared way in every database: a users row and its
+/// lock, a roster that references it, both offline pointer generations, and the
+/// archive pair. Each of these is a namespace the plan scans.
+fn seedFaultRows(auth: anytype, op: anytype, archive: anytype) !void {
+    try auth.put(NS_USERS, "NaplesTB", "saltandkeys");
+    try auth.put(NS_LOCKS, "NaplesTB", "\x01\x00\x00\x00\x00");
+    try op.put(NS_ROSTERS, "alice@us.example\x00NaplesTB@us.example", "\x03\x00\x00");
+    try op.put(NS_OFFLINE_V2, "NaplesTB@us.example\x00" ++ ts8_one, ts8_one ++ "\x00\x00\x00\x03id1alice@us.example/res");
+    try op.put(NS_OFFLINE, "NaplesTB@us.example\x00" ++ ts8_one ++ "\x00id1", "<message>legacy held stanza</message>");
+    try archive.put(NS_MESSAGES, "NaplesTB@us.example\x00" ++ ts8_one ++ "\x00id1",
+        \\<message from='NaplesTB@us.example/r' to='alice@us.example'>x</message>
+    );
+    try archive.put(NS_BY_CONTACT, "NaplesTB@us.example\x00alice@us.example\x00" ++ ts8_one ++ "\x00id1", "id1");
+}
+
+/// The plan must stop with `fault` instead of returning: a returned rename set is what
+/// the tool reports as the whole migration and what --apply then rewrites.
+fn expectPlanFault(
+    fault: anyerror,
+    auth: anytype,
+    op: anytype,
+    archive: anytype,
+    domains: []const []const u8,
+) !void {
+    const allocator = std.testing.allocator;
+    var plan = migrate.planMigration(allocator, auth, op, archive, domains, null) catch |err| {
+        try std.testing.expectEqual(fault, err);
+        return;
+    };
+    plan.deinit();
+    return error.TestUnexpectedResult;
+}
+
+test "migrate-precis fails the plan when any namespace scan cannot finish" {
+    // Goal: no partial rename set is ever reported as the whole migration, whichever
+    // scan the store could not read. Method: seed every scanned namespace, then run
+    // the plan once per site with a double that ends exactly that scan on a fault.
+    // Without the check() calls the plan came back with the renames it managed to
+    // collect and the caller would have applied it as a complete migration.
+    const allocator = std.testing.allocator;
+    const domains = [_][]const u8{"us.example"};
+
+    {
+        // Control: the same seeded stores, unfaulted, plan the renames.
+        var auth = try FaultScanBackend.open("", .{});
+        defer auth.close();
+        var op = try FaultScanBackend.open("", .{});
+        defer op.close();
+        var archive = try FaultScanBackend.open("", .{});
+        defer archive.close();
+        try seedFaultRows(&auth, &op, &archive);
+        var plan = try migrate.planMigration(allocator, &auth, &op, &archive, &domains, null);
+        defer plan.deinit();
+        try std.testing.expect(plan.renames.items.len > 0);
+    }
+
+    const Site = struct { db: u8, ns: []const u8, nth: usize };
+    const sites = [_]Site{
+        .{ .db = 0, .ns = NS_USERS, .nth = 1 }, // planNamespace over the users keys
+        .{ .db = 0, .ns = NS_USERS, .nth = 2 }, // the users-source set for reference dedup
+        .{ .db = 0, .ns = NS_LOCKS, .nth = 1 }, // planNamespace over the locks
+        .{ .db = 1, .ns = NS_OFFLINE_V2, .nth = 1 }, // the v2 queue scan
+        .{ .db = 1, .ns = NS_OFFLINE, .nth = 1 }, // the legacy pointer drain
+        .{ .db = 1, .ns = NS_ROSTERS, .nth = 1 }, // planNamespace over the rosters
+        .{ .db = 2, .ns = NS_MESSAGES, .nth = 1 }, // planNamespace over the archive
+        .{ .db = 2, .ns = NS_BY_CONTACT, .nth = 1 },
+    };
+    for (sites) |site| {
+        var auth = try FaultScanBackend.open("", .{});
+        defer auth.close();
+        var op = try FaultScanBackend.open("", .{});
+        defer op.close();
+        var archive = try FaultScanBackend.open("", .{});
+        defer archive.close();
+        try seedFaultRows(&auth, &op, &archive);
+
+        var target: *FaultScanBackend = switch (site.db) {
+            0 => &auth,
+            1 => &op,
+            else => &archive,
+        };
+        target.fault_ns = site.ns;
+        target.fault_nth = site.nth;
+        try expectPlanFault(error.ScanFault, &auth, &op, &archive, &domains);
+    }
+}
+
+test "migrate-precis fails the apply when the state scan cannot finish" {
+    // clearState deletes the completion markers that keep the daemons from starting.
+    // An unreadable state namespace must not read as "nothing to clear": the apply
+    // would report success and leave the install locked. Method: plan a real apply,
+    // then make the state scan of one DB fault.
+    const allocator = std.testing.allocator;
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const base = try tmp.dir.realpathAlloc(allocator, ".");
+    defer allocator.free(base);
+    const domains = [_][]const u8{"us.example"};
+
+    var auth = try FaultScanBackend.open("", .{});
+    defer auth.close();
+    var op = try FaultScanBackend.open("", .{});
+    defer op.close();
+    var archive = try FaultScanBackend.open("", .{});
+    defer archive.close();
+    try seedFaultRows(&auth, &op, &archive);
+    // A marker left by an earlier interrupted run: exactly what clearState must remove.
+    // The key is one this plan never writes, so its absence below can only come from
+    // the clear.
+    try auth.put(ns_migration_state, "stale-done", "stale-digest");
+
+    var plan = try migrate.planMigration(allocator, &auth, &op, &archive, &domains, null);
+    defer plan.deinit();
+    auth.fault_ns = ns_migration_state;
+    const blocked = migrate.applyPlan(allocator, &auth, &op, &archive, &plan, .{
+        .journal_dir = base,
+    });
+    try std.testing.expectError(error.ScanFault, blocked);
+    // The apply stopped before touching the store, so the marker is still there for
+    // the operator to see rather than a silent success over an unreadable namespace.
+    try expectRow(&auth, ns_migration_state, "stale-done", "stale-digest");
+
+    // Normal behavior is preserved: with every scan readable the same apply runs and
+    // clears the stale marker.
+    auth.fault_ns = "";
+    try migrate.applyPlan(allocator, &auth, &op, &archive, &plan, .{ .journal_dir = base });
+    try expectMissing(&auth, ns_migration_state, "stale-done");
+}
+
+test "deluser --raw fails instead of answering from a scan it could not finish" {
+    // hasOwnedRawData decides whether an account exists by scanning for its rows, and
+    // collectRawDeletions gathers the rows to delete. Either scan ending on a fault
+    // must fail the command: the first would otherwise answer "no such account" for a
+    // damaged store, the second would delete part of the account and report it done.
+    const allocator = std.testing.allocator;
+    const domains = [_][]const u8{"us.example"};
+
+    {
+        // The account exists and the deletion scan faults.
+        var auth = try FaultScanBackend.open("", .{});
+        defer auth.close();
+        var op = try FaultScanBackend.open("", .{});
+        defer op.close();
+        var archive = try FaultScanBackend.open("", .{});
+        defer archive.close();
+        try seedFaultRows(&auth, &op, &archive);
+        auth.fault_ns = NS_USERS;
+        try std.testing.expectError(
+            error.ScanFault,
+            migrate.deleteRawAccount(allocator, &auth, &op, &archive, &domains, "NaplesTB"),
+        );
+        // Normal behavior: the same delete with every scan readable removes the rows.
+        auth.fault_ns = "";
+        const kind = try migrate.deleteRawAccount(allocator, &auth, &op, &archive, &domains, "NaplesTB");
+        try std.testing.expectEqual(migrate.RawDeleteKind.account, kind);
+        try expectMissing(&auth, NS_USERS, "NaplesTB");
+    }
+    {
+        // The name has no users row, and the ownership scan faults. Before check() was
+        // called the command answered UserNotFound from a scan that never finished.
+        var auth = try FaultScanBackend.open("", .{});
+        defer auth.close();
+        var op = try FaultScanBackend.open("", .{});
+        defer op.close();
+        var archive = try FaultScanBackend.open("", .{});
+        defer archive.close();
+        try seedFaultRows(&auth, &op, &archive);
+        op.fault_ns = NS_ROOM_AFFILIATIONS;
+        try std.testing.expectError(
+            error.ScanFault,
+            migrate.deleteRawAccount(allocator, &auth, &op, &archive, &domains, "Nobody"),
+        );
+        // Normal behavior: an absent account is still reported as absent.
+        op.fault_ns = "";
+        try std.testing.expectError(
+            error.UserNotFound,
+            migrate.deleteRawAccount(allocator, &auth, &op, &archive, &domains, "Nobody"),
+        );
+    }
+}
+
+const corrupt_rows = 400;
+
+/// Seed an auth store whose users rows live in a table file: enough unprepared
+/// spellings, each with a full-length credential value, that the namespace spans
+/// several data blocks. The writable reopen is what moves the rows out of the WAL,
+/// and a scan of the WAL would never read a block to corrupt.
+fn seedCorruptAuth(path: []const u8) !void {
+    var auth = try RocksDbBackend.open(path, .{});
+    defer auth.close();
+    const credential = "s" ** 100;
+    var i: usize = 0;
+    while (i < corrupt_rows) : (i += 1) {
+        var key_buf: [64]u8 = undefined;
+        const key = try std.fmt.bufPrint(&key_buf, "USER-{d}-Mixed", .{i});
+        try auth.put(NS_USERS, key, credential);
+    }
+}
+
+const table_break = enum { head, middle };
+
+/// Damage a data block in every table file of a store directory: at the head, where a
+/// scan faults before it reads a row, or mid-file, where the blocks ahead of the break
+/// still read. The footer and index live at the end of the file, so the store opens and
+/// only the scan faults.
+fn breakTableBlocks(dir: *std.fs.Dir, where: table_break) !usize {
+    var n: usize = 0;
+    var it = dir.iterate();
+    while (try it.next()) |entry| {
+        if (!std.mem.endsWith(u8, entry.name, ".sst")) continue;
+        var file = try dir.openFile(entry.name, .{ .mode = .read_write });
+        defer file.close();
+        const at: u64 = if (where == .head) 4 else @intCast((try file.stat()).size / 2);
+        try file.pwriteAll("\xff\xff\xff\xff\xff\xff\xff\xff", at);
+        n += 1;
+    }
+    return n;
+}
+
+/// Rows a full-namespace scan found plus the fault that ended it: this is how much of
+/// the namespace a caller would have planned as if it were all of it.
+fn scanFault(db: anytype, ns: []const u8) !struct { rows: usize, fault: ?anyerror } {
+    var it = try db.iterator(ns, "");
+    defer it.deinit();
+    var rows: usize = 0;
+    while (it.next()) |_| rows += 1;
+    var fault: ?anyerror = null;
+    it.check() catch |err| {
+        fault = err;
+    };
+    return .{ .rows = rows, .fault = fault };
+}
+
+/// Planning a healthy auth store yields exactly one rename per seeded users key, so the
+/// verdict on the broken store below is about the damage and not about a store that
+/// never opened or never held rows.
+fn controlPlansEveryRow(auth_path: []const u8, domains: []const []const u8) !void {
+    const allocator = std.testing.allocator;
+    var auth = try RocksDbBackend.open(auth_path, .{ .create = false });
+    defer auth.close();
+    var op = try backend_mod.MemoryBackend.open("", .{});
+    defer op.close();
+    var archive = try backend_mod.MemoryBackend.open("", .{});
+    defer archive.close();
+    var plan = try migrate.planMigration(allocator, &auth, &op, &archive, domains, null);
+    defer plan.deinit();
+    try std.testing.expectEqual(@as(usize, corrupt_rows), plan.renames.items.len);
+}
+
+/// The damaged store must refuse the plan. `expect_partial` says whether the break sat
+/// ahead of every row or let some through; a short scan is not an answer either way.
+fn expectCorruptAuthPlan(auth: anytype, domains: []const []const u8, expect_partial: bool) !void {
+    const seen = try scanFault(auth, NS_USERS);
+    try std.testing.expectEqual(@as(?anyerror, error.RocksDbReadFailed), seen.fault);
+    if (expect_partial) {
+        try std.testing.expect(seen.rows > 0);
+        try std.testing.expect(seen.rows < corrupt_rows);
+    } else {
+        try std.testing.expectEqual(@as(usize, 0), seen.rows);
+    }
+    var op = try backend_mod.MemoryBackend.open("", .{});
+    defer op.close();
+    var archive = try backend_mod.MemoryBackend.open("", .{});
+    defer archive.close();
+    try expectPlanFault(error.RocksDbReadFailed, auth, &op, &archive, domains);
+}
+
+fn planOverCorruptAuth(where: table_break, expect_partial: bool) !void {
+    // Goal: xmppctl migrate-precis must not report a rename set for an auth store it
+    // could not read. Method: fill a table file with unprepared users keys, break a
+    // block, then plan. Before the check() calls the scan ended on null and the plan
+    // held only the rows the break let through, which --apply would have rewritten as
+    // if the account list were complete.
+    const allocator = std.testing.allocator;
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const base = try tmp.dir.realpathAlloc(allocator, ".");
+    defer allocator.free(base);
+    const auth_path = try std.fs.path.join(allocator, &.{ base, "auth" });
+    defer allocator.free(auth_path);
+    const domains = [_][]const u8{"us.example"};
+    try tmp.dir.makePath("auth");
+
+    try seedCorruptAuth(auth_path);
+    // Reopen writable so recovery moves the rows out of the WAL and into a table file.
+    var flushed = try RocksDbBackend.open(auth_path, .{});
+    flushed.close();
+
+    try controlPlansEveryRow(auth_path, &domains);
+
+    var auth_dir = try tmp.dir.openDir("auth", .{ .iterate = true });
+    defer auth_dir.close();
+    try std.testing.expect(try breakTableBlocks(&auth_dir, where) > 0);
+
+    var auth = try RocksDbBackend.open(auth_path, .{ .create = false });
+    defer auth.close();
+    try expectCorruptAuthPlan(&auth, &domains, expect_partial);
+}
+
+test "migrate-precis/RocksDB: a corrupt first users block fails the plan" {
+    try planOverCorruptAuth(.head, false);
+}
+
+test "migrate-precis/RocksDB: a corrupt users block past the first fails the plan" {
+    try planOverCorruptAuth(.middle, true);
 }

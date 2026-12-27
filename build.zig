@@ -2500,6 +2500,12 @@ pub fn build(b: *std.Build) void {
     test_oidc_identity_step.dependOn(&run_oidc_identity_store_tests.step);
     const test_oidc_probe_step = b.step("test-oidc-probe", "Run only the claim probe real-backend tests");
     test_oidc_probe_step.dependOn(&run_oidc_probe_real_tests.step);
+    const test_migrate_archive_step = b.step("test-migrate-archive", "Run only the migrate-archive plan and apply tests");
+    test_migrate_archive_step.dependOn(&run_migrate_archive_tests.step);
+    test_migrate_archive_step.dependOn(&run_archive_store_real_tests.step);
+    const test_migrate_precis_step = b.step("test-migrate-precis", "Run only the migrate-precis plan and apply tests");
+    test_migrate_precis_step.dependOn(&run_migrate_precis_tests.step);
+    test_migrate_precis_step.dependOn(&run_migrate_precis_backend_tests.step);
     const test_auth_lanes_step = b.step("test-auth-lanes", "Run only the auth lane runner tests");
     const test_crypto_pool_step = b.step("test-crypto-pool", "Run only the auth crypto pool tests");
     const test_auth_oidc_step = b.step("test-auth-oidc", "Run only the OIDC auth daemon tests");

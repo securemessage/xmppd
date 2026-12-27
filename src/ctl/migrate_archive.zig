@@ -325,6 +325,7 @@ fn planV1Rekeys(allocator: std.mem.Allocator, db: anytype, plan: *Plan, v2_keys:
             .value = try allocator.dupe(u8, stanza_id),
         });
     }
+    try iter.check();
 }
 
 /// Pass 2: rebuild the index rows a v1 overwrite lost. A messages row whose v2 contact
@@ -373,10 +374,13 @@ fn planRebuilds(
             .value = try allocator.dupe(u8, pk.stanza_id),
         });
     }
+    try iter.check();
 }
 
-/// Scan the archive DB and build the migration plan. `db` is any backend
-/// opened on the archive store path.
+/// Scan the archive DB and build the migration plan. `db` is any backend opened on the
+/// archive store path. A scan whose cursor died (a corrupt block, an I/O error) is a
+/// fault and fails the plan: reported as one, a partial scan would otherwise be applied
+/// as a complete migration.
 pub fn planMigration(allocator: std.mem.Allocator, db: anytype, hosted_domains: []const []const u8) !Plan {
     var plan = Plan.init(allocator);
     errdefer plan.deinit();
