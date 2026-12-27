@@ -257,32 +257,29 @@ pub fn main() !void {
     defer binding_backend.close();
 
     // Upgrade probes: existing account data in {db}/op and {db}/archive
-    // blocks auto-claim. A missing env is a fresh install (no data); any
-    // other open fault refuses startup rather than probing blind.
+    // blocks auto-claim. The resolver owns both handles: op is opened once and
+    // held for the run (LMDB allows one environment per process on a path, D5),
+    // archive is opened settled read-only for the duration of one resolve. A
+    // store that is not there is a fresh install (no data); any other open fault
+    // refuses startup rather than serving logins the daemon cannot decide.
     var op_path_buf: [1024]u8 = undefined;
     const op_path = std.fmt.bufPrint(&op_path_buf, "{s}/op", .{db_path}) catch return error.InvalidArgs;
-    var op_probe = openProbe(OpBackendType, op_path) catch |err| {
-        log.err("op env open failed for {s}, refusing to start: {}", .{ op_path, err });
-        return err;
-    };
-    defer if (op_probe) |*b| b.close();
-
     var archive_path_buf: [1024]u8 = undefined;
     const archive_path = std.fmt.bufPrint(&archive_path_buf, "{s}/archive", .{db_path}) catch return error.InvalidArgs;
-    var archive_probe = openProbe(ArchiveBackendType, archive_path) catch |err| {
-        log.err("archive env open failed for {s}, refusing to start: {}", .{ archive_path, err });
-        return err;
-    };
-    defer if (archive_probe) |*b| b.close();
 
     var binding_resolver = BindingResolver{
         .store = BindingStore.init(&binding_backend),
-        .op_backend = if (op_probe) |*b| b else null,
-        .archive_backend = if (archive_probe) |*b| b else null,
+        .op_path = op_path,
+        .archive_path = archive_path,
         .user_domain = user_domain,
         .localpart_claim_prefix = localpart_claim_prefix,
         .auto_suffix = localpart_auto_suffix,
     };
+    binding_resolver.validateStartup() catch |err| {
+        log.err("claim probe cannot read the account stores, refusing to start: {}", .{err});
+        return err;
+    };
+    defer binding_resolver.deinit();
     oidc_store.bindings = binding_resolver.bindingOps();
 
     var daemon: Daemon = undefined;
@@ -862,17 +859,6 @@ fn requireClaimAtomicity(comptime Backend: type) !void {
     else
         false;
     if (!capable) return error.ClaimNotCrossProcess;
-}
-
-/// Read-only probe handle on an account-data environment: null when the
-/// environment does not exist yet (fresh install means no claimable
-/// data); any other failure propagates so a blind probe never allows a
-/// claim.
-fn openProbe(comptime Backend: type, path: []const u8) !?Backend {
-    return Backend.open(path, .{ .read_only = true, .create = false }) catch |err| blk: {
-        if (lock_store_mod.isMissingStoreError(err)) break :blk null;
-        return err;
-    };
 }
 
 fn printUsage(allocator: Allocator) std.Io.Writer.Error!void {

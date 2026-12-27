@@ -334,11 +334,24 @@ pub const LmdbBackend = struct {
     pub const cross_process_claims = true;
 
     comptime {
-        backend.assertBackend(LmdbBackend);
+        backend.assertProbeBackend(LmdbBackend);
     }
 
     pub fn open(path: []const u8, opts: backend.OpenOptions) !LmdbBackend {
         return openInternal(path, opts, null);
+    }
+
+    /// Settled read-only open for a claim probe (see backend.assertProbeBackend).
+    /// LMDB needs no version marker: a reader sees every row committed before its
+    /// transaction began, so there is no open window for a flush to slip into the way
+    /// a RocksDB manifest read has one. The probe keeps one handle per process and
+    /// path; opening and closing an environment repeatedly re-runs LMDB's lock-file
+    /// setup, so the OIDC claim probe holds this handle open (D5).
+    pub fn openStableReadOnly(path: []const u8, opts: backend.OpenOptions) !LmdbBackend {
+        var probe_opts = opts;
+        probe_opts.read_only = true;
+        probe_opts.create = false;
+        return open(path, probe_opts);
     }
 
     /// Open an environment for an offline tool (migrate-precis, deluser
@@ -618,24 +631,43 @@ pub const LmdbBackend = struct {
         prefix: [backend.MAX_PREFIX_LEN]u8,
         prefix_len: usize,
         started: bool,
+        /// Set when a cursor call faulted. MDB reports the end of a range as a
+        /// null key and a real fault as an error, so the two are told apart here
+        /// and check() reports the fault. A physically damaged page is not in
+        /// that set: liblmdb traps on its own assertion before returning one.
+        err: ?anyerror = null,
 
         pub fn next(self: *Iterator) ?backend.Entry {
-            const key = if (!self.started) blk: {
-                self.started = true;
-                if (self.prefix_len == 0) {
-                    break :blk self.cursor.goToFirst() catch return null;
-                } else {
-                    break :blk self.cursor.seek(self.prefix[0..self.prefix_len]) catch return null;
-                }
-            } else blk: {
-                break :blk self.cursor.goToNext() catch return null;
-            };
+            const key = self.step() catch |err| return self.faulted(err);
 
             const k = key orelse return null;
             if (!std.mem.startsWith(u8, k, self.prefix[0..self.prefix_len])) return null;
 
-            const value = self.cursor.getCurrentValue() catch return null;
+            const value = self.cursor.getCurrentValue() catch |err| return self.faulted(err);
             return .{ .key = k, .value = value };
+        }
+
+        /// Move the cursor to the next key in range: the first call seeks to the
+        /// prefix (or to the first key for an unbounded scan), later calls step.
+        /// Null is the end of the range, an error is a fault.
+        fn step(self: *Iterator) !?[]const u8 {
+            if (!self.started) {
+                self.started = true;
+                if (self.prefix_len == 0) return self.cursor.goToFirst();
+                return self.cursor.seek(self.prefix[0..self.prefix_len]);
+            }
+            return self.cursor.goToNext();
+        }
+
+        /// End the scan and keep the first fault it hit, so a caller that read
+        /// fewer rows than the namespace holds can tell that from an empty range.
+        fn faulted(self: *Iterator, err: anyerror) ?backend.Entry {
+            if (self.err == null) self.err = err;
+            return null;
+        }
+
+        pub fn check(self: *Iterator) !void {
+            if (self.err) |err| return err;
         }
 
         pub fn deinit(self: *Iterator) void {
@@ -1593,6 +1625,7 @@ fn expectPrefixScan(db: anytype, ns: []const u8, prefix: []const u8, want: usize
         try std.testing.expect(std.mem.startsWith(u8, e.key, prefix));
         n += 1;
     }
+    try iter.check();
     try std.testing.expectEqual(want, n);
 }
 
@@ -1630,4 +1663,50 @@ test "LmdbBackend: iterator scan over 0xFF tails, empty prefix, a shared-head ow
     try db.put(ns, cap, "c");
     try expectPrefixScan(&db, ns, cap, 1);
     try expectPrefixScan(&db, ns, cap[0 .. backend.MAX_PREFIX_LEN - 1], 1);
+}
+
+const roster_row_count = 2000;
+
+/// One owner's rows, enough of them that a prefix scan walks several leaf pages
+/// and stops on a range bound rather than the last key.
+fn seedRosterRows(path: []const u8) !void {
+    var db = try LmdbBackend.open(path, .{});
+    defer db.close();
+    const ns = comptime backend.registered("rosters");
+    var key_buf: [32]u8 = undefined;
+    var i: usize = 0;
+    while (i < roster_row_count) : (i += 1) {
+        const key = try std.fmt.bufPrint(&key_buf, "alice\x00k{d}", .{i});
+        try db.put(ns, key, "x" ** 96);
+    }
+}
+
+// Damaged pages cannot be tested here: liblmdb is built with its assertions
+// live, so a cursor that walks onto a page whose header no longer names a leaf
+// traps in mdb_cursor_next (mdb.c:5966 'IS_LEAF(mp)') instead of handing back
+// an error. The scan fault channel is shown on the paths this backend can
+// report, and the damage case is covered on RocksDB.
+test "LmdbBackend: a scan that ends reports no fault, full, bounded or empty" {
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    var dir_buf: [160]u8 = undefined;
+    const path = try testStoreDir(&tmp, &dir_buf, "db");
+    const ns = comptime backend.registered("rosters");
+
+    try seedRosterRows(path);
+    var db = try LmdbBackend.open(path, .{});
+    defer db.close();
+
+    // All rows: the scan ends on the last key in the range.
+    try expectPrefixScan(&db, ns, "alice\x00", roster_row_count);
+
+    // A prefix that stops inside the rows: next() returns null from the range
+    // bound, not from MDB_NOTFOUND, so a naive fault mark would show up here.
+    try expectPrefixScan(&db, ns, "alice\x00k1", 1111);
+
+    // An untouched owner: the seek finds the successor key outside the prefix.
+    var absent = try db.iterator(ns, "nobody\x00");
+    defer absent.deinit();
+    try std.testing.expectEqual(null, absent.next());
+    try absent.check();
 }

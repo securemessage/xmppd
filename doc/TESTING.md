@@ -169,6 +169,47 @@ e2e-chat all pass, e2e-mam 7/7, e2e-subscription 29/29. Post-T177:
 e2e-sm-resume 29/29 (4 consecutive runs, cross-worker handoffs of 1–5
 stanzas observed in all directions across workers).
 
+### Archive coexistence lane
+
+The auth daemon and the core are separate processes over one db tree, and the
+auth startup probe must read `{db}/archive` without taking its write lock or
+creating it. If it does, `xmppd-core` exits on `error.StorageOpenFailed` and the
+supervisor restart-loops it. `test/integration/oidc-archive-coexistence.sh`
+starts the two daemons against a throwaway db in a mktemp dir (never `/tmp`;
+`TMPDIR` selects the scratch root) and runs four scenarios: `existing_archive`,
+`fresh_install`, `core_restart`, `claim_blocked`.
+
+```sh
+zig build
+sh test/integration/oidc-archive-coexistence.sh                 # all scenarios
+sh test/integration/oidc-archive-coexistence.sh fresh_install    # one scenario
+sh test/integration/oidc-archive-coexistence.sh -b /path/to/baseline/bin
+```
+
+Notes:
+
+- `-b`/`XMPPD_BINDIR` points the lane at any build's bin dir, so the same script
+  proves a baseline binary fails: at 7e78ada all four scenarios fail, three with
+  `core exited on archive/LOCK held by the auth probe` and `fresh_install` with
+  the probe provisioning `{db}/archive`.
+- `claim_blocked` runs the first login through
+  `test/integration/oidc-login-helper.py`, a mock OIDC IdP (HTTPS `/token`
+  password grant, `/certs` RS256 JWKS) plus a raw OAUTHBEARER and MAM client. It
+  needs `python3` (standard library only) and `openssl`; without them the scenario
+  reports SKIP, so set `XMPP_REQUIRE_ALL=1` where a SKIP must be fatal.
+  `XMPPD_OIDC_LOGIN_HELPER` overrides the helper.
+- The helper rewrites `[tls]` and `[oidc]` in the scenario config before the
+  daemons start. It writes a self-signed pair used twice: as the IdP's HTTPS
+  certificate and as core's c2s certificate, because core binds its own listener
+  in this lane and that path always requires STARTTLS. The client upgrades when
+  the stream advertises `<starttls/>`.
+- The IdP issuer is the loopback literal `127.0.0.1`, not a name: xmppd's HTTP
+  client resolves URL hosts itself and does not read `/etc/hosts`, so a name
+  would put the host resolver and its search list on the lane's critical path.
+- A fixed run of the lane reports `coexistence summary: passed=5 failed=0
+  skipped=0`.
+- Exit code is 0 when no scenario failed; the summary line prints the counts.
+
 ## Interop (SINT)
 
 `smack-sint-server-extensions` follows DNS SRV records (`dnsResolver=javax`).

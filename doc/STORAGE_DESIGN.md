@@ -98,11 +98,12 @@ be transient).
                 Opened by xmppd-core on the archive backend.
 ```
 
-The master creates the three directories at startup. Every env
+The master creates the three directories at startup. A writable open
 creates every namespace in `canonical_namespaces`
-(`src/store/backend.zig`) at open, so no worker ever creates a
-container mid-operation; a store declares its namespaces through
-`backend.registered()` and a name missing from the registry is a
+(`src/store/backend.zig`) that the store is missing, so no worker ever
+creates a container mid-operation; a probe open creates none (see
+section 6). A store declares its namespaces through
+`backend.registered()`, and a name missing from the registry is a
 compile error.
 
 ## 6. Backend Interface
@@ -120,6 +121,27 @@ iterator(ns, prefix) Iterator          // prefix-bounded prefix scan
 writeBatch() WriteBatch                // put / delete / get / putIfAbsent /
                                        // commit / abort
 ```
+
+`Iterator` answers `next() ?Entry` and `check() !void`. `next()` returns null
+for both the end of the range and a cursor that could not read, so `check()`
+is what tells them apart: no error means the range was exhausted, an error is
+the fault that ended the scan (`rocksdb_iter_get_error`, an LMDB cursor error,
+a SQLite step code that is neither ROW nor DONE). `assertBackend()` requires
+the method. A caller that reads an empty scan as evidence asks it: the claim
+probe's account-data scans and the `xmppctl oidc-unclaimed` owner scan do, so
+a damaged store refuses the claim and fails the audit instead of answering
+"no data".
+
+A backend an account-data claim probe opens by path also answers
+`openStableReadOnly(path, OpenOptions) !Self`, which
+`assertProbeBackend()` requires. It forces read-only and no create, and its
+contract is the one the claim decision depends on: a store that is not there
+is a missing-store error (`isMissingStoreError`) and means no data, a path
+holding store files the backend cannot open is a fault and never means no
+data, and the handle shows every row committed before the open started.
+RocksDB reaches that by comparing its version marker across the open and
+retrying while the store is editing; LMDB and SQLite reach it by reading
+current data per transaction.
 
 Domain stores are comptime-parameterized over the backend:
 

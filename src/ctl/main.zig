@@ -514,11 +514,7 @@ pub fn main() !void {
         printOut(std.fmt.bufPrint(&sum_buf, "linked {d}, failed {d}\n", .{ ok, failed }) catch "done\n");
         if (failed > 0) return error.PartialFailure;
     } else if (std.mem.eql(u8, command, "oidc-unclaimed")) {
-        // Unbuffered like printErr: the scan-failure report must reach
-        // stderr even when the command then returns the error.
-        var err_buf: [0]u8 = .{};
-        var stderr = std.fs.File.stderr().writer(&err_buf);
-        try cmdOidcUnclaimed(allocator, &binding_store, &backend, db_path, &stderr.interface);
+        try runOidcUnclaimed(allocator, &binding_store, &backend, db_path);
     } else {
         printErr("unknown command: ");
         printErr(command);
@@ -580,8 +576,9 @@ fn nextEntry(it: anytype) !?backend_mod.Entry {
 /// `owner_bare_jid`-prefixed rows (rosters, offline, vcards, lastact,
 /// pep, blocklist, pending_sub, messages, by_contact) where the
 /// localpart precedes the first '@', or `room\x00member` rows where the
-/// member bare JID follows the first NUL. Iterator open and next()
-/// errors propagate: a namespace that cannot be scanned is not "empty".
+/// member bare JID follows the first NUL. An iterator that cannot be opened, that
+/// dies mid-scan or that ends on a read fault propagates: a namespace that cannot
+/// be scanned is not "empty".
 fn scanOwners(backend: anytype, ns: []const u8, member_suffix: bool, owners: *OwnerSet, allocator: std.mem.Allocator) !void {
     var it = try backend.iterator(ns, "");
     defer it.deinit();
@@ -593,6 +590,7 @@ fn scanOwners(backend: anytype, ns: []const u8, member_suffix: bool, owners: *Ow
             try addOwner(owners, allocator, entry.key);
         }
     }
+    try it.check();
 }
 
 /// One oidc-unclaimed namespace scan. A namespace that cannot be opened
@@ -607,11 +605,42 @@ fn scanOwnersOrReport(backend: anytype, ns: []const u8, member_suffix: bool, own
     };
 }
 
+/// Process entry point for `xmppctl oidc-unclaimed`. Both writers are unbuffered
+/// like printErr, so a scan-failure report reaches stderr even when the command
+/// then returns that error.
+fn runOidcUnclaimed(
+    allocator: std.mem.Allocator,
+    binding_store: anytype,
+    auth_backend: anytype,
+    db_path: []const u8,
+) !void {
+    var err_buf: [0]u8 = .{};
+    var out_buf: [0]u8 = .{};
+    var stderr = std.fs.File.stderr().writer(&err_buf);
+    var stdout = std.fs.File.stdout().writer(&out_buf);
+    try cmdOidcUnclaimed(
+        allocator,
+        binding_store,
+        auth_backend,
+        db_path,
+        &stderr.interface,
+        &stdout.interface,
+    );
+}
+
 /// `xmppctl oidc-unclaimed`: list localparts that own account data or a
 /// provisioned users row but have no OIDC binding row. These are the
 /// accounts the first-login rule refuses to auto-claim and must be
-/// linked explicitly.
-fn cmdOidcUnclaimed(allocator: std.mem.Allocator, binding_store: anytype, auth_backend: anytype, db_path: []const u8, err_out: *std.Io.Writer) !void {
+/// linked explicitly. Owner lines go to `out`, scan and lookup failures to
+/// `err_out`, so the command stays checkable without the process stdout.
+fn cmdOidcUnclaimed(
+    allocator: std.mem.Allocator,
+    binding_store: anytype,
+    auth_backend: anytype,
+    db_path: []const u8,
+    err_out: *std.Io.Writer,
+    out: *std.Io.Writer,
+) !void {
     var owners: OwnerSet = .empty;
     defer {
         var it = owners.keyIterator();
@@ -654,15 +683,14 @@ fn cmdOidcUnclaimed(allocator: std.mem.Allocator, binding_store: anytype, auth_b
     var it = owners.keyIterator();
     while (it.next()) |k| {
         const found = binding_store.lookupLocalpart(allocator, k.*) catch |err| {
-            printErr("binding lookup failed\n");
+            try err_out.print("binding lookup failed\n", .{});
             return err;
         };
         if (found) |b| {
             allocator.free(b.value);
             continue;
         }
-        printOut(k.*);
-        printOut("\n");
+        try out.print("{s}\n", .{k.*});
     }
 }
 
@@ -714,6 +742,24 @@ fn reportOfflineOpenError(err: anyerror) void {
     }
 }
 
+/// Open the archive store for an offline maintenance command. A create=false
+/// open reports a missing archive instead of provisioning one, so the operator
+/// sees which path is absent rather than an empty store appearing in the DB dir.
+fn openArchiveOffline(path: []const u8) !ArchiveBackendType {
+    return ArchiveBackendType.open(path, .{ .create = false }) catch |err| {
+        if (lock_store_mod.isMissingStoreError(err)) {
+            var buf: [1200]u8 = undefined;
+            const msg = std.fmt.bufPrint(
+                &buf,
+                "no archive store at {s}; nothing to read or migrate\n",
+                .{path},
+            ) catch "no archive store\n";
+            printErr(msg);
+        }
+        return err;
+    };
+}
+
 fn runDeleteRaw(
     allocator: std.mem.Allocator,
     db_path: []const u8,
@@ -746,7 +792,7 @@ fn runDeleteRaw(
         return err;
     };
     defer op.close();
-    var archive = try ArchiveBackendType.open(archive_path, .{ .create = false });
+    var archive = try openArchiveOffline(archive_path);
     defer archive.close();
 
     const kind = migrate_precis.deleteRawAccount(allocator, &auth, &op, &archive, hosted_domains, stored_key) catch |err| {
@@ -807,7 +853,7 @@ fn runMigratePrecis(
         return err;
     };
     defer op.close();
-    var archive = try ArchiveBackendType.open(archive_path, .{ .create = false });
+    var archive = try openArchiveOffline(archive_path);
     defer archive.close();
 
     if (try migrate_precis.recoveryPending(allocator, db_path)) {
@@ -878,7 +924,7 @@ fn runMigrateArchive(
 
     var archive_path_buf: [1024]u8 = undefined;
     const archive_path = try std.fmt.bufPrint(&archive_path_buf, "{s}/archive", .{db_path});
-    var archive = try ArchiveBackendType.open(archive_path, .{ .create = false });
+    var archive = try openArchiveOffline(archive_path);
     defer archive.close();
 
     var cleanup_path: std.ArrayList(u8) = .empty;
@@ -1625,18 +1671,30 @@ test "oidc-links lists a binding row wider than any fixed line buffer" {
     try std.testing.expectEqualStrings(want, out.buffered());
 }
 
-/// Test double: iterator() fails when fail_open is set, otherwise next()
-/// serves one row and then fails, modelling a cursor that dies mid-scan.
+/// Test double: iterator() fails when fail_open is set; otherwise next() serves
+/// one row and then fails, modelling a cursor that dies mid-scan. With fail_check
+/// the range ends cleanly and check() reports the fault, which is the shape the
+/// real backends use.
 const FailingIterBackend = struct {
     fail_open: bool = false,
+    fail_check: bool = false,
 
     pub const Iterator = struct {
         served: usize = 0,
+        fail_check: bool = false,
 
         pub fn next(self: *Iterator) !?backend_mod.Entry {
             self.served += 1;
+            if (self.fail_check) {
+                if (self.served > 1) return null;
+                return .{ .key = "alice@us.example", .value = "x" };
+            }
             if (self.served > 1) return error.CursorLost;
             return .{ .key = "alice@us.example", .value = "x" };
+        }
+
+        pub fn check(self: *Iterator) !void {
+            if (self.fail_check) return error.ScanFault;
         }
 
         pub fn deinit(_: *Iterator) void {}
@@ -1644,15 +1702,16 @@ const FailingIterBackend = struct {
 
     pub fn iterator(self: *FailingIterBackend, _: []const u8, _: []const u8) !Iterator {
         if (self.fail_open) return error.NamespaceGone;
-        return .{};
+        return .{ .fail_check = self.fail_check };
     }
 };
 
-test "oidc-unclaimed: scanOwners propagates iterator open and next errors" {
+test "oidc-unclaimed: scanOwners propagates iterator open, next and check errors" {
     // Goal: a namespace that cannot be scanned is never read as "no
     // owners". Method: a backend whose iterator() fails must surface that
-    // error, and a next() that dies mid-iteration must surface the same
-    // way instead of ending the scan early.
+    // error, a next() that dies mid-iteration must surface the same way, and so
+    // must the check() that ends a scan the real backends report faults
+    // through.
     const allocator = std.testing.allocator;
     var owners: OwnerSet = .empty;
     defer {
@@ -1666,6 +1725,9 @@ test "oidc-unclaimed: scanOwners propagates iterator open and next errors" {
 
     var mid_fail: FailingIterBackend = .{};
     try std.testing.expectError(error.CursorLost, scanOwners(&mid_fail, "users", false, &owners, allocator));
+
+    var check_fail: FailingIterBackend = .{ .fail_check = true };
+    try std.testing.expectError(error.ScanFault, scanOwners(&check_fail, "users", false, &owners, allocator));
 }
 
 test "oidc-unclaimed: an unscannable namespace is reported and fails the audit" {
@@ -1699,11 +1761,207 @@ test "oidc-unclaimed: an unscannable namespace is reported and fails the audit" 
     var store = oidc_ids.Store(backend_mod.MemoryBackend).init(&db);
     var cmd_err_buf: [256]u8 = undefined;
     var cmd_errw: std.Io.Writer = .fixed(&cmd_err_buf);
+    var cmd_out_buf: [256]u8 = undefined;
+    var cmd_outw: std.Io.Writer = .fixed(&cmd_out_buf);
     try std.testing.expectError(
         error.NamespaceGone,
-        cmdOidcUnclaimed(allocator, &store, &open_fail, "/nonexistent-xmppd-db", &cmd_errw),
+        cmdOidcUnclaimed(
+            allocator,
+            &store,
+            &open_fail,
+            "/nonexistent-xmppd-db",
+            &cmd_errw,
+            &cmd_outw,
+        ),
     );
     try std.testing.expect(std.mem.indexOf(u8, cmd_errw.buffered(), "users") != null);
+}
+
+/// True when a path is present. Absence is false; any other access fault
+/// propagates, so a test cannot read an I/O error as "not there".
+fn pathExists(path: []const u8) !bool {
+    std.fs.cwd().access(path, .{}) catch |err| switch (err) {
+        error.FileNotFound => return false,
+        else => return err,
+    };
+    return true;
+}
+
+/// Entries in a directory, or null when the directory is absent.
+fn dirEntryCount(path: []const u8) !?usize {
+    var dir = std.fs.cwd().openDir(path, .{ .iterate = true }) catch |err| switch (err) {
+        error.FileNotFound => return null,
+        else => return err,
+    };
+    defer dir.close();
+    var it = dir.iterate();
+    var n: usize = 0;
+    while (try it.next()) |_| n += 1;
+    return n;
+}
+
+/// True when nothing holds the store's write lock, measured the way a running
+/// core measures it: a read-write open succeeds. A LOCK file on disk proves
+/// nothing, because RocksDB leaves the file behind after a clean close.
+fn archiveLockIsFree(db_path: []const u8) !bool {
+    var store = ArchiveBackendType.open(db_path, .{ .create = false }) catch |err| switch (err) {
+        error.RocksDbOpenFailed => return false,
+        else => return err,
+    };
+    store.close();
+    return true;
+}
+
+/// Binding store stub that records the localparts the audit looked up, so a test
+/// can see which owners a scan found without capturing stdout.
+const RecordingBindings = struct {
+    asked: *std.ArrayList([]const u8),
+    const Binding = struct { value: []const u8 };
+
+    fn lookupLocalpart(
+        self: *RecordingBindings,
+        allocator: std.mem.Allocator,
+        localpart: []const u8,
+    ) !?Binding {
+        try self.asked.append(allocator, try allocator.dupe(u8, localpart));
+        return null;
+    }
+
+    fn wasAsked(self: *RecordingBindings, localpart: []const u8) bool {
+        for (self.asked.items) |asked| {
+            if (std.mem.eql(u8, asked, localpart)) return true;
+        }
+        return false;
+    }
+};
+
+fn ownerLineLess(_: void, a: []const u8, b: []const u8) bool {
+    return std.mem.order(u8, a, b) == .lt;
+}
+
+/// Owner lines are emitted from a hash set, so their order is not fixed. Compare
+/// the complete set of lines, not just that each expected name appears.
+fn expectOwnerLines(
+    allocator: std.mem.Allocator,
+    text: []const u8,
+    expected: []const []const u8,
+) !void {
+    var got = std.ArrayList([]const u8).empty;
+    defer got.deinit(allocator);
+    var lines = std.mem.tokenizeScalar(u8, text, '\n');
+    while (lines.next()) |line| try got.append(allocator, line);
+    const want = try allocator.dupe([]const u8, expected);
+    defer allocator.free(want);
+    std.mem.sort([]const u8, got.items, {}, ownerLineLess);
+    std.mem.sort([]const u8, want, {}, ownerLineLess);
+    try std.testing.expectEqualDeep(want, got.items);
+}
+
+test "xmppctl offline commands refuse a missing archive instead of creating one" {
+    // Goal: deluser --raw, migrate-precis and migrate-archive open the archive
+    // with create=false, so an archive that was never created stays absent and
+    // the command fails. Method: real auth and op fixtures, no archive
+    // directory, then check each error and that nothing appeared on disk.
+    const allocator = std.testing.allocator;
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const base = try tmp.dir.realpathAlloc(allocator, ".");
+    defer allocator.free(base);
+    const auth_path = try std.fs.path.join(allocator, &.{ base, "auth" });
+    defer allocator.free(auth_path);
+    const op_path = try std.fs.path.join(allocator, &.{ base, "op" });
+    defer allocator.free(op_path);
+    const archive_path = try std.fs.path.join(allocator, &.{ base, "archive" });
+    defer allocator.free(archive_path);
+
+    var auth = try OpBackendType.open(auth_path, .{});
+    auth.close();
+    var op = try OpBackendType.open(op_path, .{});
+    op.close();
+    try std.testing.expect(!(try pathExists(archive_path)));
+
+    const domains = [_][]const u8{"us.example"};
+    try std.testing.expectError(
+        error.FileNotFound,
+        runMigrateArchive(allocator, base, base, false, &domains),
+    );
+    try std.testing.expectError(
+        error.FileNotFound,
+        runMigratePrecis(allocator, base, base, false, &domains, null),
+    );
+    try std.testing.expectError(
+        error.FileNotFound,
+        runDeleteRaw(allocator, base, base, &domains, "bob"),
+    );
+    try std.testing.expect(!(try pathExists(archive_path)));
+}
+
+test "oidc-unclaimed reads a real archive without locking or creating it" {
+    // Goal: the audit's one-shot read-only opens must see stored account rows and
+    // leave both stores untouched. Method: real LMDB op plus real RocksDB archive
+    // fixtures holding one owner row each, then check both owners reached the
+    // binding lookup, the archive gained no files and still accepts a writable
+    // open, and that a fresh install with no archive at all still succeeds and
+    // creates none.
+    const allocator = std.testing.allocator;
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const base = try tmp.dir.realpathAlloc(allocator, ".");
+    defer allocator.free(base);
+    const auth_path = try std.fs.path.join(allocator, &.{ base, "auth" });
+    defer allocator.free(auth_path);
+    const op_path = try std.fs.path.join(allocator, &.{ base, "op" });
+    defer allocator.free(op_path);
+    const archive_path = try std.fs.path.join(allocator, &.{ base, "archive" });
+    defer allocator.free(archive_path);
+
+    var op = try OpBackendType.open(op_path, .{});
+    try op.put(ROSTERS_NS, "alice@us.example\x00buddy@us.example", "1");
+    op.close();
+    var arch = try ArchiveBackendType.open(archive_path, .{});
+    try arch.put(MESSAGES_NS, "carol@us.example\x00peer@us.example\x001", "stanza");
+    arch.close();
+    const seeded = try dirEntryCount(archive_path);
+
+    var auth = try OpBackendType.open(auth_path, .{});
+    defer auth.close();
+    var asked = std.ArrayList([]const u8).empty;
+    defer {
+        for (asked.items) |name| allocator.free(name);
+        asked.deinit(allocator);
+    }
+    var bindings = RecordingBindings{ .asked = &asked };
+    var err_buf: [512]u8 = undefined;
+    var out_buf: [1024]u8 = undefined;
+    var errw: std.Io.Writer = .fixed(&err_buf);
+    var outw: std.Io.Writer = .fixed(&out_buf);
+    try cmdOidcUnclaimed(allocator, &bindings, &auth, base, &errw, &outw);
+
+    try std.testing.expectEqual(@as(usize, 0), errw.buffered().len);
+    try std.testing.expect(bindings.wasAsked("alice"));
+    try std.testing.expect(bindings.wasAsked("carol"));
+    try expectOwnerLines(allocator, outw.buffered(), &.{ "alice", "carol" });
+    try std.testing.expectEqual(seeded, try dirEntryCount(archive_path));
+    try std.testing.expect(try archiveLockIsFree(archive_path));
+
+    // Fresh install: neither op nor archive exists. Both are skipped as "no
+    // data", and the audit must not provision either store.
+    var fresh_base_buf: [512]u8 = undefined;
+    var fresh_op_buf: [512]u8 = undefined;
+    var fresh_archive_buf: [512]u8 = undefined;
+    try tmp.dir.makePath("fresh");
+    const fresh_base = try std.fmt.bufPrint(&fresh_base_buf, "{s}/fresh", .{base});
+    const fresh_op = try std.fmt.bufPrint(&fresh_op_buf, "{s}/op", .{fresh_base});
+    const fresh_archive = try std.fmt.bufPrint(&fresh_archive_buf, "{s}/archive", .{fresh_base});
+    var fresh_err_buf: [512]u8 = undefined;
+    var fresh_out_buf: [256]u8 = undefined;
+    var fresh_errw: std.Io.Writer = .fixed(&fresh_err_buf);
+    var fresh_outw: std.Io.Writer = .fixed(&fresh_out_buf);
+    try cmdOidcUnclaimed(allocator, &bindings, &auth, fresh_base, &fresh_errw, &fresh_outw);
+    try std.testing.expectEqual(@as(usize, 0), fresh_errw.buffered().len);
+    try std.testing.expectEqual(@as(usize, 0), fresh_outw.buffered().len);
+    try std.testing.expect(!(try pathExists(fresh_archive)));
+    try std.testing.expect(!(try pathExists(fresh_op)));
 }
 
 test "ctl pre-scan lifts --rename and --hosted-domain, loader sees the rest" {

@@ -90,6 +90,23 @@ pub const SqliteBackend = struct {
         return self;
     }
 
+    /// Settled read-only open for a claim probe (backend.assertProbeBackend).
+    ///
+    /// `open` ignores OpenOptions and opens read-write with creation, which a probe
+    /// cannot ask for: it would provision an archive that is not there. The missing
+    /// path is therefore refused here, before any connection is made. SQLite locks
+    /// per transaction, so a probe between reads holds nothing and a committed row is
+    /// visible to the next read; there is no open window to retry the way RocksDB's
+    /// manifest read has one.
+    ///
+    /// Known gap, unchanged from `open`: the connections are read-write and
+    /// ensureCanonicalTables runs, so a probe of an archive another process holds can
+    /// take a brief write lock and fail busy. The archive default is RocksDB.
+    pub fn openStableReadOnly(path: []const u8, opts: backend.OpenOptions) !SqliteBackend {
+        try std.fs.cwd().access(path, .{});
+        return open(path, opts);
+    }
+
     fn ensureCanonicalTables(self: *SqliteBackend) !void {
         for (backend.canonical_namespaces) |ns| {
             try createTable(self.write_db, ns);
@@ -306,11 +323,20 @@ pub const SqliteBackend = struct {
 
     pub const Iterator = struct {
         stmt: ?*c.sqlite3_stmt,
+        /// Set when sqlite3_step returned a code that is neither a row nor the end
+        /// of the statement (SQLITE_CORRUPT, SQLITE_ABORT, SQLITE_BUSY,
+        /// SQLITE_READONLY). check() reports it.
+        err: ?anyerror = null,
 
         pub fn next(self: *Iterator) ?backend.Entry {
             const stmt = self.stmt orelse return null;
             const rc = c.sqlite3_step(stmt);
-            if (rc != c.SQLITE_ROW) return null;
+            // Only SQLITE_ROW is data and only SQLITE_DONE ends the scan; any other
+            // code means the scan stopped early, not that the namespace is empty.
+            if (rc != c.SQLITE_ROW) {
+                if (rc != c.SQLITE_DONE) return self.faulted(rc);
+                return null;
+            }
 
             const key_ptr = c.sqlite3_column_blob(stmt, 0);
             const key_len: usize = @intCast(c.sqlite3_column_bytes(stmt, 0));
@@ -323,6 +349,20 @@ pub const SqliteBackend = struct {
                 .key = @as([*]const u8, @ptrCast(key_ptr))[0..key_len],
                 .value = if (val_ptr) |v| @as([*]const u8, @ptrCast(v))[0..val_len] else "",
             };
+        }
+
+        /// Keep the first step fault and end the scan. The result code only exists
+        /// here, so it is logged; warn because check() hands the fault to the caller.
+        fn faulted(self: *Iterator, rc: c_int) ?backend.Entry {
+            if (self.err == null) {
+                log.warn("sqlite3_step: rc={d}", .{rc});
+                self.err = error.SqliteStepFailed;
+            }
+            return null;
+        }
+
+        pub fn check(self: *Iterator) !void {
+            if (self.err) |err| return err;
         }
 
         pub fn deinit(self: *Iterator) void {
@@ -1126,6 +1166,7 @@ fn expectPrefixScan(db: anytype, ns: []const u8, prefix: []const u8, want: usize
         try std.testing.expect(std.mem.startsWith(u8, e.key, prefix));
         n += 1;
     }
+    try iter.check();
     try std.testing.expectEqual(want, n);
 }
 
@@ -1163,4 +1204,80 @@ test "SqliteBackend: iterator scan over 0xFF tails, empty prefix, a shared-head 
     try db.put(ns, cap, "c");
     try expectPrefixScan(&db, ns, cap, 1);
     try expectPrefixScan(&db, ns, cap[0 .. backend.MAX_PREFIX_LEN - 1], 1);
+}
+
+const damaged_row_count = 2000;
+const damaged_mid_key = "alice\x00m1500";
+
+/// Rows for one owner spread over several pages, so a scan of the range reads
+/// real rows before it reaches the page that gets broken.
+fn seedDamagedRows(path: []const u8) !void {
+    var db = try SqliteBackend.open(path, .{});
+    defer db.close();
+    const ns = comptime backend.registered("messages");
+    var key_buf: [32]u8 = undefined;
+    var i: usize = 0;
+    while (i < damaged_row_count) : (i += 1) {
+        const key = try std.fmt.bufPrint(&key_buf, "alice\x00m{d}", .{i});
+        try db.put(ns, key, "x" ** 96);
+    }
+}
+
+/// Name the page that carries `needle` a page type SQLite does not know, which
+/// is what a torn write or bit-rotted block looks like. The file header stays
+/// intact, so the open succeeds and only a read that reaches that page faults.
+fn breakPageOfType(path: []const u8, needle: []const u8) !void {
+    var file = try std.fs.cwd().openFile(path, .{ .mode = .read_write });
+    defer file.close();
+    const buf = try std.testing.allocator.alloc(u8, @intCast((try file.stat()).size));
+    defer std.testing.allocator.free(buf);
+    _ = try file.preadAll(buf, 0);
+
+    // The page size is big-endian at offset 16 of the file header.
+    const page_size: usize = (@as(usize, buf[16]) << 8) | buf[17];
+    try std.testing.expect(page_size >= 512);
+    const at = std.mem.indexOf(u8, buf, needle) orelse return error.RowPageMissing;
+    const start = at / page_size * page_size;
+    // Page 1 holds the file header: breaking it fails the open rather than the
+    // scan, which is a different question.
+    try std.testing.expect(start >= 2 * page_size);
+    try file.pwriteAll("\xff", start);
+}
+
+test "SqliteBackend: a scan that reaches a malformed page reports the fault, not the end" {
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    var path_buf: [160]u8 = undefined;
+    const path = try testDbPath(&tmp, &path_buf);
+    const ns = comptime backend.registered("messages");
+
+    try seedDamagedRows(path);
+    {
+        // Control: every row reads while the pages are intact, so the verdict
+        // below is about the broken page and not about a database that never opened.
+        var whole = try SqliteBackend.open(path, .{});
+        defer whole.close();
+        try expectPrefixScan(&whole, ns, "alice\x00", damaged_row_count);
+    }
+
+    try breakPageOfType(path, damaged_mid_key);
+    var db = try SqliteBackend.open(path, .{});
+    defer db.close();
+
+    var it = try db.iterator(ns, "alice\x00");
+    defer it.deinit();
+    var rows: usize = 0;
+    while (it.next()) |_| rows += 1;
+    // The scan read part of the range and then stopped: fewer rows than the
+    // namespace holds, with the fault recorded. Without check() this pair is
+    // indistinguishable from an owner whose rows were all deleted.
+    try std.testing.expect(rows > 0);
+    try std.testing.expect(rows < damaged_row_count);
+    try std.testing.expectError(error.SqliteStepFailed, it.check());
+
+    // A namespace this scan never reaches still answers "no rows" without a fault.
+    var absent = try db.iterator(ns, "nobody\x00");
+    defer absent.deinit();
+    try std.testing.expectEqual(null, absent.next());
+    try absent.check();
 }
