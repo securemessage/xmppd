@@ -65,19 +65,9 @@ fn canonicalKey(identity: []const u8, buf: []u8) ?[]const u8 {
     return prepareAccountKey(identity, buf) catch null;
 }
 
-/// Whether a failed backend open means "nothing is stored there yet" (a
-/// missing environment or missing namespace). Every other failure
-/// (permissions, corruption, map limits) is a real fault, not emptiness.
-pub fn isMissingStoreError(err: anyerror) bool {
-    return switch (err) {
-        error.FileNotFound,
-        error.PathNotFound,
-        error.NOENT,
-        error.MDB_NOTFOUND,
-        => true,
-        else => false,
-    };
-}
+/// The missing-store decision lives in the backend contract so every daemon
+/// and offline tool reads a failed open the same way.
+pub const isMissingStoreError = backend_mod.isMissingStoreError;
 
 /// Open the shared op-storage backend read-only for a lock-checking daemon.
 /// The open never creates; when it fails because the environment or the

@@ -334,11 +334,24 @@ pub const LmdbBackend = struct {
     pub const cross_process_claims = true;
 
     comptime {
-        backend.assertBackend(LmdbBackend);
+        backend.assertProbeBackend(LmdbBackend);
     }
 
     pub fn open(path: []const u8, opts: backend.OpenOptions) !LmdbBackend {
         return openInternal(path, opts, null);
+    }
+
+    /// Settled read-only open for a claim probe (see backend.assertProbeBackend).
+    /// LMDB needs no version marker: a reader sees every row committed before its
+    /// transaction began, so there is no open window for a flush to slip into the way
+    /// a RocksDB manifest read has one. The probe keeps one handle per process and
+    /// path; opening and closing an environment repeatedly re-runs LMDB's lock-file
+    /// setup, so the OIDC claim probe holds this handle open (D5).
+    pub fn openStableReadOnly(path: []const u8, opts: backend.OpenOptions) !LmdbBackend {
+        var probe_opts = opts;
+        probe_opts.read_only = true;
+        probe_opts.create = false;
+        return open(path, probe_opts);
     }
 
     /// Open an environment for an offline tool (migrate-precis, deluser

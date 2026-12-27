@@ -64,7 +64,7 @@ pub const RocksDbBackend = struct {
     pub const cross_process_claims = false;
 
     comptime {
-        backend.assertBackend(RocksDbBackend);
+        backend.assertProbeBackend(RocksDbBackend);
     }
 
     /// Open a store, honoring `opts.read_only` and `opts.create`.
@@ -238,7 +238,12 @@ pub const RocksDbBackend = struct {
         // The manifest CURRENT names carries this version's edits, so its identity
         // is the version. A missing or unreadable one means the store moved while
         // it was being read.
-        const stat = dir.statFile(name) catch return error.RocksDbUnstable;
+        const stat = dir.statFile(name) catch |err| {
+            log.warn("stable open of {s}: manifest {s} unreadable ({s})", .{
+                path, name, @errorName(err),
+            });
+            return error.RocksDbUnstable;
+        };
         var marker = ProbeMarker{};
         @memcpy(marker.current[0..name.len], name);
         marker.current_len = @intCast(name.len);
@@ -495,25 +500,7 @@ pub const RocksDbBackend = struct {
                 @ptrCast(&cf_handles),
                 &err,
             );
-        const opened = db orelse {
-            const tag = if (read_only)
-                "rocksdb_open_for_read_only_column_families"
-            else
-                "rocksdb_open_column_families";
-            if (err != null) {
-                // A read-only open of a store another process holds can fail
-                // because that process deleted a table file this open was
-                // reading. It is retryable, so a probe logs it below the error
-                // a daemon's own open failure gets.
-                if (read_only) {
-                    log.warn("{s}: {s}", .{ tag, std.mem.span(err) });
-                } else {
-                    log.err("{s}: {s}", .{ tag, std.mem.span(err) });
-                }
-                c.rocksdb_free(@ptrCast(err));
-            }
-            return error.RocksDbOpenFailed;
-        };
+        const opened = db orelse return openFault(read_only, err);
 
         // Seam for a test that needs to land a write in the window this open
         // just crossed, before its caller can check the store version.
@@ -534,6 +521,26 @@ pub const RocksDbBackend = struct {
         @memcpy(self.path_buf[0..path.len], path);
         self.cacheCfs(listed.names(), cf_handles[0..listed.len]);
         return self;
+    }
+
+    /// Report a failed column-family open and release the C error string. A
+    /// read-only open of a store another process holds can fail because that
+    /// process deleted a table file this open was reading; it is retryable, so a
+    /// probe logs below the level a daemon's own open failure gets.
+    fn openFault(read_only: bool, err: [*c]u8) error{RocksDbOpenFailed} {
+        const tag = if (read_only)
+            "rocksdb_open_for_read_only_column_families"
+        else
+            "rocksdb_open_column_families";
+        if (err != null) {
+            if (read_only) {
+                log.warn("{s}: {s}", .{ tag, std.mem.span(err) });
+            } else {
+                log.err("{s}: {s}", .{ tag, std.mem.span(err) });
+            }
+            c.rocksdb_free(@ptrCast(err));
+        }
+        return error.RocksDbOpenFailed;
     }
 
     /// Cache the non-default family handles the open returned. The default
@@ -980,6 +987,11 @@ pub const RocksDbBackend = struct {
 // ============================================================================
 // Tests
 // ============================================================================
+
+// Namespaces the open-contract tests write through, registered rather than
+// literal so a renamed owner shows up here (D7).
+const ns_users = backend.registered("users");
+const ns_messages = backend.registered("messages");
 
 /// The per-test store directory inside the test's tmpDir: unique per
 /// test, removed wholesale by tmp.cleanup, so no fixed names or manual
@@ -1471,7 +1483,7 @@ fn hasLockFile(db_path: []const u8, buf: *[4096]u8) !bool {
 /// the child must still hold LOCK while the parent probes.
 fn holdStoreWritable(path: []const u8, ready_w: std.posix.fd_t) noreturn {
     var db = RocksDbBackend.open(path, .{ .create = true }) catch std.posix.exit(1);
-    db.put("users", "writer_key", "writer_row") catch std.posix.exit(2);
+    db.put(ns_users, "writer_key", "writer_row") catch std.posix.exit(2);
     var wal_err: [*c]u8 = null;
     c.rocksdb_flush_wal(db.db, 1, &wal_err);
     if (wal_err != null) {
@@ -1539,7 +1551,7 @@ test "RocksDbBackend: read-only open adds no files and refuses every write path"
     var path_buf: [160]u8 = undefined;
     const path = try testStoreDir(&tmp, &path_buf);
     var seed = try RocksDbBackend.open(path, .{});
-    try seed.put("users", "alice", "v");
+    try seed.put(ns_users, "alice", "v");
     seed.close();
 
     // A read-only instance opens the store's files read-only and never creates
@@ -1549,12 +1561,12 @@ test "RocksDbBackend: read-only open adds no files and refuses every write path"
     defer ro.close();
     try std.testing.expectEqual(before, try dirEntryCount(path));
 
-    const got = try ro.get(std.testing.allocator, "users", "alice");
+    const got = try ro.get(std.testing.allocator, ns_users, "alice");
     defer if (got) |v| std.testing.allocator.free(v);
     try std.testing.expectEqualStrings("v", got.?);
 
-    try std.testing.expectError(error.RocksDbReadOnly, ro.put("users", "bob", "v"));
-    try std.testing.expectError(error.RocksDbReadOnly, ro.delete("users", "alice"));
+    try std.testing.expectError(error.RocksDbReadOnly, ro.put(ns_users, "bob", "v"));
+    try std.testing.expectError(error.RocksDbReadOnly, ro.delete(ns_users, "alice"));
     try std.testing.expectError(error.RocksDbReadOnly, ro.writeBatch());
 }
 
@@ -1594,14 +1606,46 @@ test "RocksDbBackend: read-only open coexists with a writer process holding LOCK
 
     // The row is committed but never flushed to a table, so only a WAL replay
     // can find it. This is what makes an archive claim probe correct.
-    const got = try ro.get(std.testing.allocator, "users", "writer_key");
+    const got = try ro.get(std.testing.allocator, ns_users, "writer_key");
     defer if (got) |v| std.testing.allocator.free(v);
     try std.testing.expectEqualStrings("writer_row", got.?);
-    try std.testing.expectError(error.RocksDbReadOnly, ro.put("users", "late", "v"));
+    try std.testing.expectError(error.RocksDbReadOnly, ro.put(ns_users, "late", "v"));
 
     _ = std.c.kill(pid, std.c.SIG.TERM);
     _ = std.posix.waitpid(pid, 0);
     child_alive = false;
+}
+
+test "RocksDbBackend: a retained read-only handle misses a row committed after its open" {
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    var path_buf: [160]u8 = undefined;
+    const path = try testStoreDir(&tmp, &path_buf);
+    var seed = try RocksDbBackend.open(path, .{});
+    seed.close();
+
+    // The shape a probe gets by holding one read-only handle: it reads the store
+    // version that was current when it opened, not the one on disk now.
+    var ro = try RocksDbBackend.open(path, .{ .read_only = true, .create = false });
+    defer ro.close();
+
+    var writer = try RocksDbBackend.open(path, .{});
+    try writer.put(ns_messages, "late_key", "late_row");
+    try flushTables(&writer);
+    writer.close();
+
+    const stale = try ro.get(std.testing.allocator, ns_messages, "late_key");
+    defer if (stale) |v| std.testing.allocator.free(v);
+    try std.testing.expect(stale == null);
+
+    // A fresh settled open finds it. This is why the claim probe opens settled
+    // per resolve instead of keeping a handle: "no data" about a row that exists
+    // is the answer that lets a new login take over an account.
+    var fresh = try RocksDbBackend.open(path, .{ .read_only = true, .create = false });
+    defer fresh.close();
+    const seen = try fresh.get(std.testing.allocator, ns_messages, "late_key");
+    defer if (seen) |v| std.testing.allocator.free(v);
+    try std.testing.expectEqualStrings("late_row", seen.?);
 }
 
 test "RocksDbBackend: create=false open does not create missing canonical families" {
@@ -1609,32 +1653,39 @@ test "RocksDbBackend: create=false open does not create missing canonical famili
     defer tmp.cleanup();
     var path_buf: [160]u8 = undefined;
     const path = try testStoreDir(&tmp, &path_buf);
-    const extra = [_][]const u8{"fixture_only"};
-    try makeRawStore(path, &extra);
+    // One canonical family exists, the rest of them do not: this open may only
+    // use the family that is there.
+    const present = [_][]const u8{ns_messages};
+    try makeRawStore(path, &present);
 
     var db = try RocksDbBackend.open(path, .{ .create = false });
     var db_open = true;
     defer if (db_open) db.close();
 
     // A family this open may not create reads as no data and refuses a write.
-    const got = try db.get(std.testing.allocator, "users", "alice");
+    const got = try db.get(std.testing.allocator, ns_users, "alice");
     try std.testing.expect(got == null);
-    try expectPrefixScan(&db, "users", "", 0);
-    try std.testing.expectError(error.MissingColumnFamily, db.put("users", "alice", "v"));
-    try std.testing.expectError(error.MissingColumnFamily, db.delete("users", "alice"));
+    try expectPrefixScan(&db, ns_users, "", 0);
+    try std.testing.expectError(error.MissingColumnFamily, db.put(ns_users, "alice", "v"));
+    try std.testing.expectError(error.MissingColumnFamily, db.delete(ns_users, "alice"));
 
-    // The families the store already has stay readable.
-    const known = try db.get(std.testing.allocator, "fixture_only", "k");
-    try std.testing.expect(known == null);
+    // The family the store already has stays writable and readable.
+    try db.put(ns_messages, "k-1", "<m/>");
+    const known = try db.get(std.testing.allocator, ns_messages, "k-1");
+    defer if (known) |v| std.testing.allocator.free(v);
+    try std.testing.expectEqualStrings("<m/>", known.?);
     db.close();
     db_open = false;
 
     var ro = try RocksDbBackend.open(path, .{ .read_only = true, .create = false });
     defer ro.close();
-    try std.testing.expectError(error.RocksDbReadOnly, ro.put("users", "alice", "v"));
+    try std.testing.expectError(error.RocksDbReadOnly, ro.put(ns_users, "alice", "v"));
+    const again = try ro.get(std.testing.allocator, ns_messages, "k-1");
+    defer if (again) |v| std.testing.allocator.free(v);
+    try std.testing.expectEqualStrings("<m/>", again.?);
 
     const listed = try listRawCfs(path);
-    try listed.expectSet(&.{ "default", "fixture_only" });
+    try listed.expectSet(&.{ "default", "messages" });
 }
 
 test "RocksDbBackend: create=true writable open still creates the canonical families" {
@@ -1708,7 +1759,7 @@ fn forceWriterFlushAfterOpen() void {
         seam_error = error.NameTooLong;
         return;
     };
-    writer.put("messages", key, "row") catch |err| {
+    writer.put(ns_messages, key, "row") catch |err| {
         seam_error = err;
         return;
     };
@@ -1755,7 +1806,7 @@ fn flushTables(db: *RocksDbBackend) !void {
 fn rowVisible(db: *RocksDbBackend, seq: usize) !bool {
     var key_buf: [32]u8 = undefined;
     const key = try std.fmt.bufPrint(&key_buf, "late_{d}", .{seq});
-    const got = try db.get(std.testing.allocator, "messages", key);
+    const got = try db.get(std.testing.allocator, ns_messages, key);
     defer if (got) |v| std.testing.allocator.free(v);
     return got != null;
 }
@@ -1765,7 +1816,8 @@ fn rowVisible(db: *RocksDbBackend, seq: usize) !bool {
 /// answer an unsettled open gives a caller that reads "no data" as a decision.
 fn plainOpenSawWatermark(path: []const u8, seq: usize) !?bool {
     if (seq == 0) return null;
-    var db = RocksDbBackend.open(path, .{ .read_only = true, .create = false }) catch |err| switch (err) {
+    const ro_opts = backend.OpenOptions{ .read_only = true, .create = false };
+    var db = RocksDbBackend.open(path, ro_opts) catch |err| switch (err) {
         error.FileNotFound, error.RocksDbDamaged, error.RocksDbOpenFailed => return null,
         else => return err,
     };
@@ -1817,7 +1869,7 @@ const LiveWriter = struct {
                 self.fault();
                 return;
             };
-            self.db.put("messages", key, "row") catch {
+            self.db.put(ns_messages, key, "row") catch {
                 self.fault();
                 return;
             };
@@ -1944,6 +1996,17 @@ test "RocksDbBackend: stable open never loses a committed row to a live writer" 
     const writer = try LiveWriter.start(path);
     defer writer.finish();
 
+    // Wait for the writer's first table flush before probing. Whether a host gets
+    // 2000 rows into the stream inside a time budget is a load question, and this
+    // test is about what a settled open reads, not how fast the machine is.
+    const flush_floor = 2000;
+    const stream_deadline = std.time.milliTimestamp() + 20_000;
+    while (writer.published.load(.acquire) < flush_floor and
+        std.time.milliTimestamp() < stream_deadline)
+    {
+        std.Thread.sleep(5 * std.time.ns_per_ms);
+    }
+
     // Each probe first reads the writer's published watermark, so the row it demands
     // existed before the open started. A stable handle that answers "no data" for
     // it is the bug; the plain-open count next to it is what an unsettled handle
@@ -1953,8 +2016,13 @@ test "RocksDbBackend: stable open never loses a committed row to a live writer" 
     var unstable: usize = 0;
     var plain_misses: usize = 0;
     var stable_misses: usize = 0;
-    const deadline = std.time.milliTimestamp() + 2000;
-    while (std.time.milliTimestamp() < deadline and probes < 40) : (probes += 1) {
+    // A fixed number of rounds, not a wall-clock budget: what this shows is that no
+    // settled open loses a row, and load decides how many opens a deadline buys.
+    // The deadline is a hang guard, so a stalled store fails loudly instead of
+    // spinning.
+    const probe_rounds = 8;
+    const deadline = std.time.milliTimestamp() + 20_000;
+    while (probes < probe_rounds and std.time.milliTimestamp() < deadline) : (probes += 1) {
         const watermark = writer.published.load(.acquire);
         if (try plainOpenSawWatermark(path, watermark)) |saw| {
             if (!saw) plain_misses += 1;
@@ -1984,12 +2052,13 @@ test "RocksDbBackend: stable open never loses a committed row to a live writer" 
     });
     const streamed = writer.published.load(.acquire);
     try std.testing.expectEqual(@as(usize, 0), writer.faults.load(.acquire));
-    try std.testing.expect(probes >= 5);
+    // Every round ran, so the probes below are not an empty result.
+    try std.testing.expectEqual(@as(usize, probe_rounds), probes);
     try std.testing.expect(settled >= 3);
     try std.testing.expectEqual(@as(usize, 0), stable_misses);
-    // Past one table flush, or the probes above said nothing about a store whose
-    // version was moving under them.
-    try std.testing.expect(streamed > 2000);
+    // At least one table flush landed before the first probe, so these probes read
+    // a store whose version was moving under them.
+    try std.testing.expect(streamed >= flush_floor);
 }
 
 test "RocksDbBackend: version marker follows the manifest CURRENT names" {

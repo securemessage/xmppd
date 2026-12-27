@@ -216,6 +216,43 @@ pub fn assertBackend(comptime B: type) void {
     }
 }
 
+/// Contract for a backend an archive claim probe opens a path on, on top of
+/// assertBackend: the probe reads "no data" as a decision, so its open has to be
+/// unable to give that answer about a row another process already committed.
+///
+/// Required in addition to assertBackend:
+///   fn openStableReadOnly(path: []const u8, opts: OpenOptions) !B
+///
+/// openStableReadOnly forces read_only and no create whatever opts says, and:
+/// - a store that is not there is a missing-store error (isMissingStoreError), and
+///   nothing is created on the way;
+/// - a path holding store files the backend cannot open is a fault, never missing;
+/// - the handle returned shows every row committed before the open started, or the
+///   call fails with a fault a caller must treat as unknown rather than as no data.
+pub fn assertProbeBackend(comptime B: type) void {
+    comptime {
+        assertBackend(B);
+        if (!@hasDecl(B, "openStableReadOnly"))
+            @compileError("ProbeBackend missing: openStableReadOnly([]const u8, OpenOptions) !B");
+    }
+}
+
+/// Whether a failed backend open means "nothing is stored there yet" (a
+/// missing environment or missing namespace). Every other failure
+/// (permissions, corruption, map limits) is a real fault, not emptiness.
+/// A probe that reads a fault as emptiness answers "no data" for rows that
+/// exist, so the whole store layer decides with this one predicate.
+pub fn isMissingStoreError(err: anyerror) bool {
+    return switch (err) {
+        error.FileNotFound,
+        error.PathNotFound,
+        error.NOENT,
+        error.MDB_NOTFOUND,
+        => true,
+        else => false,
+    };
+}
+
 // ============================================================================
 // Tests
 // ============================================================================
@@ -245,6 +282,15 @@ pub const MemoryBackend = struct {
             .arena = std.heap.ArenaAllocator.init(std.testing.allocator),
             .backing = std.testing.allocator,
         };
+    }
+
+    /// The in-memory store lives in the handle, not behind a path, so this open
+    /// returns a new empty store and cannot see rows another handle holds. The
+    /// archive claim probe passes the live handle through its test seam instead of
+    /// opening a path; this exists so the generic probe still compiles for a
+    /// MemoryBackend instantiation.
+    pub fn openStableReadOnly(path: []const u8, opts: OpenOptions) !Self {
+        return open(path, opts);
     }
 
     pub fn close(self: *Self) void {

@@ -90,6 +90,23 @@ pub const SqliteBackend = struct {
         return self;
     }
 
+    /// Settled read-only open for a claim probe (backend.assertProbeBackend).
+    ///
+    /// `open` ignores OpenOptions and opens read-write with creation, which a probe
+    /// cannot ask for: it would provision an archive that is not there. The missing
+    /// path is therefore refused here, before any connection is made. SQLite locks
+    /// per transaction, so a probe between reads holds nothing and a committed row is
+    /// visible to the next read; there is no open window to retry the way RocksDB's
+    /// manifest read has one.
+    ///
+    /// Known gap, unchanged from `open`: the connections are read-write and
+    /// ensureCanonicalTables runs, so a probe of an archive another process holds can
+    /// take a brief write lock and fail busy. The archive default is RocksDB.
+    pub fn openStableReadOnly(path: []const u8, opts: backend.OpenOptions) !SqliteBackend {
+        try std.fs.cwd().access(path, .{});
+        return open(path, opts);
+    }
+
     fn ensureCanonicalTables(self: *SqliteBackend) !void {
         for (backend.canonical_namespaces) |ns| {
             try createTable(self.write_db, ns);
