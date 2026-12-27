@@ -129,3 +129,188 @@ test "GenericOfflineStore: LMDB reads skip the compound lock held by a commit" {
     try std.testing.expect(!timed_out);
     try std.testing.expectEqual(@as(usize, 1), count);
 }
+
+// The drain parks an SM chunk of held stanzas with one `storeHeldBatch` call, so
+// the batch write has to survive a restart in the order the tail will be read
+// back in. MemoryBackend cannot show a restart, and both real backends clip the
+// iterator prefix, so these cases run over each of them.
+const batch_recipient = "bob@test.dev";
+const other_recipient = "carol@test.dev";
+
+/// Asserts the count a `storeHeldBatch` call took, so a case can check three
+/// batches without a local each.
+fn expectStored(want: usize, got: anyerror!usize) !void {
+    try std.testing.expectEqual(want, try got);
+}
+
+/// Four held entries built from literals: a slice of them can be stored, the
+/// backend restarted, and the same slices compared to what comes back.
+const batch_entries = [_]offline_store_mod.HeldBatchEntry{
+    .{
+        .from_jid = "alice@test.dev/one",
+        .stanza_id = "e1",
+        .timestamp = 1001,
+        .stanza_xml = "<message id='e1'><body>one</body></message>",
+    },
+    .{
+        .from_jid = "alice@test.dev/two",
+        .stanza_id = "e2",
+        .timestamp = 1002,
+        .stanza_xml = "<message id='e2'><body>two</body></message>",
+    },
+    .{
+        .from_jid = "alice@test.dev/three",
+        .stanza_id = "e3",
+        .timestamp = 1003,
+        .stanza_xml = "<message id='e3'><body>three</body></message>",
+    },
+    .{
+        .from_jid = "alice@test.dev/four",
+        .stanza_id = "e4",
+        .timestamp = 1004,
+        .stanza_xml = "<message id='e4'><body>four</body></message>",
+    },
+};
+
+fn runBatchRestartCase(comptime Backend: type) !void {
+    const Store = offline_store_mod.GenericOfflineStore(Backend);
+    const alloc = std.testing.allocator;
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    try tmp.dir.makePath("restart");
+    const path = try tmp.dir.realpathAlloc(alloc, "restart");
+    defer alloc.free(path);
+
+    {
+        var db = try Backend.open(path, .{});
+        var store = Store.init(&db, alloc);
+        try expectStored(4, store.storeHeldBatch(batch_recipient, &batch_entries));
+        try std.testing.expectEqual(@as(usize, 4), try store.countMessages(batch_recipient));
+        db.close();
+    }
+
+    // A restart is the drain's worst case: the chunk was committed, then the
+    // process died before any of it was delivered.
+    var db = try Backend.open(path, .{});
+    defer db.close();
+    var store = Store.init(&db, alloc);
+    try std.testing.expectEqual(@as(usize, 4), try store.countMessages(batch_recipient));
+
+    const pointers = try store.getPointers(batch_recipient);
+    defer store.freePointers(pointers);
+    try std.testing.expectEqual(@as(usize, 4), pointers.len);
+    for (pointers, 0..) |ptr, i| {
+        try std.testing.expectEqualStrings(batch_entries[i].stanza_id, ptr.stanza_id);
+        try std.testing.expectEqualStrings(batch_entries[i].from_jid, ptr.from_jid);
+        try std.testing.expectEqual(@as(u64, i + 1), ptr.sequence);
+        try std.testing.expectEqual(batch_entries[i].timestamp, ptr.timestamp);
+        const held = try store.getHeldStanza(ptr);
+        try std.testing.expect(held != null);
+        if (held) |payload| {
+            defer alloc.free(payload);
+            try std.testing.expectEqualStrings(batch_entries[i].stanza_xml, payload);
+        }
+    }
+}
+
+fn runBatchSharedBackendCase(comptime Backend: type) !void {
+    const Store = offline_store_mod.GenericOfflineStore(Backend);
+    const alloc = std.testing.allocator;
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    try tmp.dir.makePath("shared");
+    const path = try tmp.dir.realpathAlloc(alloc, "shared");
+    defer alloc.free(path);
+
+    var db = try Backend.open(path, .{});
+    defer db.close();
+
+    // Two stores over one backend stand in for the workers of one process: each
+    // chunk keeps its own order and the two interleave by sequence.
+    var first = Store.init(&db, alloc);
+    var second = Store.init(&db, alloc);
+    try expectStored(2, first.storeHeldBatch(batch_recipient, batch_entries[0..2]));
+    try expectStored(2, second.storeHeldBatch(batch_recipient, batch_entries[2..4]));
+    try expectStored(2, first.storeHeldBatch(other_recipient, batch_entries[0..2]));
+
+    const pointers = try second.getPointers(batch_recipient);
+    defer second.freePointers(pointers);
+    try std.testing.expectEqual(@as(usize, 4), pointers.len);
+    for (pointers, 0..) |ptr, i| {
+        try std.testing.expectEqualStrings(batch_entries[i].stanza_id, ptr.stanza_id);
+        try std.testing.expectEqual(@as(u64, i + 1), ptr.sequence);
+    }
+
+    // The second recipient keeps its own rows and its own counter.
+    const other = try first.getPointers(other_recipient);
+    defer first.freePointers(other);
+    try std.testing.expectEqual(@as(usize, 2), other.len);
+    try std.testing.expectEqual(@as(u64, 1), other[0].sequence);
+}
+
+test "GenericOfflineStore/LMDB: a held batch survives a restart in drain order" {
+    try runBatchRestartCase(lmdb_backend.Backend);
+}
+
+test "GenericOfflineStore/RocksDB: a held batch survives a restart in drain order" {
+    try runBatchRestartCase(rocksdb_backend.Backend);
+}
+
+test "GenericOfflineStore/LMDB: stores sharing a backend keep batch order" {
+    try runBatchSharedBackendCase(lmdb_backend.Backend);
+}
+
+test "GenericOfflineStore/RocksDB: stores sharing a backend keep batch order" {
+    try runBatchSharedBackendCase(rocksdb_backend.Backend);
+}
+
+// A map at its size limit is the fault hook: the write fails part way through.
+// The batch must surface the error and leave the recipient exactly as it was,
+// with no pointer rows, no payload rows and no advanced sequence counter, so the
+// caller can bounce every entry without losing one.
+test "GenericOfflineStore/LMDB: a held batch that cannot commit leaves no partial rows" {
+    const alloc = std.testing.allocator;
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    try tmp.dir.makePath("mapfull");
+    const path = try tmp.dir.realpathAlloc(alloc, "mapfull");
+    defer alloc.free(path);
+
+    var db = try lmdb_backend.Backend.open(path, .{ .map_size = 128 * 1024 });
+    defer db.close();
+    var store = offline_store_mod.GenericOfflineStore(lmdb_backend.Backend).init(&db, alloc);
+
+    // The filler rows use the store's legacy namespace so this file keeps its
+    // D7 ratchet count at zero literal namespaces; the keys never start with a
+    // recipient, so no count or pointer read sees them.
+    var big: [3000]u8 = @splat('x');
+    var kbuf: [32]u8 = undefined;
+    var i: usize = 0;
+    while (i < 200) : (i += 1) {
+        const key = try std.fmt.bufPrint(&kbuf, "k{d:0>4}", .{i});
+        db.put(offline_store_mod.NS_OFFLINE, key, &big) catch break;
+    }
+
+    var payload: [4096]u8 = @splat('p');
+    const sender = "alice@test.dev";
+    const entries = [_]offline_store_mod.HeldBatchEntry{
+        .{ .from_jid = sender ++ "/1", .stanza_id = "f1", .timestamp = 1, .stanza_xml = &payload },
+        .{ .from_jid = sender ++ "/2", .stanza_id = "f2", .timestamp = 2, .stanza_xml = &payload },
+        .{ .from_jid = sender ++ "/3", .stanza_id = "f3", .timestamp = 3, .stanza_xml = &payload },
+        .{ .from_jid = sender ++ "/4", .stanza_id = "f4", .timestamp = 4, .stanza_xml = &payload },
+    };
+
+    var stored: ?usize = 0;
+    if (store.storeHeldBatch(batch_recipient, &entries)) |count| {
+        stored = count;
+    } else |err| {
+        try std.testing.expect(err == error.MDB_MAP_FULL);
+        stored = null;
+    }
+    try std.testing.expect(stored == null);
+
+    try std.testing.expectEqual(@as(usize, 0), try store.countMessages(batch_recipient));
+    const seq = try db.get(alloc, offline_store_mod.NS_OFFLINE_SEQ, batch_recipient);
+    defer if (seq) |value| alloc.free(value);
+    try std.testing.expect(seq == null);
+}

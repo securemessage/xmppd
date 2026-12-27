@@ -66,6 +66,16 @@ pub const HoldToken = u64;
 /// programming error rather than silently collapsing.
 pub const HOLD_TOKEN_NONE: HoldToken = 0;
 
+/// One held message for `storeHeldBatch`. The fields are the same the
+/// per-stanza `storeHeldPointer` takes, so a caller converting from that path
+/// passes the same data.
+pub const HeldBatchEntry = struct {
+    from_jid: []const u8,
+    stanza_id: []const u8,
+    timestamp: u64,
+    stanza_xml: []const u8,
+};
+
 /// Result of `storeHeldPointerOnce`.
 pub const HeldOutcome = enum {
     /// This call created the pointer.
@@ -123,8 +133,9 @@ pub fn GenericOfflineStore(comptime Backend: type) type {
         /// reachable in production (a full map) but no test can arrange it.
         /// hold_calls: counts `storeHeldPointerOnce` calls, so a test can tell
         /// a caller that short-circuits from one that leans on the token
-        /// dedupe. fail_counts: fail this many `countMessages` calls, which
-        /// run before the drain is armed.
+        /// dedupe. fail_counts: fail this many quota reads (`countMessages` and
+        /// the quota read that opens a `storeHeldBatch`), which run before the
+        /// drain is armed.
         test_fail_deletes: SeamCounter = seam_zero,
         test_hold_calls: SeamCounter = seam_zero,
         test_fail_counts: SeamCounter = seam_zero,
@@ -214,6 +225,32 @@ pub fn GenericOfflineStore(comptime Backend: type) type {
 
             const sequence = try self.storeLocked(recipient, from_jid, stanza_id, timestamp, stanza_xml, token);
             return if (sequence == 0) .full else .stored;
+        }
+
+        /// Store several held messages for one recipient as one compound
+        /// write: one lock acquisition, one quota count, one backend batch and
+        /// one commit.
+        ///
+        /// The SM drain parks a whole chunk of unacked stanzas at a time, so
+        /// the tail costs one serialized write instead of one per stanza. The
+        /// compound lock is process-wide, so per-stanza writes make every
+        /// worker's offline write queue behind the others 32 times per chunk.
+        ///
+        /// Returns how many entries were stored, always the leading prefix of
+        /// `entries` in input order: a recipient with less room than entries
+        /// gets the first `room` stored and the rest refused, so the caller
+        /// bounces exactly the tail. An empty batch writes nothing. Any error
+        /// aborts the batch, leaving the recipient's rows and sequence counter
+        /// exactly as they were.
+        pub fn storeHeldBatch(
+            self: *Self,
+            recipient: []const u8,
+            entries: []const HeldBatchEntry,
+        ) !usize {
+            if (entries.len == 0) return 0;
+            self.db.compound_mutex.lock();
+            defer self.db.compound_mutex.unlock();
+            return self.storeHeldBatchLocked(recipient, entries);
         }
 
         /// Read back a payload stored by `storeHeldPointer`. Null when this
@@ -378,6 +415,79 @@ pub fn GenericOfflineStore(comptime Backend: type) type {
             }
             try batch.commit();
             return sequence;
+        }
+
+        /// A v2 key and pointer value pair built for a batch write. Both buffers
+        /// are owned until the batch commits, since the backend keeps the slices
+        /// it was handed for the life of the batch.
+        const HeldRow = struct { key: []u8, value: []u8 };
+
+        /// The batch form of `storeLocked`. Sequences `first..first+want-1` are
+        /// minted, the sequence row is written once with the last of them, and
+        /// every pointer with its held payload goes into a single commit.
+        ///
+        /// Hold dedup does not apply: each entry is one dispatch that already
+        /// passed its own hold decision, so no token rows are written.
+        fn storeHeldBatchLocked(
+            self: *Self,
+            recipient: []const u8,
+            entries: []const HeldBatchEntry,
+        ) !usize {
+            if (builtin.is_test and self.test_fail_counts > 0) {
+                self.test_fail_counts -= 1;
+                return error.MapFull;
+            }
+            const existing = try self.countMessagesLocked(recipient);
+            if (existing >= MAX_PER_USER) return 0;
+            const want = @min(MAX_PER_USER - existing, entries.len);
+
+            const first = try self.nextSequenceLocked(recipient);
+            if (first > std.math.maxInt(u64) - (want - 1)) return error.OfflineSequenceExhausted;
+            const last = first + want - 1;
+
+            // Every key and value is built before the write opens, so an
+            // over-long recipient or id fails closed with nothing written.
+            var rows: std.ArrayList(HeldRow) = .empty;
+            defer self.freeHeldRows(&rows);
+            try self.buildHeldRows(recipient, entries[0..want], first, &rows);
+
+            var batch = try self.db.writeBatch();
+            {
+                errdefer batch.abort();
+                var sequence_bytes: [8]u8 = undefined;
+                std.mem.writeInt(u64, &sequence_bytes, last, .big);
+                try batch.put(NS_OFFLINE_SEQ, recipient, &sequence_bytes);
+                for (rows.items, entries[0..want]) |row, entry| {
+                    try batch.put(NS_OFFLINE_V2, row.key, row.value);
+                    try batch.put(NS_OFFLINE_HOLD_V2, row.key, entry.stanza_xml);
+                }
+            }
+            try batch.commit();
+            return want;
+        }
+
+        fn buildHeldRows(
+            self: *Self,
+            recipient: []const u8,
+            entries: []const HeldBatchEntry,
+            first: u64,
+            rows: *std.ArrayList(HeldRow),
+        ) !void {
+            for (entries, 0..) |entry, i| {
+                const key = try self.buildV2Key(recipient, first + @as(u64, @intCast(i)));
+                errdefer self.allocator.free(key);
+                const value = try self.buildValue(entry.from_jid, entry.stanza_id, entry.timestamp);
+                errdefer self.allocator.free(value);
+                try rows.append(self.allocator, .{ .key = key, .value = value });
+            }
+        }
+
+        fn freeHeldRows(self: *Self, rows: *std.ArrayList(HeldRow)) void {
+            for (rows.items) |row| {
+                self.allocator.free(row.key);
+                self.allocator.free(row.value);
+            }
+            rows.deinit(self.allocator);
         }
 
         /// True when this dispatch is already held for this recipient, whatever
@@ -968,4 +1078,356 @@ test "GenericOfflineStore: an unminted hold token is refused" {
     const stanza = "<message type='normal'><body>x</body></message>";
     try std.testing.expectError(error.HoldTokenNotMinted, store.storeHeldPointerOnce("bob@us.example", "alice@us.example/phone", "", 1, stanza, HOLD_TOKEN_NONE));
     try std.testing.expectEqual(@as(usize, 0), try store.countMessages("bob@us.example"));
+}
+
+// -- storeHeldBatch --
+//
+// The SM drain parks one chunk of unacked stanzas per executor job, so this is
+// the offline write path. Its contract is what the drain's outcome counters
+// depend on: a leading prefix of the entries stored in input order, the rest
+// refused, and on any error nothing written at all.
+
+/// Recipient the batch tests write under; each test opens its own backend.
+const batch_recipient = "bob@us.example";
+
+/// Ordered held entries whose strings live in the fixture, so a test can hand a
+/// slice of them to the store and still read the same bytes back.
+const BatchFixture = struct {
+    const max: usize = 64;
+
+    entries: [max]HeldBatchEntry = undefined,
+    froms: [max][32]u8 = undefined,
+    ids: [max][16]u8 = undefined,
+    xmls: [max][64]u8 = undefined,
+    count: usize = 0,
+
+    fn fill(self: *BatchFixture, n: usize) !void {
+        while (self.count < n) {
+            const i = self.count;
+            const from = try std.fmt.bufPrint(&self.froms[i], "alice@us.example/m{d}", .{i});
+            const id = try std.fmt.bufPrint(&self.ids[i], "b{d}", .{i});
+            const xml = try std.fmt.bufPrint(
+                &self.xmls[i],
+                "<message id='b{d}'><body>{d}</body></message>",
+                .{ i, i },
+            );
+            self.entries[i] = .{
+                .from_jid = from,
+                .stanza_id = id,
+                .timestamp = 1000 + i,
+                .stanza_xml = xml,
+            };
+            self.count += 1;
+        }
+    }
+
+    fn slice(self: *BatchFixture, n: usize) []const HeldBatchEntry {
+        return self.entries[0..n];
+    }
+};
+
+/// Count the held payloads under a recipient prefix. A batch that stored fewer
+/// entries than it was handed must leave no payload rows for the refused tail.
+fn countHoldRows(db: anytype, prefix: []const u8) !usize {
+    var iter = try db.iterator(NS_OFFLINE_HOLD_V2, prefix);
+    defer iter.deinit();
+    var count: usize = 0;
+    while (iter.next()) |entry| {
+        if (keyHasPrefix(entry.key, prefix)) count += 1;
+    }
+    return count;
+}
+
+fn readSequence(db: anytype, recipient: []const u8) !?u64 {
+    const raw = try db.get(std.testing.allocator, NS_OFFLINE_SEQ, recipient);
+    defer if (raw) |value| std.testing.allocator.free(value);
+    const bytes = raw orelse return null;
+    if (bytes.len != 8) return error.InvalidOfflineSequence;
+    return std.mem.readInt(u64, bytes[0..8], .big);
+}
+
+fn putLegacyRow(db: anytype, recipient: []const u8, timestamp: u64, stanza_id: []const u8) !void {
+    var buf: [128]u8 = undefined;
+    const len = recipient.len + 1 + 8 + 1 + stanza_id.len;
+    if (len > buf.len) return error.NoSpaceLeft;
+    @memcpy(buf[0..recipient.len], recipient);
+    buf[recipient.len] = 0;
+    std.mem.writeInt(u64, buf[recipient.len + 1 ..][0..8], timestamp, .big);
+    buf[recipient.len + 1 + 8] = 0;
+    @memcpy(buf[recipient.len + 1 + 8 + 1 ..][0..stanza_id.len], stanza_id);
+    try db.put(NS_OFFLINE, buf[0..len], "carol@us.example/legacy");
+}
+
+fn fillWithPointers(store: anytype, recipient: []const u8, n: usize) !void {
+    var i: usize = 0;
+    while (i < n) : (i += 1) {
+        var id_buf: [16]u8 = undefined;
+        const id = try std.fmt.bufPrint(&id_buf, "pre-{d}", .{i});
+        const ok = try store.storePointer(recipient, "carol@us.example/d", id, 500 + i);
+        try std.testing.expect(ok);
+    }
+}
+
+test "storeHeldBatch: every entry is stored in input order" {
+    const allocator = std.testing.allocator;
+    var db = try MemoryBackend.open("", .{});
+    defer db.close();
+    var store = GenericOfflineStore(MemoryBackend).init(&db, allocator);
+
+    var fix: BatchFixture = .{};
+    try fix.fill(32);
+    const stored = try store.storeHeldBatch(batch_recipient, fix.slice(32));
+    try std.testing.expectEqual(@as(usize, 32), stored);
+    try std.testing.expectEqual(@as(usize, 32), try store.countMessages(batch_recipient));
+
+    const ptrs = try store.getPointers(batch_recipient);
+    defer store.freePointers(ptrs);
+    try std.testing.expectEqual(@as(usize, 32), ptrs.len);
+    for (0..32) |i| {
+        try std.testing.expectEqual(@as(u64, i + 1), ptrs[i].sequence);
+        try std.testing.expectEqualStrings(fix.entries[i].from_jid, ptrs[i].from_jid);
+        try std.testing.expectEqualStrings(fix.entries[i].stanza_id, ptrs[i].stanza_id);
+        try std.testing.expectEqual(@as(u64, 1000 + i), ptrs[i].timestamp);
+        const held = try store.getHeldStanza(ptrs[i]);
+        try std.testing.expect(held != null);
+        if (held) |payload| {
+            defer allocator.free(payload);
+            try std.testing.expectEqualStrings(fix.entries[i].stanza_xml, payload);
+        }
+    }
+    const seq = try readSequence(&db, batch_recipient);
+    try std.testing.expectEqual(@as(u64, 32), seq.?);
+}
+
+test "storeHeldBatch: a full chunk is one commit and is never aborted after it" {
+    const allocator = std.testing.allocator;
+    var db = try FailBatchBackend.open("", .{});
+    db.fail_ops = false;
+    var store = GenericOfflineStore(FailBatchBackend).init(&db, allocator);
+
+    var fix: BatchFixture = .{};
+    try fix.fill(32);
+    const stored = try store.storeHeldBatch(batch_recipient, fix.slice(32));
+    try std.testing.expectEqual(@as(usize, 32), stored);
+
+    // 32 pointer rows, 32 payloads and one sequence row: one batch, one commit.
+    try std.testing.expectEqual(@as(usize, 1), db.committed);
+    try std.testing.expectEqual(@as(usize, 1), db.commit_attempts);
+    try std.testing.expectEqual(@as(usize, 0), db.aborted);
+    try std.testing.expectEqual(@as(usize, 0), db.abort_after_commit);
+}
+
+test "storeHeldBatch: a failed batch op aborts the write and stores nothing" {
+    const allocator = std.testing.allocator;
+    var db = try FailBatchBackend.open("", .{});
+    var store = GenericOfflineStore(FailBatchBackend).init(&db, allocator);
+
+    var fix: BatchFixture = .{};
+    try fix.fill(8);
+    const failed_op = store.storeHeldBatch(batch_recipient, fix.slice(8));
+    try std.testing.expectError(error.MapFull, failed_op);
+
+    // A leaked write txn pins the backend's writer for the whole process.
+    try std.testing.expectEqual(@as(usize, 1), db.aborted);
+    try std.testing.expectEqual(@as(usize, 0), db.commit_attempts);
+    try std.testing.expectEqual(@as(usize, 0), db.committed);
+}
+
+test "storeHeldBatch: a failed commit is not aborted again" {
+    const allocator = std.testing.allocator;
+    var db = try FailBatchBackend.open("", .{});
+    db.fail_ops = false;
+    db.fail_commit = true;
+    var store = GenericOfflineStore(FailBatchBackend).init(&db, allocator);
+
+    var fix: BatchFixture = .{};
+    try fix.fill(8);
+    const failed_commit = store.storeHeldBatch(batch_recipient, fix.slice(8));
+    try std.testing.expectError(error.MapFull, failed_commit);
+    try std.testing.expectEqual(@as(usize, 1), db.commit_attempts);
+    try std.testing.expectEqual(@as(usize, 0), db.committed);
+    try std.testing.expectEqual(@as(usize, 0), db.aborted);
+    try std.testing.expectEqual(@as(usize, 0), db.abort_after_commit);
+}
+
+test "storeHeldBatch: an empty batch writes nothing" {
+    var db = try FailBatchBackend.open("", .{});
+    var store = GenericOfflineStore(FailBatchBackend).init(&db, std.testing.allocator);
+
+    const empty = try store.storeHeldBatch(batch_recipient, &.{});
+    try std.testing.expectEqual(@as(usize, 0), empty);
+    try std.testing.expectEqual(@as(usize, 0), db.commit_attempts);
+    try std.testing.expectEqual(@as(usize, 0), db.aborted);
+}
+
+test "storeHeldBatch: a partial quota stores the prefix and refuses the tail" {
+    const allocator = std.testing.allocator;
+    var db = try MemoryBackend.open("", .{});
+    defer db.close();
+    var store = GenericOfflineStore(MemoryBackend).init(&db, allocator);
+
+    try fillWithPointers(&store, "bob@us.example", 98);
+    try std.testing.expectEqual(@as(usize, 98), try store.countMessages("bob@us.example"));
+
+    var fix: BatchFixture = .{};
+    try fix.fill(5);
+    const stored = try store.storeHeldBatch(batch_recipient, fix.slice(5));
+    try std.testing.expectEqual(@as(usize, 2), stored);
+
+    try std.testing.expectEqual(@as(usize, 100), try store.countMessages(batch_recipient));
+    const rows = try countHoldRows(&db, batch_recipient ++ "\x00");
+    try std.testing.expectEqual(@as(usize, 2), rows);
+    const seq = try readSequence(&db, batch_recipient);
+    try std.testing.expectEqual(@as(u64, 100), seq.?);
+
+    const ptrs = try store.getPointers("bob@us.example");
+    defer store.freePointers(ptrs);
+    try std.testing.expectEqualStrings(fix.entries[0].from_jid, ptrs[98].from_jid);
+    try std.testing.expectEqualStrings(fix.entries[1].from_jid, ptrs[99].from_jid);
+}
+
+test "storeHeldBatch: a full queue refuses without consuming sequences" {
+    var db = try MemoryBackend.open("", .{});
+    defer db.close();
+    var store = GenericOfflineStore(MemoryBackend).init(&db, std.testing.allocator);
+
+    try fillWithPointers(&store, batch_recipient, MAX_PER_USER);
+    var fix: BatchFixture = .{};
+    try fix.fill(3);
+    const refused = try store.storeHeldBatch(batch_recipient, fix.slice(3));
+    try std.testing.expectEqual(@as(usize, 0), refused);
+    const queued = try store.countMessages(batch_recipient);
+    try std.testing.expectEqual(@as(usize, MAX_PER_USER), queued);
+
+    // The refused batch left the counter where it was, so the next store
+    // continues from it rather than skipping the entries it never wrote.
+    const full_seq = try readSequence(&db, batch_recipient);
+    try std.testing.expectEqual(@as(u64, MAX_PER_USER), full_seq.?);
+    const before = try store.getPointers(batch_recipient);
+    defer store.freePointers(before);
+    try store.deletePointer(before[0]);
+
+    const stored = try store.storeHeldBatch(batch_recipient, fix.slice(3));
+    try std.testing.expectEqual(@as(usize, 1), stored);
+    const next_seq = try readSequence(&db, batch_recipient);
+    try std.testing.expectEqual(@as(u64, MAX_PER_USER + 1), next_seq.?);
+
+    const after = try store.getPointers(batch_recipient);
+    defer store.freePointers(after);
+    const last = after[MAX_PER_USER - 1];
+    try std.testing.expectEqualStrings(fix.entries[0].from_jid, last.from_jid);
+    try std.testing.expectEqual(@as(u64, MAX_PER_USER + 1), last.sequence);
+}
+
+test "storeHeldBatch: legacy rows count against the same quota" {
+    var db = try MemoryBackend.open("", .{});
+    defer db.close();
+    var store = GenericOfflineStore(MemoryBackend).init(&db, std.testing.allocator);
+
+    var i: usize = 0;
+    while (i < 97) : (i += 1) {
+        var id_buf: [24]u8 = undefined;
+        const id = try std.fmt.bufPrint(&id_buf, "legacy-{d}", .{i});
+        try putLegacyRow(&db, batch_recipient, 400 + i, id);
+    }
+    const legacy_count = try store.countMessages(batch_recipient);
+    try std.testing.expectEqual(@as(usize, 97), legacy_count);
+
+    var fix: BatchFixture = .{};
+    try fix.fill(5);
+    const stored = try store.storeHeldBatch(batch_recipient, fix.slice(5));
+    try std.testing.expectEqual(@as(usize, 3), stored);
+    try std.testing.expectEqual(@as(usize, 100), try store.countMessages(batch_recipient));
+    const rows = try countHoldRows(&db, batch_recipient ++ "\x00");
+    try std.testing.expectEqual(@as(usize, 3), rows);
+
+    // Legacy rows keep their place at the head of the drain order, and the
+    // sequenced rows start from the counter rather than the row count.
+    const ptrs = try store.getPointers(batch_recipient);
+    defer store.freePointers(ptrs);
+    try std.testing.expectEqual(@as(u64, 0), ptrs[0].sequence);
+    try std.testing.expectEqualStrings("legacy-0", ptrs[0].stanza_id);
+    try std.testing.expectEqual(@as(u64, 1), ptrs[97].sequence);
+    const seq = try readSequence(&db, batch_recipient);
+    try std.testing.expectEqual(@as(u64, 3), seq.?);
+}
+
+test "storeHeldBatch: a failed quota read leaves the tail untouched" {
+    var db = try MemoryBackend.open("", .{});
+    defer db.close();
+    var store = GenericOfflineStore(MemoryBackend).init(&db, std.testing.allocator);
+
+    _ = try store.storePointer(batch_recipient, "carol@us.example/d", "keep-1", 700);
+    var fix: BatchFixture = .{};
+    try fix.fill(4);
+    store.test_fail_counts = 1;
+    const failed_count = store.storeHeldBatch(batch_recipient, fix.slice(4));
+    try std.testing.expectError(error.MapFull, failed_count);
+
+    try std.testing.expectEqual(@as(usize, 1), try store.countMessages(batch_recipient));
+    const seq = try readSequence(&db, batch_recipient);
+    try std.testing.expectEqual(@as(u64, 1), seq.?);
+    const rows = try countHoldRows(&db, batch_recipient ++ "\x00");
+    try std.testing.expectEqual(@as(usize, 0), rows);
+}
+
+// A recipient that passes the count prefix but not the v2 key length must fail
+// before the write opens: a batch that began and then errored on the last key
+// would be a partial commit.
+test "storeHeldBatch: an unbuildable key fails closed with no rows written" {
+    var db = try MemoryBackend.open("", .{});
+    defer db.close();
+    var store = GenericOfflineStore(MemoryBackend).init(&db, std.testing.allocator);
+
+    var recipient: [505]u8 = undefined;
+    @memset(&recipient, 'a');
+    var fix: BatchFixture = .{};
+    try fix.fill(3);
+    const too_long = store.storeHeldBatch(&recipient, fix.slice(3));
+    try std.testing.expectError(error.KeyTooLong, too_long);
+
+    try std.testing.expectEqual(@as(usize, 0), try store.countMessages(&recipient));
+    try std.testing.expect(try readSequence(&db, &recipient) == null);
+
+    var overlong: [600]u8 = undefined;
+    @memset(&overlong, 'b');
+    const way_too_long = store.storeHeldBatch(&overlong, fix.slice(3));
+    try std.testing.expectError(error.KeyTooLong, way_too_long);
+    try std.testing.expect(try readSequence(&db, &overlong) == null);
+}
+
+// A payload longer than the store's own row is still one row: the drain caps
+// stanza size upstream, and the batch must not clip it.
+test "storeHeldBatch: payloads round-trip byte for byte" {
+    const allocator = std.testing.allocator;
+    var db = try MemoryBackend.open("", .{});
+    defer db.close();
+    var store = GenericOfflineStore(MemoryBackend).init(&db, allocator);
+
+    var big: [4096]u8 = undefined;
+    @memset(&big, 'z');
+    const sender = "alice@us.example/p";
+    const entries = [_]HeldBatchEntry{
+        .{ .from_jid = sender, .stanza_id = "big", .timestamp = 1, .stanza_xml = &big },
+        .{ .from_jid = sender, .stanza_id = "empty", .timestamp = 2, .stanza_xml = "" },
+    };
+    const stored = try store.storeHeldBatch(batch_recipient, &entries);
+    try std.testing.expectEqual(@as(usize, 2), stored);
+
+    const ptrs = try store.getPointers(batch_recipient);
+    defer store.freePointers(ptrs);
+    try std.testing.expectEqualStrings("big", ptrs[0].stanza_id);
+    const first = try store.getHeldStanza(ptrs[0]);
+    try std.testing.expect(first != null);
+    if (first) |payload| {
+        defer allocator.free(payload);
+        try std.testing.expectEqual(@as(usize, 4096), payload.len);
+        try std.testing.expectEqualStrings(&big, payload);
+    }
+    const second = try store.getHeldStanza(ptrs[1]);
+    try std.testing.expect(second != null);
+    if (second) |payload| {
+        defer allocator.free(payload);
+        try std.testing.expectEqual(@as(usize, 0), payload.len);
+    }
 }
