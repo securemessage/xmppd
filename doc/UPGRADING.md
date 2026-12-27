@@ -44,7 +44,13 @@ listed at the end of this section.
   timestamp because the nonce is inside server-first. If the file cannot
   be loaded or created the daemon logs the error and uses a random
   per-boot key; a corrupt published file refuses startup. Existing user
-  credentials remain valid.
+  credentials remain valid. Immediately after `xmppd-auth` or the whole
+  service restarts, a SCRAM login that arrives in the restarted auth
+  daemon's boot wall second can receive `temporary-auth-failure`; it is
+  not a password failure, does not count toward lockout, and a retry
+  succeeds. That boot-second cutoff applies only for the first
+  `scram_nonce_window_seconds + scram_nonce_skew_seconds` of auth uptime,
+  so a backward clock step cannot block logins indefinitely.
 - Stream management now enforces `[core] sm_max_unacked_bytes` (default
   4 MiB per session) in addition to the 256-entry count bound. On teardown
   or the 300 second detached-session expiry, eligible messages are offered
