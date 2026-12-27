@@ -231,15 +231,10 @@
 
 ### Known issues
 
-- **Fast-reader maximum latency in `slowread-fast` after PR #149.** In the
-  PR #149 acceptance run (10 alternating pairs vs v0.9.0), the slowest
-  fast-reader message delay rose from 26.43 ms on v0.9.0 to 44.49 ms
-  (+70%, 95% CI +42% to +118%); p50 passed (+1.39%) and p99 was
-  inconclusive (+6.28%). The increase was confirmed on the 0.9.1 candidate
-  `a1d215e` (25.60 -> 48.74 ms, +98.24% CI [+62.93,+125.50], 5 pairs).
-  The cause has not been found yet; finding it by measurement and then
-  fixing it (or an accepted explanation) is a 0.9.2 item and does not
-  block 0.9.1.
+- **Rare delays of about 50 ms for fast readers while other clients on the
+  server have stopped reading.** Median latency is unchanged, but under this
+  condition the slowest fast-reader message can take about 50 ms instead of
+  26 ms. The cause is being investigated for 0.9.2 and does not block 0.9.1.
 
 ### Features
 
