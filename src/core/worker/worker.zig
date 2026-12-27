@@ -2946,7 +2946,8 @@ test "Server: an appended conn rides the dirty list to the batch-tail flush" {
     server.sessions[1] = session;
     var ctrs: connection_mod.OutboxCounters = .{};
     const dirty = connection_mod.dirtyForWorker(server.worker_id);
-    session.conn.bindOutbox(&ctrs, dirty);
+    const ovf = connection_mod.overflowForWorker(server.worker_id);
+    session.conn.bindOutbox(&ctrs, dirty, ovf);
 
     _ = session.nonza("<features/>");
 
@@ -2985,7 +2986,8 @@ test "Server: a stalled batch-tail flush arms EVFILT_WRITE once" {
     server.sessions[1] = session;
     var ctrs: connection_mod.OutboxCounters = .{};
     const dirty = connection_mod.dirtyForWorker(server.worker_id);
-    session.conn.bindOutbox(&ctrs, dirty);
+    const ovf = connection_mod.overflowForWorker(server.worker_id);
+    session.conn.bindOutbox(&ctrs, dirty, ovf);
 
     // Pack the kernel side so the tail flush cannot drain.
     try std.testing.expect(c2s_session.fillWriteBuffer(session));
@@ -3021,6 +3023,7 @@ test "Server: dirty-list leftovers re-drive on the loop self-wake" {
 
     const total = DIRTY_FLUSH_POPS_MAX + 16;
     const dirty = connection_mod.dirtyForWorker(server.worker_id);
+    const ovf = connection_mod.overflowForWorker(server.worker_id);
     var ctrs: connection_mod.OutboxCounters = .{};
     var peers: [total]posix.fd_t = undefined;
     defer {
@@ -3032,7 +3035,7 @@ test "Server: dirty-list leftovers re-drive on the loop self-wake" {
         peers[i] = fds[1];
         const session = try allocator.create(Session);
         session.init(fds[0], i + 1, "localhost", false, allocator);
-        session.conn.bindOutbox(&ctrs, dirty);
+        session.conn.bindOutbox(&ctrs, dirty, ovf);
         server.sessions[i + 1] = session;
         _ = session.nonza("<x/>");
     }
@@ -3091,7 +3094,8 @@ test "Server: STARTTLS negotiation upgrades through the batch-tail dirty flush" 
     session.init(fds[0], 1, "localhost", false, allocator);
     var ctrs: connection_mod.OutboxCounters = .{};
     const dirty = connection_mod.dirtyForWorker(server.worker_id);
-    session.conn.bindOutbox(&ctrs, dirty);
+    const ovf = connection_mod.overflowForWorker(server.worker_id);
+    session.conn.bindOutbox(&ctrs, dirty, ovf);
     server.sessions[1] = session;
 
     var change_buf: [16]posix.Kevent = undefined;
@@ -3161,7 +3165,8 @@ test "Server: channel binding OOM fails the SASL exchange" {
     session.init(fds[0], 1, "localhost", false, allocator);
     var ctrs: connection_mod.OutboxCounters = .{};
     const dirty = connection_mod.dirtyForWorker(server.worker_id);
-    session.conn.bindOutbox(&ctrs, dirty);
+    const ovf = connection_mod.overflowForWorker(server.worker_id);
+    session.conn.bindOutbox(&ctrs, dirty, ovf);
     server.sessions[1] = session;
 
     var client_tls = try ssl.SslConn.initClient(client_ctx, fds[1], null);

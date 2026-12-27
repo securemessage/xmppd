@@ -138,7 +138,7 @@ pub noinline fn noteQueueDrop(session: *Session, stanza: []const u8, err: anyerr
 /// true only for the oversize case.
 pub fn noteQueueOverflow(session: *Session, stanza: []const u8) bool {
     if (stanza.len <= session.conn.outbox.spill_limit) {
-        session.sm_overflow = true;
+        session.markOverflow();
         return false;
     }
     _ = delivery_queue_mod.oversize_queue_drops.fetchAdd(1, .monotonic);
@@ -183,7 +183,7 @@ pub noinline fn answerOversizeIq(session: *Session, stanza: []const u8) void {
     };
     if (session.stanza(reply) == .failed_closed) {
         const closed = session.conn.isClosed();
-        if (!closed) session.sm_overflow = true;
+        if (!closed) session.markOverflow();
         noteDrop("connection {d}: iq error reply could not be queued ({s})", .{ session.conn.id, if (closed) "ConnectionClosed" else "WriteBufferFull" });
     }
 }
@@ -721,6 +721,17 @@ pub const Session = struct {
         };
     }
 
+    /// Flag this session's outbound overflow and link its connection on
+    /// the worker's overflow-pending list; the batch-end
+    /// reapOutboundOverflow visits only linked sessions instead of
+    /// scanning every slot. The early return keeps repeated marks (one
+    /// slow reader failing many deliveries) at one list node and one reap.
+    pub fn markOverflow(self: *Session) void {
+        if (self.sm_overflow) return;
+        self.sm_overflow = true;
+        self.conn.linkOverflow();
+    }
+
     /// Track an outbound stanza for SM purposes.
     /// Increments sm_out_seq and buffers the stanza in the unacked queue (if resume enabled).
     /// Call this after successfully queueing a complete stanza (message/presence/iq) to the client.
@@ -739,7 +750,7 @@ pub const Session = struct {
                 // A stanza the client will count but we cannot replay is the
                 // same silent-gap class as overflow (S15) — fail the session.
                 .alloc_failed, .overflow, .bytes_refused => {
-                    self.sm_overflow = true;
+                    self.markOverflow();
                     log.warn("connection {d} SM unacked queue failure ({d} stanzas) — failing session", .{ self.conn.id, sm_state.UNACKED_CAPACITY });
                 },
             }

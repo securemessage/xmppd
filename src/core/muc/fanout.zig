@@ -256,7 +256,7 @@ pub fn deliverToSession(
         // drop, not a slow reader.
         if (session.conn.isClosed()) return;
         if (data.len <= session.conn.outbox.spill_limit) {
-            session.sm_overflow = true;
+            session.markOverflow();
             log.warn("local delivery to session {d} failed: WriteBufferFull; marking the session for overflow teardown", .{session_id});
         } else {
             _ = delivery_queue_mod.oversize_queue_drops.fetchAdd(1, .monotonic);
@@ -511,6 +511,14 @@ const MockSession = struct {
         @memcpy(self.tracked[self.tracked_len .. self.tracked_len + data.len], data);
         self.tracked_len += data.len;
         self.track_calls += 1;
+    }
+
+    /// Mirrors Session.markOverflow: sets the flag once; a mock has no
+    /// worker list, and the guard keeps repeated marks from doubling the
+    /// pending state the same way the real link is idempotent.
+    pub fn markOverflow(self: *MockSession) void {
+        if (self.sm_overflow) return;
+        self.sm_overflow = true;
     }
 
     /// Mirrors Session.stanza: detached sessions are tracked for resume,

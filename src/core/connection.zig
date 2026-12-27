@@ -59,12 +59,20 @@ const OutboxCounterSlot = struct {
     /// The worker's ADR-2 end-of-iteration flush list; kept in the slot so
     /// Server stays the same size as before the outbox work.
     dirty: DirtyList = .{},
+    /// The worker's overflow-pending reap list; kept in the slot for the
+    /// same reason: reapOutboundOverflow visits these instead of scanning
+    /// every session slot.
+    overflow: OverflowList = .{},
 };
 pub var worker_outbox_counters: [metrics.MAX_WORKERS]OutboxCounterSlot = @splat(.{});
 
 /// Dirty list for a Connection never bound to a worker (unit tests, the
 /// window before bindOutbox). threadlocal matches fallback_outbox_counters.
 threadlocal var fallback_dirty_list: DirtyList = .{};
+
+/// Overflow list for a Connection never bound to a worker; threadlocal
+/// matches fallback_dirty_list.
+threadlocal var fallback_overflow_list: OverflowList = .{};
 
 /// The counter block a connection on `worker_id` binds at accept. Ids past
 /// the table share the threadlocal fallback so a misconfigured worker can
@@ -79,6 +87,13 @@ pub fn countersForWorker(worker_id: u16) *OutboxCounters {
 pub fn dirtyForWorker(worker_id: u16) *DirtyList {
     if (worker_id < metrics.MAX_WORKERS) return &worker_outbox_counters[worker_id].dirty;
     return &fallback_dirty_list;
+}
+
+/// The overflow list a connection on `worker_id` binds at accept. Ids past
+/// the table share the threadlocal fallback.
+pub fn overflowForWorker(worker_id: u16) *OverflowList {
+    if (worker_id < metrics.MAX_WORKERS) return &worker_outbox_counters[worker_id].overflow;
+    return &fallback_overflow_list;
 }
 
 /// Create a non-blocking Unix socketpair. Used in tests.
@@ -176,6 +191,57 @@ pub const DirtyList = struct {
     }
 };
 
+/// Intrusive per-worker overflow-pending list over `*Connection`, the
+/// reap sibling of DirtyList (same shape, its own link fields so one conn
+/// can sit on both lists at once): Session.markOverflow links a conn whose
+/// outbound delivery overflowed, and the batch-end reapOutboundOverflow
+/// pops only these links instead of scanning every session slot.
+/// deinit() unlinks, so a freed conn can never dangle in the chain;
+/// close() deliberately keeps the link, because a detached session's
+/// overflow must still be reaped. Link is idempotent: one node, one reap.
+pub const OverflowList = struct {
+    head: ?*Connection = null,
+    tail: ?*Connection = null,
+    /// Linked-conn count; the reap walk is bounded by the count at its
+    /// start, so marks made while the reaper runs (a teardown cascade
+    /// failing another slow reader) wait for the next batch instead of
+    /// extending this one.
+    count: usize = 0,
+
+    /// Append `c` if it is not linked already (idempotent).
+    pub fn link(l: *OverflowList, c: *Connection) void {
+        if (c.on_overflow) return;
+        c.on_overflow = true;
+        c.overflow_prev = l.tail;
+        c.overflow_next = null;
+        if (l.tail) |t| t.overflow_next = c else l.head = c;
+        l.tail = c;
+        l.count += 1;
+    }
+
+    /// Detach `c` without disturbing the order of the rest.
+    pub fn unlink(l: *OverflowList, c: *Connection) void {
+        if (!c.on_overflow) return;
+        if (c.overflow_prev) |p| p.overflow_next = c.overflow_next else l.head = c.overflow_next;
+        if (c.overflow_next) |n| n.overflow_prev = c.overflow_prev else l.tail = c.overflow_prev;
+        c.overflow_next = null;
+        c.overflow_prev = null;
+        c.on_overflow = false;
+        l.count -= 1;
+    }
+
+    /// Remove and return the head, or null.
+    pub fn pop(l: *OverflowList) ?*Connection {
+        const c = l.head orelse return null;
+        l.unlink(c);
+        return c;
+    }
+
+    pub fn empty(l: *const OverflowList) bool {
+        return l.head == null;
+    }
+};
+
 /// Per-client XMPP connection state.
 pub const Connection = struct {
     /// The client socket file descriptor. Set to -1 by `close()` (T155) so a
@@ -215,6 +281,17 @@ pub const Connection = struct {
     /// The worker's dirty list, or null before bindOutbox and in unit
     /// tests: unbound conns link nowhere.
     dirty_list: ?*DirtyList = null,
+
+    /// Intrusive links for the owning worker's overflow-pending list,
+    /// bound at accept by bindOutbox. markOverflow links the conn for the
+    /// batch-end reap; deinit() unlinks, close() keeps the link so a
+    /// detached session is still reaped.
+    overflow_next: ?*Connection = null,
+    overflow_prev: ?*Connection = null,
+    on_overflow: bool = false,
+    /// The worker's overflow list, or null before bindOutbox and in unit
+    /// tests: unbound conns link nowhere.
+    overflow_list: ?*OverflowList = null,
 
     /// The last flush stalled on TLS want_read (a write that needs a
     /// read event); the next readable event re-links the conn so the
@@ -295,15 +372,22 @@ pub const Connection = struct {
         }
     }
 
-    /// Bind the per-worker counter block and dirty list once the
-    /// Connection has reached its permanent home (the heap Session
-    /// slot). ob() keeps the ring binding self-healing; this call is
-    /// what points counters at the worker-owned block and dirty links
-    /// at the worker's end-of-iteration flush list.
-    pub fn bindOutbox(self: *Connection, counters: *OutboxCounters, dirty: *DirtyList) void {
+    /// Bind the per-worker counter block, dirty list and overflow list
+    /// once the Connection has reached its permanent home (the heap
+    /// Session slot). ob() keeps the ring binding self-healing; this call
+    /// is what points counters at the worker-owned block, dirty links at
+    /// the worker's end-of-iteration flush list, and overflow links at the
+    /// worker's batch-end reap list.
+    pub fn bindOutbox(
+        self: *Connection,
+        counters: *OutboxCounters,
+        dirty: *DirtyList,
+        overflow: *OverflowList,
+    ) void {
         self.outbox.ring = if (self.write_buf) |p| p[0..] else placeholder_outbox_ring[0..];
         self.outbox.counters = counters;
         self.dirty_list = dirty;
+        self.overflow_list = overflow;
     }
 
     /// Link this conn on the bound dirty list so the worker's batch
@@ -317,6 +401,19 @@ pub const Connection = struct {
     /// unbound or unlinked conns.
     fn unlinkDirty(self: *Connection) void {
         if (self.dirty_list) |l| l.unlink(self);
+    }
+
+    /// Link this conn on the bound overflow list so the batch-end reaper
+    /// visits it once (reapOutboundOverflow). A no-op for unbound conns
+    /// (unit tests); idempotent through OverflowList.link.
+    pub fn linkOverflow(self: *Connection) void {
+        if (self.overflow_list) |l| l.link(self);
+    }
+
+    /// Detach from the bound overflow list. deinit only: close() keeps
+    /// the link because a detached session stays alive pending its reap.
+    fn unlinkOverflow(self: *Connection) void {
+        if (self.overflow_list) |l| l.unlink(self);
     }
 
     /// Derived fresh on each call: the .tls arm points at this
@@ -720,6 +817,10 @@ pub const Connection = struct {
     /// bytes stay queued for the resume window; deinit runs when the
     /// owning Session is destroyed for real. Idempotent.
     pub fn deinit(self: *Connection) void {
+        // The overflow chain must never outlive the conn: the Session
+        // memory goes back here (or gets reused), so unlink before
+        // anything else. close() does not unlink; this is the teardown.
+        self.unlinkOverflow();
         self.close();
         self.outbox.deinit();
         if (self.write_buf) |p| {
@@ -766,6 +867,101 @@ test "Connection: init" {
     try std.testing.expect(!conn.closed);
     try std.testing.expect(!conn.hasPendingWrite());
     try std.testing.expectEqual(@as(usize, 0), conn.readableSlice().len);
+}
+
+test "OverflowList: duplicate links keep one node; pop and unlink are idempotent" {
+    var l: OverflowList = .{};
+    var a = Connection.init(-1, 1, std.testing.allocator);
+    var b = Connection.init(-1, 2, std.testing.allocator);
+
+    l.link(&a);
+    l.link(&a);
+    l.link(&b);
+    l.link(&b);
+    try std.testing.expectEqual(@as(usize, 2), l.count);
+
+    // FIFO: first linked pops first; an empty pop is null.
+    try std.testing.expectEqual(&a, l.pop().?);
+    try std.testing.expect(!a.on_overflow);
+    try std.testing.expectEqual(&b, l.pop().?);
+    try std.testing.expectEqual(@as(?*Connection, null), l.pop());
+    try std.testing.expect(l.empty());
+
+    // unlink is safe on unlinked conns; a mid-chain unlink keeps the rest.
+    l.unlink(&a);
+    l.link(&a);
+    l.link(&b);
+    l.unlink(&a);
+    try std.testing.expectEqual(@as(usize, 1), l.count);
+    try std.testing.expectEqual(&b, l.head);
+    try std.testing.expect(!a.on_overflow);
+
+    // An unbound conn links nowhere; binding restores the no-op-free path.
+    a.linkOverflow();
+    try std.testing.expect(!a.on_overflow);
+    var ctrs: OutboxCounters = .{};
+    var dirty: DirtyList = .{};
+    a.bindOutbox(&ctrs, &dirty, &l);
+    a.linkOverflow();
+    try std.testing.expect(a.on_overflow);
+    l.unlink(&a);
+    l.unlink(&b);
+    try std.testing.expect(l.empty());
+}
+
+test "OverflowList: close keeps the pending link; deinit unlinks it" {
+    var l: OverflowList = .{};
+    var ctrs: OutboxCounters = .{};
+    var dirty: DirtyList = .{};
+    const fds = try makeSocketPair();
+    defer posix.close(fds[1]);
+
+    var conn = Connection.init(fds[0], 7, std.testing.allocator);
+    conn.bindOutbox(&ctrs, &dirty, &l);
+    conn.linkOverflow();
+
+    // detachSession closes the fd while the Session lives on, pending its
+    // reap: the link must survive.
+    conn.close();
+    try std.testing.expect(conn.closed);
+    try std.testing.expect(conn.on_overflow);
+    try std.testing.expectEqual(@as(usize, 1), l.count);
+
+    // Teardown frees the memory: nothing may stay linked.
+    conn.deinit();
+    try std.testing.expect(!conn.on_overflow);
+    try std.testing.expect(l.empty());
+}
+
+test "OverflowList: a snapshot-bounded walk leaves mid-walk links for the next pass" {
+    var l: OverflowList = .{};
+    var a = Connection.init(-1, 1, std.testing.allocator);
+    var b = Connection.init(-1, 2, std.testing.allocator);
+    var mid = Connection.init(-1, 3, std.testing.allocator);
+
+    l.link(&a);
+    l.link(&b);
+    var todo = l.count;
+    var visited: usize = 0;
+    while (todo > 0) : (todo -= 1) {
+        const c = l.pop() orelse break;
+        visited += 1;
+        if (visited == 1) l.link(&mid); // a mark raised while the walk runs
+        _ = c;
+    }
+    try std.testing.expectEqual(@as(usize, 2), visited);
+    try std.testing.expectEqual(&mid, l.head);
+    try std.testing.expectEqual(@as(usize, 1), l.count);
+    l.unlink(&mid);
+    try std.testing.expect(l.empty());
+}
+
+test "overflowForWorker: slot ids index the table, past-table ids use the fallback" {
+    try std.testing.expectEqual(&worker_outbox_counters[0].overflow, overflowForWorker(0));
+    try std.testing.expectEqual(
+        &fallback_overflow_list,
+        overflowForWorker(@intCast(metrics.MAX_WORKERS)),
+    );
 }
 
 test "Connection: recv and readableSlice over socketpair" {
