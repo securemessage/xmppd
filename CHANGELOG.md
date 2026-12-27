@@ -72,6 +72,11 @@
 
 ### Upgrade notes
 
+- **Back up before upgrading; rolling back to v0.9.0 means restoring that
+  backup.** Once 0.9.1 has opened a RocksDB archive, v0.9.0 cannot open it
+  (0.9.1 creates 21 column families, v0.9.0 supports 16), and this release's
+  migrations change stored data on every backend. See `doc/UPGRADING.md` for
+  the backup and rollback procedure.
 - **`[core] scram_exchange_slots` is a new setting for parked SCRAM
   exchanges** (PR #142). It defaults to `0` (automatic): each worker starts
   with up to 256 slots and grows by up to 64 slots at a time up to its session
