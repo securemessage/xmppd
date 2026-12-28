@@ -1049,6 +1049,10 @@ fn planNamespace(
                 .has_users = renameHasUsers(namespace, entry.key, ctx.users_sources),
             });
         }
+        // A cursor that died mid-namespace ends the loop like an exhausted one;
+        // asking why it stopped is what keeps a damaged store from planning a
+        // partial rename set.
+        try iterator.check();
     }
 
     // A rename whose target is another row's old key can proceed after that
@@ -1363,6 +1367,7 @@ fn planV2Queues(
                 .value = try allocator.dupe(u8, entry.value),
             });
         }
+        try iter.check();
     }
     var queues: std.ArrayList(V2Queue) = .empty;
     defer {
@@ -1579,11 +1584,14 @@ fn planV2Queues(
         });
         plan.rename_bytes += new_key.len + new_value.len;
     }
+    try legacy.check();
 }
 
 /// Compute every planned rename and every collision or invalid localpart.
 /// `forced`, when present, maps one exact stored localpart to an explicitly
-/// chosen prepared replacement for collision resolution.
+/// chosen prepared replacement for collision resolution. Every namespace scan
+/// reports why it stopped, so a store that cannot be read fails the plan
+/// instead of yielding a partial rename set.
 pub fn planMigration(
     allocator: std.mem.Allocator,
     auth: anytype,
@@ -1635,6 +1643,7 @@ pub fn planMigration(
             errdefer allocator.free(key);
             try users_sources.put(allocator, key, {});
         }
+        try iterator.check();
     }
     const ctx = RewriteContext{
         .hosted_domains = hosted_domains,
@@ -1763,6 +1772,9 @@ fn clearState(backend: anytype, allocator: std.mem.Allocator) !void {
         while (iter.next()) |entry| {
             try keys.append(allocator, try allocator.dupe(u8, entry.key));
         }
+        // State rows the scan could not reach must not be treated as none: an
+        // incomplete delete leaves the marker that blocks the daemons.
+        try iter.check();
     }
     if (keys.items.len == 0) return;
     var batch = try backend.writeBatch();
@@ -2172,6 +2184,7 @@ fn hasOwnedRawData(
         while (iterator.next()) |entry| {
             if (entryOwnsRaw(namespace, entry.key, raw, hosted_domains)) return true;
         }
+        try iterator.check();
     }
     return false;
 }
@@ -2254,6 +2267,7 @@ fn collectRawDeletions(
             errdefer allocator.free(key);
             try deletions.append(allocator, .{ .db = db, .namespace = namespace, .key = key });
         }
+        try iterator.check();
     }
 }
 
@@ -2457,6 +2471,9 @@ fn snapshotDb(snapshot: *Snapshot, db: Database, backend: anytype) !void {
                 .value = value,
             });
         }
+        // A truncated snapshot would let the byte-identity check pass on rows
+        // the scan never reached.
+        try iterator.check();
     }
 }
 

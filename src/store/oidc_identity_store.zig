@@ -314,6 +314,12 @@ pub fn Store(comptime Backend: type) type {
                 return null;
             }
 
+            /// Why the scan ended: null from next() covers both the last row and
+            /// a dead cursor, so a listing is only complete when this says so.
+            pub fn check(self: *BindingIterator) !void {
+                try self.inner.check();
+            }
+
             pub fn deinit(self: *BindingIterator) void {
                 self.inner.deinit();
             }
@@ -1154,6 +1160,7 @@ test "Resolver: concurrent first logins for one localpart bind exactly one" {
     defer it.deinit();
     var rows: usize = 0;
     while (try it.next()) |_| rows += 1;
+    try it.check();
     try testing.expectEqual(@as(usize, 1), rows);
 }
 
@@ -1202,6 +1209,7 @@ fn bindingRows(store: *Store(Lmdb)) !usize {
     defer it.deinit();
     var rows: usize = 0;
     while (try it.next()) |_| rows += 1;
+    try it.check();
     return rows;
 }
 
@@ -1772,13 +1780,30 @@ const ScanFaultBackend = struct {
 };
 
 /// Binding rows the store holds, counted through the reverse index. Generic over
-/// the backend so the fault-injecting doubles can assert it too.
+/// the backend so the fault-injecting doubles can assert it too. The count is only
+/// trustworthy when the scan says it reached the end of the range.
 fn bindingCount(store: anytype) !usize {
     var it = try store.iterateBindings();
     defer it.deinit();
     var n: usize = 0;
     while (try it.next()) |_| n += 1;
+    try it.check();
     return n;
+}
+
+test "BindingIterator: a faulted reverse-index scan is reported, not read as the end" {
+    // Goal: xmppctl oidc-links lists bindings from iterateBindings, so the wrapper
+    // must forward the inner cursor's fault instead of ending the listing short.
+    // Method: bind one account, then make the bindings namespace scan report a read
+    // fault after its rows.
+    var auth = try ScanFaultBackend.open("", .{});
+    defer auth.close();
+    var store = Store(ScanFaultBackend).init(&auth);
+    _ = try store.bind(testing.allocator, "https://idp.example", "sub-1", "alice", .operator, 1, null);
+    try testing.expectEqual(@as(usize, 1), try bindingCount(&store));
+
+    auth.fault_ns = NAMESPACE;
+    try testing.expectError(error.RocksDbReadFailed, bindingCount(&store));
 }
 
 test "Resolver: an archive scan that ends on a read fault refuses the claim" {

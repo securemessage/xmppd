@@ -279,105 +279,121 @@ fn deriveWith(owner: []const u8, stanza_xml: []const u8, hosted_domains: []const
     return .underivable;
 }
 
-/// Scan the archive DB and build the migration plan. `db` is any backend
-/// opened on the archive store path.
+/// v2 keys the archive will hold after the apply: rows already stored plus every
+/// target a planned op writes. Both plan passes read and extend it.
+const PlanKeys = std.StringHashMapUnmanaged(void);
+
+/// Pass 1: rekey the surviving v1 rows. A v1 row whose v2 target already exists is a
+/// duplicate the apply drops instead of rekeying.
+fn planV1Rekeys(allocator: std.mem.Allocator, db: anytype, plan: *Plan, v2_keys: *PlanKeys) !void {
+    var iter = try db.iterator(NS_BY_CONTACT, "");
+    defer iter.deinit();
+    while (iter.next()) |entry| {
+        const parsed = parseContactKey(entry.key) orelse {
+            try addIssue(plan, .malformed_key, entry.key, "by_contact key matches neither v1 nor v2 layout");
+            continue;
+        };
+        if (parsed.stanza_id != null) {
+            const dup = try allocator.dupe(u8, entry.key);
+            try v2_keys.put(allocator, dup, {});
+            continue;
+        }
+        const stanza_id = entry.value;
+        if (stanza_id.len == 0) {
+            try addIssue(plan, .malformed_key, entry.key, "v1 by_contact row has an empty stanza id");
+            continue;
+        }
+        const new_key = contactKeyV2(allocator, parsed.owner, parsed.with, entryTimestamp(entry.key), stanza_id) catch {
+            try addIssue(plan, .key_too_long, entry.key, "v2 contact key exceeds 511 bytes");
+            continue;
+        };
+        if (v2_keys.contains(new_key)) {
+            allocator.free(new_key);
+            try plan.ops.append(allocator, .{
+                .kind = .drop_v1,
+                .old_key = try allocator.dupe(u8, entry.key),
+                .new_key = try allocator.dupe(u8, entry.key),
+                .value = try allocator.dupe(u8, stanza_id),
+            });
+            continue;
+        }
+        try v2_keys.put(allocator, try allocator.dupe(u8, new_key), {});
+        try plan.ops.append(allocator, .{
+            .kind = .rekey,
+            .old_key = try allocator.dupe(u8, entry.key),
+            .new_key = new_key,
+            .value = try allocator.dupe(u8, stanza_id),
+        });
+    }
+    try iter.check();
+}
+
+/// Pass 2: rebuild the index rows a v1 overwrite lost. A messages row whose v2 contact
+/// key pass 1 already accounted for needs no rebuild.
+fn planRebuilds(
+    allocator: std.mem.Allocator,
+    db: anytype,
+    plan: *Plan,
+    v2_keys: *PlanKeys,
+    hosted_domains: []const []const u8,
+) !void {
+    var attr_buf: std.ArrayList(u8) = .empty;
+    defer attr_buf.deinit(allocator);
+
+    var iter = try db.iterator(NS_MESSAGES, "");
+    defer iter.deinit();
+    while (iter.next()) |entry| {
+        const pk = parsePrimaryKey(entry.key) orelse {
+            try addIssue(plan, .malformed_key, entry.key, "messages key does not match owner\\0ts\\0stanza_id");
+            continue;
+        };
+        const derived = try deriveWith(pk.owner, entry.value, hosted_domains, &attr_buf, allocator);
+        const with = switch (derived) {
+            .with => |w| w,
+            .underivable => {
+                try addIssue(plan, .underivable_with, entry.key, "stanza does not expose owner/from/to for a with key");
+                continue;
+            },
+            .needs_domain => {
+                try addIssue(plan, .needs_domain, entry.key, "recipient copy: rerun with --hosted-domain to pick the sender form");
+                continue;
+            },
+        };
+        const new_key = contactKeyV2(allocator, pk.owner, with, pk.timestamp, pk.stanza_id) catch {
+            try addIssue(plan, .key_too_long, entry.key, "rebuilt contact key exceeds 511 bytes");
+            continue;
+        };
+        if (v2_keys.contains(new_key)) {
+            allocator.free(new_key);
+            continue;
+        }
+        try v2_keys.put(allocator, try allocator.dupe(u8, new_key), {});
+        try plan.ops.append(allocator, .{
+            .kind = .rebuild,
+            .new_key = new_key,
+            .value = try allocator.dupe(u8, pk.stanza_id),
+        });
+    }
+    try iter.check();
+}
+
+/// Scan the archive DB and build the migration plan. `db` is any backend opened on the
+/// archive store path. A scan whose cursor died (a corrupt block, an I/O error) is a
+/// fault and fails the plan: reported as one, a partial scan would otherwise be applied
+/// as a complete migration.
 pub fn planMigration(allocator: std.mem.Allocator, db: anytype, hosted_domains: []const []const u8) !Plan {
     var plan = Plan.init(allocator);
     errdefer plan.deinit();
 
-    // v2 keys that will exist after apply: rows already stored plus every
-    // target a planned op writes.
-    var v2_keys: std.StringHashMapUnmanaged(void) = .empty;
+    var v2_keys: PlanKeys = .empty;
     defer {
         var it = v2_keys.keyIterator();
         while (it.next()) |k| allocator.free(k.*);
         v2_keys.deinit(allocator);
     }
 
-    // Pass 1: rekey surviving v1 rows.
-    {
-        var iter = try db.iterator(NS_BY_CONTACT, "");
-        defer iter.deinit();
-        while (iter.next()) |entry| {
-            const parsed = parseContactKey(entry.key) orelse {
-                try addIssue(&plan, .malformed_key, entry.key, "by_contact key matches neither v1 nor v2 layout");
-                continue;
-            };
-            if (parsed.stanza_id != null) {
-                const dup = try allocator.dupe(u8, entry.key);
-                try v2_keys.put(allocator, dup, {});
-                continue;
-            }
-            const stanza_id = entry.value;
-            if (stanza_id.len == 0) {
-                try addIssue(&plan, .malformed_key, entry.key, "v1 by_contact row has an empty stanza id");
-                continue;
-            }
-            const new_key = contactKeyV2(allocator, parsed.owner, parsed.with, entryTimestamp(entry.key), stanza_id) catch {
-                try addIssue(&plan, .key_too_long, entry.key, "v2 contact key exceeds 511 bytes");
-                continue;
-            };
-            if (v2_keys.contains(new_key)) {
-                allocator.free(new_key);
-                try plan.ops.append(allocator, .{
-                    .kind = .drop_v1,
-                    .old_key = try allocator.dupe(u8, entry.key),
-                    .new_key = try allocator.dupe(u8, entry.key),
-                    .value = try allocator.dupe(u8, stanza_id),
-                });
-                continue;
-            }
-            try v2_keys.put(allocator, try allocator.dupe(u8, new_key), {});
-            try plan.ops.append(allocator, .{
-                .kind = .rekey,
-                .old_key = try allocator.dupe(u8, entry.key),
-                .new_key = new_key,
-                .value = try allocator.dupe(u8, stanza_id),
-            });
-        }
-    }
-
-    // Pass 2: rebuild index rows the v1 overwrite lost.
-    {
-        var attr_buf: std.ArrayList(u8) = .empty;
-        defer attr_buf.deinit(allocator);
-
-        var iter = try db.iterator(NS_MESSAGES, "");
-        defer iter.deinit();
-        while (iter.next()) |entry| {
-            const pk = parsePrimaryKey(entry.key) orelse {
-                try addIssue(&plan, .malformed_key, entry.key, "messages key does not match owner\\0ts\\0stanza_id");
-                continue;
-            };
-            const derived = try deriveWith(pk.owner, entry.value, hosted_domains, &attr_buf, allocator);
-            const with = switch (derived) {
-                .with => |w| w,
-                .underivable => {
-                    try addIssue(&plan, .underivable_with, entry.key, "stanza does not expose owner/from/to for a with key");
-                    continue;
-                },
-                .needs_domain => {
-                    try addIssue(&plan, .needs_domain, entry.key, "recipient copy: rerun with --hosted-domain to pick the sender form");
-                    continue;
-                },
-            };
-            const new_key = contactKeyV2(allocator, pk.owner, with, pk.timestamp, pk.stanza_id) catch {
-                try addIssue(&plan, .key_too_long, entry.key, "rebuilt contact key exceeds 511 bytes");
-                continue;
-            };
-            if (v2_keys.contains(new_key)) {
-                allocator.free(new_key);
-                continue;
-            }
-            try v2_keys.put(allocator, try allocator.dupe(u8, new_key), {});
-            try plan.ops.append(allocator, .{
-                .kind = .rebuild,
-                .new_key = new_key,
-                .value = try allocator.dupe(u8, pk.stanza_id),
-            });
-        }
-    }
-
+    try planV1Rekeys(allocator, db, &plan, &v2_keys);
+    try planRebuilds(allocator, db, &plan, &v2_keys, hosted_domains);
     return plan;
 }
 
@@ -708,6 +724,7 @@ test "migrate-archive: v1 rows rekey, lost rows rebuild, v2 rows stay" {
     while (iter.next()) |entry| {
         try std.testing.expect(parseContactKey(entry.key).?.stanza_id != null);
     }
+    try iter.check();
 }
 
 test "migrate-archive: groupchat rebuilds under the room/nick from" {

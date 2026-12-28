@@ -65,6 +65,10 @@ warning to raise it before `MDB_MAP_FULL`).
 - `cross_process_claims = false`: `putIfAbsent` is ordered by an
   in-process mutex, so `xmppd-auth-oidc` refuses to start when the
   operational backend is RocksDB.
+- Store files with no `CURRENT` are `error.RocksDbDamaged` on every open,
+  including one with `create = true`: the core fails its archive open instead
+  of writing a fresh empty store over the damage. Recovery is in
+  `UPGRADING.md`.
 
 ### SQLite
 - In FreeBSD base; zero external deps; single file.
@@ -128,9 +132,11 @@ is what tells them apart: no error means the range was exhausted, an error is
 the fault that ended the scan (`rocksdb_iter_get_error`, an LMDB cursor error,
 a SQLite step code that is neither ROW nor DONE). `assertBackend()` requires
 the method. A caller that reads an empty scan as evidence asks it: the claim
-probe's account-data scans and the `xmppctl oidc-unclaimed` owner scan do, so
-a damaged store refuses the claim and fails the audit instead of answering
-"no data".
+probe's account-data scans, the `xmppctl oidc-unclaimed` owner scan, the
+`oidc-links` listing and the `migrate-archive` and `migrate-precis` plan scans
+do, so a damaged store refuses the claim, fails the listing and fails the plan
+instead of answering "no data" or reporting a partial migration as the whole
+one.
 
 A backend an account-data claim probe opens by path also answers
 `openStableReadOnly(path, OpenOptions) !Self`, which

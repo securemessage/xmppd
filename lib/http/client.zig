@@ -3394,7 +3394,7 @@ test "TLS: a chunked body is decoded exactly" {
 // --- Client.test_nameserver so the suite never touches the host    ---
 // --- resolver configuration.                                       ---
 
-const FakeDns = struct {
+pub const FakeDns = struct {
     udp_fd: posix.fd_t,
     port: u16,
     alive: std.atomic.Value(bool) = std.atomic.Value(bool).init(true),
@@ -3410,7 +3410,7 @@ const FakeDns = struct {
     tlsa_rdata: []const u8 = &.{},
     thread: std.Thread,
 
-    const TlsaMode = enum { record, nodata, nxdomain, servfail };
+    pub const TlsaMode = enum { record, nodata, nxdomain, servfail };
 
     fn run(self: *FakeDns) void {
         var buf: [2048]u8 = undefined;
@@ -3513,7 +3513,7 @@ const FakeDns = struct {
     }
 };
 
-const FakeDnsOpts = struct {
+pub const FakeDnsOpts = struct {
     a_name: []const u8 = "localhost",
     a_addr: ?[4]u8 = .{ 127, 0, 0, 1 },
     aaaa_addr: ?[16]u8 = null,
@@ -3523,7 +3523,7 @@ const FakeDnsOpts = struct {
 
 /// Bind a loopback UDP socket and serve the script on it. Caller stops
 /// with stopFakeDns (join bounded by the 100 ms poll tick).
-fn startFakeDns(opts: FakeDnsOpts) !*FakeDns {
+pub fn startFakeDns(opts: FakeDnsOpts) !*FakeDns {
     const srv = try std.testing.allocator.create(FakeDns);
     errdefer std.testing.allocator.destroy(srv);
     const ufd = try posix.socket(posix.AF.INET, posix.SOCK.DGRAM | posix.SOCK.CLOEXEC, 0);
@@ -3547,7 +3547,7 @@ fn startFakeDns(opts: FakeDnsOpts) !*FakeDns {
     return srv;
 }
 
-fn stopFakeDns(srv: *FakeDns) void {
+pub fn stopFakeDns(srv: *FakeDns) void {
     srv.alive.store(false, .release);
     srv.thread.join();
     posix.close(srv.udp_fd);
@@ -3555,7 +3555,7 @@ fn stopFakeDns(srv: *FakeDns) void {
 }
 
 /// Point a client at a fixture nameserver.
-fn useFakeDns(client: *Client, srv: *const FakeDns) void {
+pub fn useFakeDns(client: *Client, srv: *const FakeDns) void {
     client.test_nameserver = std.net.Address.parseIp("127.0.0.1", srv.port) catch unreachable;
 }
 

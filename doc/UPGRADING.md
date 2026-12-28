@@ -9,7 +9,11 @@ RocksDB store can produce an inconsistent copy, and this backup is the
 only way back. At minimum back up `{db}/auth`, `{db}/op` and
 `{db}/archive`, or the whole db directory (default `/var/db/xmppd`), and
 include the configuration file: 0.9.1 rejects files that v0.9.0 accepted,
-so it may need edits during the upgrade.
+so it may need edits during the upgrade. Back up all three stores from the
+same moment, with xmppd stopped: offline messages in `{db}/op` point at
+archive rows in `{db}/archive`, so restoring an older archive beside a newer
+`op` store leaves offline entries whose archived copies are missing from MAM
+history.
 
 Once 0.9.1 has opened a RocksDB archive, v0.9.0 cannot open that
 archive. 0.9.1 creates 20 canonical column families plus `default` (21
@@ -26,6 +30,26 @@ archive backend, not only RocksDB: the migrations in this release also
 change stored data, and the direct test above covers RocksDB only.
 Messages, archive rows and other data written since the upgrade are
 lost. A package downgrade alone is not enough.
+
+### A damaged archive refuses startup
+
+A RocksDB archive directory that holds store files but no `CURRENT` is damaged,
+not empty. 0.9.1 will not create a fresh store over it: the core logs
+`failed to open archive DB at {db}/archive: error.RocksDbDamaged` and exits with
+`error.StorageOpenFailed`.
+
+Stop xmppd, move the damaged directory aside (for example to
+`{db}/archive.damaged`), restore the backup above into a new, empty
+`{db}/archive`, and start xmppd. Copying the backup over the damaged directory
+is not a restore: leftover log or table files can mix with the backup and
+replay newer rows over it. Keep the moved directory until you no longer need
+it; its table files may still hold rows a restore can read.
+
+The same state can also mean there was never any archive data. A crash during
+the very first archive creation can leave a `MANIFEST-*` with no `CURRENT`. On a
+fresh install, where no messages were ever archived, move the half-created
+directory aside, confirm against the backup that no archive existed, and start
+again; no directory has to be deleted.
 
 ## 0.9.0 -> 0.9.1: stateless SCRAM, SM drain and core TLS handshakes
 

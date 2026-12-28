@@ -237,6 +237,13 @@
   with `file:line` diagnostics instead of silent defaults or clamps. An
   unset `[oidc] socket` inherits `[auth] socket`. See doc/UPGRADING.md.
 
+### Known issues
+
+- **Rare delays of about 50 ms for fast readers while other clients on the
+  server have stopped reading.** Median latency is unchanged, but under this
+  condition the slowest fast-reader message can take about 50 ms instead of
+  26 ms. The cause is being investigated for 0.9.2 and does not block 0.9.1.
+
 ### Features
 
 - C11 stream-management completion (PRs #98, #108): SM unacked queues
