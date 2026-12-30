@@ -58,6 +58,18 @@ The rules that matter most:
 - Keep a change to its task: do not rewrite comments or code it does not need.
   Comment and naming clean-ups are their own pull requests.
 
+## Releases
+
+Read `.agents/skills/xmppd-release/SKILL.md` before you prepare, test, tag or package a release, or
+say that a version is ready. It holds the release steps and the pass criteria. In short:
+
+- Every release passes all of these on one frozen commit and the package built from it: the checks
+  above and CI, integration suites, interop, fuzzing, performance against the previous release,
+  two-host kTLS, upgrade and rollback, a 12-hour soak, the chaos test and the security suite.
+- Any code, build or dependency change makes a new candidate, and the tests run again.
+- The owner approves the live upgrade, the tag, the port commit and any announcement, each one
+  separately. Only the owner waives a test. A pushed tag is public.
+
 ## kTLS on FreeBSD (mandatory rules)
 
 This repository uses FreeBSD kernel TLS. Before changing any TLS, OpenSSL or socket I/O code, read
