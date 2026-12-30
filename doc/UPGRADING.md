@@ -51,6 +51,63 @@ fresh install, where no messages were ever archived, move the half-created
 directory aside, confirm against the backup that no archive existed, and start
 again; no directory has to be deleted.
 
+## 0.9.0 -> 0.9.1: data migrations
+
+Two offline migrations change stored data. Do the backup above first, keep
+every xmppd daemon stopped, and run both before starting 0.9.1.
+
+xmppd serves one domain, the `[server] hostname` value. Pass it to both
+commands as `--hosted-domain`, spelled exactly as in the configuration; the
+examples use `example.org`. Without `--apply` the commands only print what
+they would change. `migrate-precis` prints stored names in hexadecimal.
+
+To keep the output, use `| tee FILE`. With `> FILE`, `xmppctl` 0.9.1 can
+overwrite its own earlier lines in the file.
+
+Run `xmppctl` as a user that can write the database files. After running it
+as root, check that the files still belong to the account xmppd runs as.
+
+### Account names
+
+Accounts are now stored under their prepared name (RFC 7622), which is lower
+case: `NaplesTB` becomes `naplestb`. `xmppd-auth` refuses to start while an
+unprepared name remains.
+
+1. See the planned renames:
+
+       xmppctl migrate-precis --hosted-domain example.org
+
+2. Resolve every collision it reports, for example two accounts that differ
+   only in case. Rename one of them, which keeps its data and locks:
+
+       xmppctl migrate-precis --hosted-domain example.org --rename OLD NEW --apply
+
+   While any collision remains, `--apply` changes nothing.
+3. Apply the plan:
+
+       xmppctl migrate-precis --hosted-domain example.org --apply
+
+4. Run the command from step 1 again. It must list no renames.
+
+If `--apply` is interrupted, run the command from step 3 again, without
+`--rename`: it finishes the stored plan. The daemons refuse to start until it
+has. Do not delete `migrate-precis.pending` or the resume file by hand.
+
+### Archive contact index
+
+The archive index used to find messages with one contact has a new key format.
+0.9.0 could drop an index row when two messages arrived in the same second;
+the messages were kept, but searches by contact missed them. Rebuilding the
+index brings them back:
+
+    xmppctl migrate-archive --hosted-domain example.org
+    xmppctl migrate-archive --hosted-domain example.org --apply
+
+An interrupted run is finished by repeating the `--apply` command.
+
+The CHANGELOG entry for 0.9.1 describes collisions, merged rows and account
+deletion in detail.
+
 ## 0.9.0 -> 0.9.1: stateless SCRAM, SM drain and core TLS handshakes
 
 No operator migration is required for these changes, with two exceptions
