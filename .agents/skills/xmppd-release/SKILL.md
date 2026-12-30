@@ -62,7 +62,8 @@ Every release, patch releases included, passes all of these.
 
 Run it on the package with several workers, under load. Keep a ledger: a message is *confirmed* when
 the server answers a ping sent after it on the same stream. Later, check both archives and offline
-delivery against the ledger. Run a control without faults first.
+delivery against the ledger. Run a control without faults first. The "Chaos test" section of
+`doc/TESTING.md` says how to run it.
 
 | Fault | Passes when |
 |---|---|
