@@ -33,9 +33,8 @@ is not a live release dashboard.
 
 ## Next Up
 
-All phases 1–13 are closed, and every plan in
-[windsurf-plans](https://git.morante.net/daniel/windsurf-plans) is marked complete
-or superseded. The live work item backlog is in Phorge (T-numbers); this section
+All phases 1–13 are closed, and every plan for them is complete or superseded.
+The live work item backlog is in Phorge (T-numbers); this section
 tracks the release-level shape.
 
 ### Immediate
@@ -526,8 +525,6 @@ Server-to-server federation hardening and interop.
 Harden the authentication subsystem within `xmppd-auth`. All new auth
 logic lives in the auth daemon - core remains a pure XML/IPC relay.
 
-Design document: `~/.windsurf/plans/xmppd-phase9-auth-hardening-809458.md`
-
 ### Sub-steps
 
 | Step | Feature | Status |
@@ -570,8 +567,6 @@ Design document: `~/.windsurf/plans/xmppd-phase9-auth-hardening-809458.md`
 XEP-0045 implementation for group messaging. MUC lives inline in
 xmppd-core (not a separate process) since it's fundamentally routing/fan-out,
 tightly coupled to the C2S session lifecycle.
-
-Design document: `~/.windsurf/plans/xmppd-phase10-muc-design.md`
 
 ### Sub-steps
 
@@ -625,8 +620,6 @@ Design document: `~/.windsurf/plans/xmppd-phase10-muc-design.md`
 Pluggable authentication via external Identity Providers. Multi-binary
 architecture: each auth backend is a separate executable selected by
 the master supervisor via `--auth-path`.
-
-Design document: `~/.windsurf/plans/xmppd-phase11-external-auth-4f6f38.md`
 
 ### Sub-steps
 
@@ -759,8 +752,6 @@ cross-thread delivery, shared SessionMap) and superseded by the v0.6.0 actor
 refactor. This section is retained as design history, not as pending work.
 
 Multi-threaded xmppd-core for horizontal scaling across CPU cores.
-Design document: `windsurf-plans/xmppd-giant-thread-fix-1e17cd.md`
-(git.morante.net/daniel/windsurf-plans).
 
 ### Pre-requisites ✅
 

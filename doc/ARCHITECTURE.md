@@ -174,13 +174,15 @@ chunks and all outcomes are exported in the SIGUSR1 counters.
 
 ### Cross-worker delivery (xworker)
 
-`xworker/ring.zig` gives each worker a bounded MPSC ring of fixed
-4080-byte slots. Producers reserve a slot by CAS, `memcpy` the payload
-and publish a release flag; on the `wake_pending` edge they write one
-byte to the target's pipe, so a burst costs one wakeup per drain cycle.
+`xworker/ring.zig` gives each worker a bounded MPSC ring of descriptors
+(ADR-3). Producers serialize a stanza once into a refcounted blob of at
+most 128 KiB, reserve a slot by CAS, write the descriptor and publish a
+release flag; on the `wake_pending` edge they write one byte to the
+target's pipe, so a burst costs one wakeup per drain cycle.
 `xworker/envelope.zig` defines the actor vocabulary (`SessionBound`,
-`SessionClosed`, stanza deliveries, MUC moves) and its wire codec; actors
-exchange these messages only, never shared pointers. Oversized payloads
+`SessionClosed`, stanza deliveries, MUC moves) and its wire codec, with at
+most 4080 bytes per encoded message; actors exchange these messages only,
+never pointers to each other's state. Oversized payloads
 are counted in `cross_worker_drops` and the M1 dump exports all
 drop counters.
 
@@ -243,7 +245,9 @@ blocking HTTP exchange runs only on pool workers. Completions wake the
 auth loop, which validates lane generations and replays the verdict
 through the handler. Pool threads, outstanding requests and deadlines are
 the `[oidc] idp_*` keys; per-account and per-IP in-flight caps refuse
-excess work with temporary-auth-failure.
+excess work with temporary-auth-failure. Passwords and secrets are copied
+for the lifetime of the job and zeroed before release. The OIDC daemon
+offers no SCRAM, because the IdP does not expose the key material for it.
 
 ## s2s and DANE-first TLS
 
@@ -412,10 +416,10 @@ are recorded as they are and need an owner decision, not a description.
    eligibility for admission, and the pool starts a separate handshake
    budget when it accepts the job.
 9. **Overload.** Every queue is bounded: the outbox (1 MiB, fail-closed),
-   the cross-worker ring (4080-byte slots), the SM unacked queue (count
+   the cross-worker ring (slots and blob bytes), the SM unacked queue (count
    and bytes), the s2s pending queue (count and bytes), the archive ring
    and the IPC backlog (4 MiB with intake backpressure). Past capacity
    the peer gets an explicit error or the session fails; every drop is
    counted and exported by the SIGUSR1 dump.
 10. **Measured.** `xmppc-load` is the load driver; the v0.9.1 baseline
-    numbers live in doc/T197_QUALITY_SWEEP.md and the CHANGELOG.
+    numbers are in doc/T197_QUALITY_SWEEP.md at tag v0.9.1.
