@@ -210,6 +210,66 @@ Notes:
   skipped=0`.
 - Exit code is 0 when no scenario failed; the summary line prints the counts.
 
+## Chaos test
+
+`test/chaos/` breaks a running server on purpose and checks that service returns
+and that no confirmed message is lost. A message counts as confirmed once the
+server answered a ping sent after it on the same stream. `ledger.py` sends the
+messages, records them, and later compares both archives and the offline
+messages with that record.
+
+```sh
+zig build -Dop-storage=lmdb -Darchive-storage=rocksdb
+zig build xmppc-load
+SLIXPYTHON=/path/to/python sh test/chaos/run.sh              # all scenarios
+SLIXPYTHON=/path/to/python sh test/chaos/run.sh kill-core    # one scenario
+sh test/chaos/run.sh -h                                      # scenarios and options
+```
+
+`-b DIR` runs other programs, for example those from a release package. Each
+scenario starts its own server on free loopback ports with a fresh database, so
+scenarios can run side by side. None of them needs root.
+
+| Scenario | Fault |
+|---|---|
+| `control` | none; also proves that the check notices a missing message |
+| `kill-core`, `kill-auth`, `kill-s2s`, `kill-master` | `kill -9` under load |
+| `network` | connections cut, stalled, slowed |
+| `login-provider` | OIDC provider down, then hanging |
+| `disk-full` | the database's file system fills up, then has space again |
+| `login-burst` | 2,000 logins at once, then core killed with all connected |
+
+`disk-full` needs a small file system of its own, for example:
+
+```sh
+mount -t tmpfs -o size=300m,uid=$(id -u) tmpfs /path/to/empty/dir      # as root
+CHAOS_SMALL_FS=/path/to/empty/dir sh test/chaos/run.sh disk-full
+```
+
+Messages sent while the disk is full are missing from the archive. The scenario
+prints how many and does not fail for them. It does fail for a lost offline
+message.
+
+`login-burst` fails if a single login is refused. Find the reason in the server
+log (`KEEP=1` keeps it).
+
+`power-vm.sh` covers the power cut. It runs the packaged xmppd in a throwaway
+bhyve VM on a host-only network, switches the VM off under load and boots it
+again. It needs root and a FreeBSD root tree with the package and a matching
+kernel:
+
+```sh
+export CHAOS_VM_DIR=/path/to/scratch
+sh test/chaos/power-vm.sh build /path/to/root/tree
+sh test/chaos/power-vm.sh run 3
+sh test/chaos/power-vm.sh clean
+```
+
+The archive is not synced on every write, so a power cut may remove its last
+seconds. The script prints how much is missing and fails if anything else is.
+
+Not scripted yet: network faults between two servers.
+
 ## Interop (SINT)
 
 `smack-sint-server-extensions` follows DNS SRV records (`dnsResolver=javax`).
