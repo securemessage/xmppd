@@ -141,6 +141,7 @@ src/          Server daemons
   ipc/        Inter-daemon IPC protocol
   config/     Shared configuration schema
   ctl/        xmppctl admin CLI
+assets/       Project logo
 config/       Sample configuration
 doc/          Documentation
 test/         Integration and compliance tests
