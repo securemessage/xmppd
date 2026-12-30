@@ -74,8 +74,7 @@ the xmppd specifics and the measurements.
   - the file's public surface is large compared with what it does.
 - The file-size limits (2,000 soft, 3,000 hard) are prompts for that cohesion
   review, not targets: split along a real seam, never at a line number.
-- **`lib/xmppc`:** 600 soft, 800 hard. The 600-line gate was set by
-  `doc/T197_QUALITY_SWEEP.md` section 5.9 for the public client library.
+- **`lib/xmppc`:** 600 soft, 800 hard, because it is the public client library.
 - Order within a file: the module's `//!` header, the main type or entry point
   first, then helpers. Within a struct: fields, then types, then methods.
 - One primary type per file. A file that holds a single type is named after it.
@@ -109,10 +108,9 @@ These are recorded elsewhere and are part of the same standard:
   `catch return`, `catch continue` and `catch false`. Handle the error or let
   the ratchet count it; never reshape a swallow into a form the ratchet does not
   see.
-- **No `src/core` stack frame over 16 KiB** (`doc/T197_QUALITY_SWEEP.md`
-  section 8; `test/quality/stack_frames.sh`).
+- **No `src/core` stack frame over 16 KiB** (`test/quality/stack_frames.sh`).
 - **Structs over 4 KiB are initialized in place** through an out pointer, never
-  returned by value (section 8; `zig-systems` section 5).
+  returned by value (`zig-systems` section 5).
 - **Event loops never block** and use kqueue, not `select`, `poll` or timer-driven
   I/O (the `event-driven-systems` skill).
 - **kTLS** rules are in `AGENTS.md`.

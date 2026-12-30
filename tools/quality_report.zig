@@ -21,8 +21,8 @@ const render = @import("quality/render.zig");
 
 const FailOn = enum { none, soft, hard };
 
-/// The lib/xmppc file gate (doc/T197_QUALITY_SWEEP.md section 5.9), used
-/// unless `--file-gate` replaces it.
+/// The lib/xmppc file gate (doc/CODING_STYLE.md), used unless `--file-gate`
+/// replaces it.
 const default_gates = [_]analyze.FileGate{
     .{ .prefix = "lib/xmppc/", .limit = .{ .soft = 600, .hard = 800 } },
 };
